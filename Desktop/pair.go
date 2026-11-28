@@ -4,9 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/netip"
-	"sort"
 	"strings"
 
 	"github.com/rooindustries/roosync/core/pairing"
@@ -17,9 +14,7 @@ type systemStatus struct {
 	ConnectionServiceStatus map[string]connectionServiceEntry `json:"connectionServiceStatus"`
 }
 
-type connectionServiceEntry struct {
-	Error *string `json:"error"`
-}
+type connectionServiceEntry = pairing.ListenerStatus
 
 func getSystemStatus(client *restClient) (systemStatus, error) {
 	var status systemStatus
@@ -31,52 +26,6 @@ func getSystemStatus(client *restClient) (systemStatus, error) {
 		return status, fmt.Errorf("the Syncthing GUI returned an unexpected system status: %w", err)
 	}
 	return status, nil
-}
-
-func tcpListenerPort(status systemStatus, tailAddr netip.Addr) (uint16, error) {
-	type candidate struct {
-		port   uint16
-		exact  bool
-		listen string
-	}
-	var candidates []candidate
-	for listen, entry := range status.ConnectionServiceStatus {
-		if entry.Error != nil && *entry.Error != "" {
-			continue
-		}
-		if !strings.HasPrefix(listen, "tcp://") && !strings.HasPrefix(listen, "tcp4://") && !strings.HasPrefix(listen, "tcp6://") {
-			continue
-		}
-		hostport := listen[strings.Index(listen, "://")+3:]
-		host, portText, err := net.SplitHostPort(hostport)
-		if err != nil {
-			continue
-		}
-		var port int
-		if _, err := fmt.Sscanf(portText, "%d", &port); err != nil || port < 1 || port > 65535 {
-			continue
-		}
-		addr, parseErr := netip.ParseAddr(host)
-		if parseErr != nil {
-			continue
-		}
-		exact := addr == tailAddr
-		wildcard := addr.IsUnspecified() && addr.Is4() == tailAddr.Is4()
-		v6Wildcard := addr.IsUnspecified() && addr.Is6() && tailAddr.Is6()
-		if exact || wildcard || v6Wildcard {
-			candidates = append(candidates, candidate{port: uint16(port), exact: exact, listen: listen})
-		}
-	}
-	if len(candidates) == 0 {
-		return 0, fmt.Errorf("Syncthing has no healthy TCP listener on the wildcard or %s family address; enable a TCP listener in the Syncthing connection settings first", tailAddr)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].exact != candidates[j].exact {
-			return candidates[i].exact
-		}
-		return candidates[i].listen < candidates[j].listen
-	})
-	return candidates[0].port, nil
 }
 
 func generateInvite() (pairing.Invite, error) {
@@ -101,16 +50,11 @@ func generateInvite() (pairing.Invite, error) {
 	if err != nil {
 		return zero, fmt.Errorf("the local Syncthing device ID is not canonical: %w", err)
 	}
-	var lastErr error
-	for _, tailAddr := range tailAddrs {
-		port, err := tcpListenerPort(status, tailAddr)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return pairing.Invite{ID: id, Endpoint: netip.AddrPortFrom(tailAddr, port)}, nil
+	endpoint, err := pairing.BoundEndpoint(tailAddrs, status.ConnectionServiceStatus)
+	if err != nil {
+		return zero, err
 	}
-	return zero, lastErr
+	return pairing.Invite{ID: id, Endpoint: endpoint}, nil
 }
 
 type deviceConfig struct {
@@ -143,6 +87,11 @@ func applyInvite(client *restClient, invite pairing.Invite) error {
 	if err := refuseSelfInvite(client, invite); err != nil {
 		return err
 	}
+	unlock, err := lockPairing(client.lockPath())
+	if err != nil {
+		return fmt.Errorf("cannot serialize pairing writes: %w", err)
+	}
+	defer unlock()
 	data, err := client.do("GET", "/rest/config/devices", nil)
 	if err != nil {
 		return err
@@ -178,6 +127,15 @@ func applyInvite(client *restClient, invite pairing.Invite) error {
 	defaults, err := client.do("GET", "/rest/config/defaults/device", nil)
 	if err != nil {
 		return err
+	}
+	var policy struct {
+		AllowedNetworks []string `json:"allowedNetworks"`
+	}
+	if err := json.Unmarshal(defaults, &policy); err != nil {
+		return err
+	}
+	if !pairing.RuleAllows(policy.AllowedNetworks, invite.Endpoint.Addr()) {
+		return fmt.Errorf("the device defaults exclude %s", invite.Endpoint.Addr())
 	}
 	var value map[string]any
 	if err := json.Unmarshal(defaults, &value); err != nil {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ncruces/zenity"
 	"github.com/rooindustries/roosync/core/pairing"
@@ -95,11 +97,31 @@ func openInviteGUI(raw string) error {
 		zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
 		return err
 	}
+	warning := ""
+	if data, err := client.do("GET", deviceConfigPath(invite.ID), nil); err == nil {
+		var existing struct {
+			AutoAcceptFolders bool `json:"autoAcceptFolders"`
+			Introducer        bool `json:"introducer"`
+		}
+		if json.Unmarshal(data, &existing) == nil {
+			var facts []string
+			if existing.AutoAcceptFolders {
+				facts = append(facts, "auto-accept folders is on for this existing device, so folders it offers may be accepted automatically")
+			}
+			if existing.Introducer {
+				facts = append(facts, "introducer is on for this existing device, so devices it introduces are added automatically")
+			}
+			if len(facts) > 0 {
+				warning = "\n\nNote: " + strings.Join(facts, "; ") + "."
+			}
+		}
+	}
 	question := fmt.Sprintf(
-		"Connect to this device over Tailscale?\n\nSyncthing ID:\n%s\n\nFingerprint: %s\n\nTailnet endpoint: %s\n\nOnly continue if you expected this exact invite. The other device still has to approve this one, and folders are shared explicitly.",
+		"Connect to this device over Tailscale?\n\nSyncthing ID:\n%s\n\nFingerprint: %s\n\nTailnet endpoint: %s\n\nOnly continue if you expected this exact invite. The other device still has to approve this one, and folders are shared explicitly.%s",
 		invite.ID,
 		invite.Fingerprint(),
 		invite.Endpoint.String(),
+		warning,
 	)
 	err = zenity.Question(question,
 		zenity.Title("Connect with this device?"),

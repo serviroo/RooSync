@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"encoding/xml"
 	"fmt"
 	"net"
@@ -70,9 +73,10 @@ func syncthingConfigPath() (string, error) {
 }
 
 type guiConfig struct {
-	Address string
-	APIKey  string
-	TLS     bool
+	Address   string
+	APIKey    string
+	TLS       bool
+	ConfigDir string
 }
 
 func loadGUIConfig(path string) (guiConfig, error) {
@@ -96,6 +100,7 @@ func loadGUIConfig(path string) (guiConfig, error) {
 	config.Address = parsed.GUI.Address
 	config.APIKey = parsed.GUI.APIKey
 	config.TLS = parsed.GUI.TLS
+	config.ConfigDir = filepath.Dir(path)
 	if config.Address == "" || config.APIKey == "" {
 		return config, fmt.Errorf("the Syncthing configuration has no GUI address or API key yet; open Syncthing once to finish its setup")
 	}
@@ -118,9 +123,14 @@ func loopbackOnlyClient() *http.Client {
 }
 
 type restClient struct {
-	base   string
-	apiKey string
-	http   *http.Client
+	base      string
+	apiKey    string
+	http      *http.Client
+	configDir string
+}
+
+func (c *restClient) lockPath() string {
+	return filepath.Join(c.configDir, "roosync-pair.lock")
 }
 
 func newRESTClient(config guiConfig) (*restClient, error) {
@@ -139,29 +149,99 @@ func newRESTClient(config guiConfig) (*restClient, error) {
 		scheme := "http"
 		if config.TLS {
 			scheme = "https"
+			tlsConfig, err := localGUITLSConfig(config.ConfigDir)
+			if err != nil {
+				return nil, err
+			}
+			if tlsConfig != nil {
+				client.Transport.(*http.Transport).TLSClientConfig = tlsConfig
+			}
 		}
 		return &restClient{
-			base:   scheme + "://localhost",
-			apiKey: config.APIKey,
-			http:   client,
+			base:      scheme + "://localhost",
+			apiKey:    config.APIKey,
+			configDir: config.ConfigDir,
+			http:      client,
 		}, nil
 	}
 	host, port, err := net.SplitHostPort(config.Address)
 	if err != nil {
 		return nil, fmt.Errorf("the Syncthing GUI address %q is not a host and port: %w", config.Address, err)
 	}
+	if host == "" || host == "0.0.0.0" {
+		host = "127.0.0.1"
+	} else if host == "::" || host == "[::]" {
+		host = "::1"
+	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
-		return nil, fmt.Errorf("the Syncthing GUI listens on %q, not a numeric loopback address; roosync-pair only manages a loopback GUI for safety", config.Address)
+		return nil, fmt.Errorf("the Syncthing GUI listens on %q, not a numeric loopback or wildcard address; roosync-pair only manages a loopback GUI for safety", config.Address)
 	}
 	scheme := "http"
+	client := loopbackOnlyClient()
 	if config.TLS {
 		scheme = "https"
+		tlsConfig, err := localGUITLSConfig(config.ConfigDir)
+		if err != nil {
+			return nil, err
+		}
+		if tlsConfig != nil {
+			transport, ok := client.Transport.(*http.Transport)
+			if ok {
+				transport.TLSClientConfig = tlsConfig
+			}
+		}
 	}
 	return &restClient{
-		base:   scheme + "://" + net.JoinHostPort(host, port),
-		apiKey: config.APIKey,
-		http:   loopbackOnlyClient(),
+		base:      scheme + "://" + net.JoinHostPort(host, port),
+		apiKey:    config.APIKey,
+		configDir: config.ConfigDir,
+		http:      client,
+	}, nil
+}
+
+func localGUITLSConfig(configDir string) (*tls.Config, error) {
+	certPath := filepath.Join(configDir, "https-cert.pem")
+	data, err := os.ReadFile(filepath.Clean(certPath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("could not read the Syncthing GUI certificate: %w", err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("the Syncthing GUI certificate %s is not valid PEM", certPath)
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse the Syncthing GUI certificate: %w", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	serverName := leaf.Subject.CommonName
+	if len(leaf.DNSNames) > 0 {
+		serverName = leaf.DNSNames[0]
+	}
+	if serverName == "" && len(leaf.IPAddresses) > 0 {
+		serverName = leaf.IPAddresses[0].String()
+	}
+	if serverName == "" {
+		return nil, fmt.Errorf("the Syncthing GUI certificate has no DNS or IP SAN to verify against")
+	}
+	return &tls.Config{
+		RootCAs:    pool,
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return fmt.Errorf("the Syncthing GUI presented no certificate")
+			}
+			if !bytes.Equal(state.PeerCertificates[0].Raw, leaf.Raw) {
+				return fmt.Errorf("the Syncthing GUI presented a different certificate than the one in its configuration directory")
+			}
+			return nil
+		},
 	}, nil
 }
 

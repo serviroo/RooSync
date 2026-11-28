@@ -240,6 +240,16 @@ way — follows no redirects or proxies, verifies TLS where it is configured,
 and never puts secrets on the command line. There is no browser control API,
 no new RPC service, and no change to the existing sync engine.
 
+Writes from concurrent companion invocations on the same GUI are serialized
+with a per-user lock file in the Syncthing config directory. One limit is
+architectural and stays open: stock Syncthing's REST POST is an unconditional
+upsert with no compare-and-swap, so a third-party tool editing the same
+Syncthing configuration at the exact same moment can still race the
+companion's write. Pairing is not safe to use against a live configuration
+that other software edits concurrently; closing that gap would need a
+compare-and-swap in upstream Syncthing or a managed engine, which is a
+product decision, not something this companion does to your daemon.
+
 ## RooSync and Möbius Sync
 
 | | RooSync | Möbius Sync |

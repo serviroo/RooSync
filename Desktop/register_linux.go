@@ -37,6 +37,7 @@ func registerURLHandler() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	escapedExe := strings.ReplaceAll(exe, "%", "%%")
 	content := fmt.Sprintf(`[Desktop Entry]
 Type=Application
 Name=RooSync Pairing
@@ -45,7 +46,7 @@ Exec=%q open %%u
 Terminal=false
 NoDisplay=true
 MimeType=x-scheme-handler/roosync;
-`, exe)
+`, escapedExe)
 	path := filepath.Join(dir, "roosync-pair.desktop")
 	if existing, err := os.ReadFile(path); err == nil && string(existing) != content {
 		return fmt.Errorf("a different RooSync pairing handler already exists at %s; remove it yourself before registering this one", path)

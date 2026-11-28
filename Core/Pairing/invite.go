@@ -3,8 +3,11 @@ package pairing
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -225,16 +228,17 @@ func (i Invite) Fingerprint() string {
 }
 
 func RuleAllows(rules []string, addr netip.Addr) bool {
+	ip := net.ParseIP(addr.String())
+	if ip == nil {
+		return false
+	}
 	for _, rule := range rules {
 		raw, deny := strings.CutPrefix(rule, "!")
-		prefix, err := netip.ParsePrefix(raw)
+		_, cidr, err := net.ParseCIDR(raw)
 		if err != nil {
 			continue
 		}
-		if prefix.Addr().Is4() != addr.Is4() {
-			continue
-		}
-		if prefix.Contains(addr) {
+		if cidr.Contains(ip) {
 			return !deny
 		}
 	}
@@ -269,6 +273,9 @@ func IntersectWithRanges(rules []string, ranges []string, extraDeny ...string) (
 		rulePrefix, err := netip.ParsePrefix(raw)
 		if err != nil {
 			return nil, fmt.Errorf("the network rule %q is not a valid prefix: %w", rule, err)
+		}
+		if rulePrefix.Addr().Is4In6() && rulePrefix.Bits() >= 96 {
+			rulePrefix = netip.PrefixFrom(rulePrefix.Addr().Unmap(), rulePrefix.Bits()-96)
 		}
 		if deny {
 			out = append(out, rule)
@@ -320,4 +327,109 @@ func contains(list []string, value string) bool {
 		}
 	}
 	return false
+}
+
+type ListenerStatus struct {
+	Error        *string  `json:"error"`
+	LANAddresses []string `json:"lanAddresses"`
+}
+
+func BoundEndpoint(hosts []netip.Addr, services map[string]ListenerStatus) (netip.AddrPort, error) {
+	var zero netip.AddrPort
+	if len(hosts) == 0 {
+		return zero, errors.New("no tailnet addresses to match a listener against")
+	}
+	type candidate struct {
+		port  uint16
+		exact bool
+		key   string
+	}
+	for _, host := range hosts {
+		var candidates []candidate
+		for listen, status := range services {
+			if status.Error != nil && *status.Error != "" {
+				continue
+			}
+			scheme, rest, ok := strings.Cut(listen, "://")
+			if !ok {
+				continue
+			}
+			if scheme != "tcp" && scheme != "tcp4" && scheme != "tcp6" {
+				continue
+			}
+			if scheme == "tcp4" && !host.Is4() {
+				continue
+			}
+			if scheme == "tcp6" && !host.Is6() {
+				continue
+			}
+			bindHost := rest
+			if h, _, err := net.SplitHostPort(rest); err == nil {
+				bindHost = h
+			} else if strings.HasPrefix(rest, "[") {
+				if end := strings.Index(rest, "]"); end >= 0 {
+					bindHost = rest[1:end]
+				}
+			} else if strings.HasPrefix(rest, ":") {
+				bindHost = ""
+			}
+			var exact, wildcard bool
+			if bindHost == "" {
+				wildcard = true
+			} else if addr, err := netip.ParseAddr(bindHost); err == nil {
+				exact = addr == host
+				wildcard = addr.IsUnspecified() && addr.Is4() == host.Is4()
+				if addr.IsUnspecified() && addr.Is6() && host.Is6() {
+					wildcard = true
+				}
+			} else {
+				continue
+			}
+			if !exact && !wildcard {
+				continue
+			}
+			port := boundPort(status.LANAddresses, host)
+			if port == 0 {
+				continue
+			}
+			candidates = append(candidates, candidate{port: port, exact: exact, key: listen})
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].exact != candidates[j].exact {
+				return candidates[i].exact
+			}
+			return candidates[i].key < candidates[j].key
+		})
+		return netip.AddrPortFrom(host, candidates[0].port), nil
+	}
+	return zero, fmt.Errorf("Syncthing has no healthy TCP listener on a wildcard or exact address compatible with the tailnet addresses; enable a TCP listener in the Syncthing connection settings first")
+}
+
+func boundPort(lanAddresses []string, host netip.Addr) uint16 {
+	var port uint16
+	for _, entry := range lanAddresses {
+		_, rest, ok := strings.Cut(entry, "://")
+		if !ok {
+			rest = entry
+		}
+		_, portText, err := net.SplitHostPort(rest)
+		if err != nil {
+			continue
+		}
+		parsed, err := strconv.Atoi(portText)
+		if err != nil || parsed < 1 || parsed > 65535 {
+			continue
+		}
+		if port == 0 {
+			port = uint16(parsed)
+			continue
+		}
+		if port != uint16(parsed) {
+			return 0
+		}
+	}
+	return port
 }
