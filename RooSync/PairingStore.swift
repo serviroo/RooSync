@@ -55,18 +55,20 @@ enum PairingError: LocalizedError {
 }
 
 enum TailscaleInterface {
-    static func tailscaleAddress() -> (host: String, isV6: Bool)? {
+    static func tailscaleAddresses() -> [(host: String, isV6: Bool)] {
         var interfaces: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return nil }
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return [] }
         defer { freeifaddrs(interfaces) }
         var v6ByInterface: [String: String] = [:]
         var v4ByInterface: [String: String] = [:]
+        var order: [String] = []
         var cursor = first
         while true {
             let interface = cursor.pointee
             let name = String(cString: interface.ifa_name)
             let isUp = (interface.ifa_flags & UInt32(IFF_UP)) != 0
             if name.hasPrefix("utun"), isUp, let address = interface.ifa_addr {
+                if !order.contains(name) { order.append(name) }
                 let family = address.pointee.sa_family
                 if family == sa_family_t(AF_INET6) {
                     var host = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
@@ -93,14 +95,19 @@ enum TailscaleInterface {
             guard let next = interface.ifa_next else { break }
             cursor = next
         }
-        for (name, v6) in v6ByInterface {
-            if let v4 = v4ByInterface[name] {
-                return (v4, false)
+        var v4s: [(host: String, isV6: Bool)] = []
+        var v6s: [(host: String, isV6: Bool)] = []
+        for name in order {
+            if let v6 = v6ByInterface[name], let v4 = v4ByInterface[name] {
+                v4s.append((v4, false))
+                v6s.append((v6, true))
+            } else if let v6 = v6ByInterface[name] {
+                v6s.append((v6, true))
             }
-            return (v6, true)
         }
-        return nil
+        return v4s + v6s
     }
+
 
     private static func isTailscaleIPv6(_ host: String) -> Bool {
         guard let address = IPv6Address(host) else { return false }
@@ -162,62 +169,31 @@ extension SyncStore {
 
     func tailscaleInvite() async throws -> PairingInvite {
         try await coreStartupTask.value
-        guard let tailscale = TailscaleInterface.tailscaleAddress() else {
+        let candidates = TailscaleInterface.tailscaleAddresses()
+        guard !candidates.isEmpty else {
             throw PairingError.tailscaleNotFound
         }
         let status = try await api.systemStatus()
         guard let myID = status["myID"] as? String, !myID.isEmpty else {
             throw APIError.invalidResponse
         }
-        guard let services = status["connectionServiceStatus"] as? [String: Any] else {
+        guard let statusJSON = try? JSONSerialization.data(withJSONObject: status),
+              let statusText = String(data: statusJSON, encoding: .utf8) else {
+            throw APIError.invalidResponse
+        }
+        var error: NSError?
+        let endpointText = RoosyncmobilePairingBoundEndpoint(
+            candidates.map(\.host).joined(separator: ","),
+            statusText,
+            &error
+        )
+        if let error { throw error }
+        guard !endpointText.isEmpty else { throw PairingError.noTCPListener }
+        guard let encodedEndpoint = endpointText.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
             throw PairingError.noTCPListener
         }
-        guard let port = tcpListenerPort(services: services, host: tailscale.host, isV6: tailscale.isV6) else {
-            throw PairingError.noTCPListener
-        }
-        let endpoint: String
-        if tailscale.isV6 {
-            endpoint = "[\(tailscale.host)]:\(port)"
-        } else {
-            endpoint = "\(tailscale.host):\(port)"
-        }
-        let rawURL = "roosync://pair/v1?id=\(myID)&endpoint=\(endpoint.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? endpoint)"
+        let rawURL = "roosync://pair/v1?id=\(myID)&endpoint=\(encodedEndpoint)"
         return try PairingInvite.parse(rawURL)
-    }
-
-    private func tcpListenerPort(services: [String: Any], host: String, isV6: Bool) -> Int? {
-        var wildcardPort: Int?
-        var exactPort: Int?
-        for (listen, info) in services {
-            guard listen.hasPrefix("tcp"), listen.contains("://") else { continue }
-            if let entry = info as? [String: Any], let failure = entry["error"] as? String, !failure.isEmpty {
-                continue
-            }
-            guard let schemeEnd = listen.range(of: "://") else { continue }
-            let hostport = String(listen[schemeEnd.upperBound...])
-            guard let (listenHost, port) = splitHostPort(hostport) else { continue }
-            if listenHost == host {
-                exactPort = port
-            } else if listenHost == "0.0.0.0", !isV6 {
-                wildcardPort = wildcardPort ?? port
-            } else if listenHost == "::", isV6 {
-                wildcardPort = wildcardPort ?? port
-            }
-        }
-        return exactPort ?? wildcardPort
-    }
-
-    private func splitHostPort(_ hostport: String) -> (String, Int)? {
-        if hostport.hasPrefix("["), let closing = hostport.firstIndex(of: "]") {
-            let host = String(hostport[hostport.index(after: hostport.startIndex)..<closing])
-            let rest = hostport[hostport.index(after: closing)...]
-            guard rest.hasPrefix(":"), let port = Int(rest.dropFirst()) else { return nil }
-            return (host, port)
-        }
-        guard let colon = hostport.lastIndex(of: ":") else { return nil }
-        let host = String(hostport[..<colon])
-        guard let port = Int(hostport[hostport.index(after: colon)...]) else { return nil }
-        return (host, port)
     }
 
     func connectInvite(_ invite: PairingInvite) async throws {
@@ -225,37 +201,29 @@ extension SyncStore {
         await networkGate.acquire()
         do {
             defer { networkGate.release() }
+            // One read of the persisted flag under the gate; the published
+            // preferences may be stale relative to a concurrent Settings save.
+            let lanOnly = UserDefaults.standard.bool(forKey: "lanOnly")
             let freshID = try await api.status()
             guard Self.canonicalID(invite.id) != Self.canonicalID(freshID) else {
                 throw PairingError.selfInvite
             }
-            let configurations = try await api.deviceConfigurations()
-            let existing = configurations.first { configuration in
-                guard let id = configuration["deviceID"] as? String else { return false }
-                return Self.canonicalID(id) == Self.canonicalID(invite.id)
-            }
-            if let existing {
-                let originalRules: [String]
-                if preferences.lanOnly, let saved = originalAllowedNetworks(deviceID: invite.id) {
-                    originalRules = saved
-                } else {
-                    originalRules = existing["allowedNetworks"] as? [String] ?? []
+            var originalJSON = "null"
+            if lanOnly, let saved = originalAllowedNetworks(deviceID: invite.id) {
+                let data = try JSONSerialization.data(withJSONObject: saved)
+                guard let text = String(data: data, encoding: .utf8) else {
+                    throw APIError.invalidResponse
                 }
-                if !originalRules.isEmpty, !networkRulesAllow(originalRules, host: invite.endpointHost) {
-                    throw PairingError.restrictionConflict(originalRules.joined(separator: ", "))
-                }
+                originalJSON = text
             }
-            var effectiveNetworks = [invite.network]
-            if preferences.lanOnly {
-                effectiveNetworks = try intersectNetworksForLANOnly([invite.network])
-            }
-            if existing != nil {
-                try await api.pinDevice(invite.id, address: invite.address, networks: effectiveNetworks)
-            } else {
-                try await api.addPairedDevice(id: invite.id, address: invite.address, allowedNetworks: effectiveNetworks)
-            }
+            // The native transaction validates the device's network policy
+            // and either writes the complete pin or leaves the config untouched.
+            var applyError: NSError?
+            RoosyncmobilePairingApplyDevice(invite.url, lanOnly, originalJSON, &applyError)
+            if let applyError { throw applyError }
+            let effectiveNetworks = try lanOnly ? intersectNetworksForLANOnly([invite.network]) : [invite.network]
             try await verifySavedPairing(invite, networks: effectiveNetworks)
-            if preferences.lanOnly {
+            if lanOnly {
                 setOriginalAllowedNetworks([invite.network], deviceID: invite.id)
             }
         }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BUNDLE_ID="com.rooindustries.roosync"
@@ -12,6 +13,7 @@ PEER_VAULT="$E2E_DIR/peer-vault"
 SIMULATOR_UDID=""
 SIMULATOR_CREATED=0
 PEER_PID=""
+PEER2_PID=""
 RESULTS=()
 
 mkdir -p "$E2E_DIR"
@@ -28,6 +30,10 @@ FOLDER_ID="roosync-pairing-vault"
 cleanup() {
 	local status=$?
 	trap - EXIT
+	if [[ -n "$PEER2_PID" ]]; then
+		kill "$PEER2_PID" >/dev/null 2>&1 || true
+		wait "$PEER2_PID" >/dev/null 2>&1 || true
+	fi
 	if [[ -n "$PEER_PID" ]]; then
 		kill "$PEER_PID" >/dev/null 2>&1 || true
 		wait "$PEER_PID" >/dev/null 2>&1 || true
@@ -50,7 +56,19 @@ fail() {
 }
 
 [[ -x "$SYNCTHING_BIN" ]] || fail "No Syncthing binary at $SYNCTHING_BIN"
-[[ -d "$ROOT/Frameworks/RooSyncCore.xcframework" ]] || "$ROOT/Scripts/build-core.sh" >/dev/null 2>&1
+framework_stale() {
+	local framework="$ROOT/Frameworks/RooSyncCore.xcframework"
+	[[ -d "$framework" ]] || return 0
+	local newest
+	newest="$(find "$ROOT/Core" "$ROOT/Scripts/build-core.sh" -type f -newer "$framework" 2>/dev/null | head -1)"
+	[[ -n "$newest" ]]
+}
+if framework_stale; then
+	"$ROOT/Scripts/build-core.sh" >"$E2E_DIR/core-build.log" 2>&1 || {
+		tail -30 "$E2E_DIR/core-build.log" >&2 || true
+		fail "building the embedded core failed; see $E2E_DIR/core-build.log"
+	}
+fi
 [[ -d "$ROOT/Frameworks/RooSyncCore.xcframework" ]] || fail "RooSyncCore.xcframework missing and build-core.sh did not produce it."
 
 export PATH="/opt/homebrew/bin:$PATH"
@@ -133,9 +151,11 @@ APP_GUI="127.0.0.1:$APP_GUI_PORT"
 XCTESTRUN="$(find "$DERIVED_DATA/Build/Products" -maxdepth 1 -name '*.xctestrun' | head -1)"
 [[ -f "$XCTESTRUN" ]] || fail "xctestrun file missing"
 PATCHED_XCTESTRUN="$XCTESTRUN"
-python3 - "$XCTESTRUN" "$PATCHED_XCTESTRUN" "$INVITE" "$PEER_ID" "$ENDPOINT" "$APP_GUI" "$FOLDER_ID" <<'PY'
-import plistlib, sys
-src, dst, invite, peer_id, endpoint, gui, folder = sys.argv[1:]
+LAN_MARKER_PREFIX="lan-marker-$RUN_ID"
+ROOSYNC_FIXTURE_PEER_API_KEY="$PEER_API_KEY" python3 - "$XCTESTRUN" "$PATCHED_XCTESTRUN" "$INVITE" "$PEER_ID" "$ENDPOINT" "$APP_GUI" "$FOLDER_ID" \
+	"127.0.0.1:$PEER_GUI_PORT" "$PEER_VAULT" "$LAN_MARKER_PREFIX" <<'PY'
+import os, plistlib, sys
+src, dst, invite, peer_id, endpoint, gui, folder, peer_gui, peer_vault, marker_prefix = sys.argv[1:]
 with open(src, "rb") as handle:
     plist = plistlib.load(handle)
 env = {
@@ -144,6 +164,10 @@ env = {
     "ROOSYNC_PAIRING_ENDPOINT": endpoint,
     "ROOSYNC_TEST_GUI_ADDRESS": gui,
     "ROOSYNC_PAIRING_FOLDER_ID": folder,
+    "ROOSYNC_PAIRING_PEER_GUI": peer_gui,
+    "ROOSYNC_PAIRING_PEER_API_KEY": os.environ["ROOSYNC_FIXTURE_PEER_API_KEY"],
+    "ROOSYNC_PAIRING_PEER_VAULT": peer_vault,
+    "ROOSYNC_PAIRING_LAN_MARKER_PREFIX": marker_prefix,
 }
 for key, value in plist.items():
     if isinstance(value, dict) and "EnvironmentVariables" in value:
@@ -294,6 +318,118 @@ for _ in $(seq 1 60); do
 done
 [[ "$returned" == 1 ]] || fail "the app sentinel never arrived on the peer"
 RESULTS+=("transfer-app-to-peer:green")
+
+run_test lan testPairingLANPolicyDisconnectAndRestore || failures=$((failures+1))
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+lan_marker="$(find "$APP_DATA" -name "$LAN_MARKER_PREFIX-*.txt" 2>/dev/null | head -1 || true)"
+if [[ -n "$lan_marker" ]] && grep -q "lan-marker $LAN_MARKER_PREFIX-" "$lan_marker" 2>/dev/null; then
+	RESULTS+=("lan-marker-in-app-container:green")
+else
+	RESULTS+=("lan-marker-in-app-container:red")
+	failures=$((failures+1))
+fi
+relaunch_app
+KEY="$(wait_for_app_key || true)"
+[[ -n "$KEY" ]] || fail "app REST unavailable after the LAN policy test"
+app_api GET /rest/config/devices "$KEY" > "$E2E_DIR/app-devices-after-lan.json" || fail "could not read app devices after the LAN policy test"
+PIN_REPORT="$(python3 "$E2E_DIR/check_pin.py" "$PEER_ID" "tcp://$ENDPOINT" "$TAILSCALE_IP/32" "$E2E_DIR/app-devices-after-lan.json" 2>/dev/null)" && PIN_OK=yes || PIN_OK=no
+printf 'pin report after LAN restore: %s\n' "$PIN_REPORT" >&2
+if [[ "$PIN_OK" == yes ]]; then
+	RESULTS+=("pin-restored-after-lan:exact")
+else
+	RESULTS+=("pin-restored-after-lan:red")
+	failures=$((failures+1))
+fi
+
+OFFER_FOLDER_ID="roosync-two-offers"
+OFFER_HOME="$E2E_DIR/offer-peer"
+read -r PEER2_GUI_PORT PEER2_SYNC_PORT < <(python3 -c 'import socket; a=socket.socket(); b=socket.socket(); a.bind(("127.0.0.1",0)); b.bind(("127.0.0.1",0)); print(a.getsockname()[1], b.getsockname()[1]); a.close(); b.close()') || fail "no free ports for the second peer"
+for port in "$PEER2_GUI_PORT" "$PEER2_SYNC_PORT"; do
+	[[ "$port" =~ ^[0-9]+$ && "$port" != 8384 && "$port" != "$APP_GUI_PORT" && "$port" != "$PEER_GUI_PORT" && "$port" != "$PEER_SYNC_PORT" ]] || fail "second peer port $port is unusable"
+done
+mkdir -p "$OFFER_HOME" "$E2E_DIR/offer-vault-first" "$E2E_DIR/offer-vault-other"
+STNODEFAULTFOLDER=1 "$SYNCTHING_BIN" generate --home "$OFFER_HOME" >/dev/null 2>&1 || fail "second peer config generation failed"
+PEER2_API_KEY="$(python3 - "$OFFER_HOME/config.xml" "$PEER2_GUI_PORT" "$PEER2_SYNC_PORT" <<'PY'
+import sys, xml.etree.ElementTree as ET
+path, gui_port, sync_port = sys.argv[1:]
+tree = ET.parse(path)
+gui, opts = tree.getroot().find("gui"), tree.getroot().find("options")
+def child(parent, tag):
+    node = parent.find(tag)
+    return node if node is not None else ET.SubElement(parent, tag)
+child(gui, "address").text = f"127.0.0.1:{gui_port}"
+for node in opts.findall("listenAddress"):
+    opts.remove(node)
+ET.SubElement(opts, "listenAddress").text = f"tcp://127.0.0.1:{sync_port}"
+for tag in ("globalAnnounceEnabled", "localAnnounceEnabled", "natEnabled", "relaysEnabled"):
+    child(opts, tag).text = "false"
+tree.write(path)
+print(gui.findtext("apikey") or "")
+PY
+)" || fail "second peer config could not be prepared"
+[[ -n "$PEER2_API_KEY" ]] || fail "second peer API key missing"
+STNORESTART=1 STNOUPGRADE=1 "$SYNCTHING_BIN" serve --home "$OFFER_HOME" --no-browser >"$OFFER_HOME/log.txt" 2>&1 &
+PEER2_PID=$!
+peer2_api() { ( PEER_GUI_PORT="$PEER2_GUI_PORT"; PEER_API_KEY="$PEER2_API_KEY"; peer_api "$@" ); }
+for _ in $(seq 1 60); do
+	curl --noproxy '*' -fsS -o /dev/null "http://127.0.0.1:$PEER2_GUI_PORT/rest/noauth/health" 2>/dev/null && break
+	sleep 1
+done
+PEER2_ID="$(peer2_api GET /rest/system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')" || fail "second peer REST did not start"
+[[ -n "$PEER2_ID" && "$PEER2_ID" != "$PEER_ID" && "$PEER2_ID" != "$APP_ID" ]] || fail "second peer device ID missing or not distinct"
+curl --noproxy '*' -fsS -o /dev/null -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+	--data-binary "{\"deviceID\": \"$PEER2_ID\", \"name\": \"Other Offer Peer\", \"addresses\": [\"tcp://127.0.0.1:$PEER2_SYNC_PORT\"], \"introducer\": false, \"autoAcceptFolders\": false}" \
+	"http://$APP_GUI/rest/config/devices" || fail "could not register the second peer on the app"
+peer2_api POST /rest/config/devices "{\"deviceID\": \"$APP_ID\", \"name\": \"simulator-app\", \"addresses\": [\"dynamic\"], \"compression\": \"metadata\", \"introducer\": false, \"autoAcceptFolders\": false}" >/dev/null || fail "second peer could not approve the app"
+offer_folder() { printf '{"id": "%s", "label": "%s", "path": "%s", "type": "sendreceive", "devices": [{"deviceID": "%s"}, {"deviceID": "%s"}]}' "$OFFER_FOLDER_ID" "$1" "$2" "$APP_ID" "$3"; }
+peer_api POST /rest/config/folders "$(offer_folder "First Offered Vault" "$E2E_DIR/offer-vault-first" "$PEER_ID")" >/dev/null || fail "first peer could not offer the folder"
+peer2_api POST /rest/config/folders "$(offer_folder "Other Offered Vault" "$E2E_DIR/offer-vault-other" "$PEER2_ID")" >/dev/null || fail "second peer could not offer the folder"
+offers_ready=no
+for _ in $(seq 1 90); do
+	if app_api GET /rest/cluster/pending/folders "$KEY" 2>/dev/null | python3 -c 'import json,sys; o=json.load(sys.stdin).get(sys.argv[1],{}).get("offeredBy",{}); sys.exit(0 if sorted(o)==sorted(sys.argv[2:]) else 1)' "$OFFER_FOLDER_ID" "$PEER_ID" "$PEER2_ID" 2>/dev/null; then
+		offers_ready=yes
+		break
+	fi
+	sleep 2
+done
+[[ "$offers_ready" == yes ]] || fail "the app never saw both peers offering $OFFER_FOLDER_ID"
+RESULTS+=("two-offers-pending:both")
+
+run_test two-offers testPairingAcceptsBothOffersForOneFolder || failures=$((failures+1))
+relaunch_app
+KEY="$(wait_for_app_key || true)"
+[[ -n "$KEY" ]] || fail "app REST unavailable after the two-offer test"
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+cat > "$E2E_DIR/check_two_offers.py" <<'PY'
+import json, os, sys
+folders_path, vaults, fid, *ids = sys.argv[1:]
+labels = ("First Offered Vault", "Other Offered Vault")
+matches = [f for f in json.load(open(folders_path)) if f.get("id") == fid]
+folder = matches[0] if len(matches) == 1 else {}
+leaf = os.path.basename((folder.get("path") or "").rstrip("/"))
+devices = [d.get("deviceID") for d in folder.get("devices") or []]
+dirs = sorted(n for n in os.listdir(vaults) if n.startswith(labels) and os.path.isdir(os.path.join(vaults, n))) if os.path.isdir(vaults) else []
+print(f"matches:{len(matches)} label:{folder.get('label')!r} leaf:{leaf!r} devices:{len(devices)} vault-dirs:{dirs}")
+ok = (len(matches) == 1 and folder.get("label") == labels[0] and leaf == labels[0]
+      and len(devices) == len(ids) and sorted(devices) == sorted(ids) and len(dirs) == 1)
+raise SystemExit(0 if ok else 1)
+PY
+TWO_OFFERS_OK=no
+for _ in $(seq 1 15); do
+	if app_api GET /rest/config/folders "$KEY" > "$E2E_DIR/app-folders-two-offers.json" 2>/dev/null &&
+		TWO_OFFERS_REPORT="$(python3 "$E2E_DIR/check_two_offers.py" "$E2E_DIR/app-folders-two-offers.json" "$APP_DATA/Documents/Vaults" "$OFFER_FOLDER_ID" "$APP_ID" "$PEER_ID" "$PEER2_ID" 2>&1)"; then
+		TWO_OFFERS_OK=yes
+		break
+	fi
+	sleep 2
+done
+printf 'two offers report: %s\n' "${TWO_OFFERS_REPORT:-none}" >&2
+if [[ "$TWO_OFFERS_OK" == yes ]]; then
+	RESULTS+=("two-offers-one-path-both-shared:green")
+else
+	RESULTS+=("two-offers-one-path-both-shared:red")
+	failures=$((failures+1))
+fi
 
 if (( failures > 0 )); then
 	fail "$failures pairing test(s) red; see $E2E_DIR"

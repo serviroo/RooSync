@@ -5,6 +5,10 @@ struct PairingConnectView: View {
     @StateObject private var store = SyncStore.shared
     @State private var connectError: String?
     @State private var isConnecting = false
+    @State private var existingDeviceWarning: String?
+    @State private var warningPreflightDone = false
+    @State private var preflightError: String?
+    @State private var isLoadingPreflight = false
     let invite: PairingInvite
     var onConnected: (() -> Void)?
 
@@ -27,6 +31,28 @@ struct PairingConnectView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                if let existingDeviceWarning {
+                    Section {
+                        Text(existingDeviceWarning)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("invite-existing-device-warning")
+                    }
+                }
+                if let preflightError {
+                    Section {
+                        Text(preflightError)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("invite-preflight-error")
+                        Button {
+                            Task { await loadExistingDeviceWarning() }
+                        } label: {
+                            Label("Try again", systemImage: "arrow.clockwise")
+                        }
+                        .accessibilityIdentifier("invite-preflight-retry")
+                        .disabled(isLoadingPreflight)
+                    }
+                }
                 if let connectError {
                     Section {
                         Text(connectError)
@@ -35,6 +61,7 @@ struct PairingConnectView: View {
                     }
                 }
             }
+            .task { await loadExistingDeviceWarning() }
             .navigationTitle("Connect with this device?")
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(isConnecting)
@@ -52,13 +79,48 @@ struct PairingConnectView: View {
                     Button {
                         connect()
                     } label: {
-                        Label(isConnecting ? "Connecting…" : "Connect", systemImage: "link")
+                        Text(isConnecting ? "Connecting…" : "Connect")
                     }
                     .accessibilityIdentifier("invite-connect")
-                    .disabled(isConnecting)
+                    .disabled(isConnecting || !warningPreflightDone)
                 }
             }
         }
+    }
+
+    private func loadExistingDeviceWarning() async {
+        guard !isLoadingPreflight else { return }
+        isLoadingPreflight = true
+        defer { isLoadingPreflight = false }
+        warningPreflightDone = false
+        preflightError = nil
+        existingDeviceWarning = nil
+        let canonical = SyncStore.canonicalDeviceID(invite.id)
+        let configs: [[String: Any]]
+        do {
+            configs = try await store.existingDeviceConfigurations()
+        } catch {
+            let reason = error.localizedDescription
+            preflightError = String(localized: "Could not check the existing device entry: \(reason). Try again before connecting.")
+            return
+        }
+        for config in configs {
+            guard let id = config["deviceID"] as? String,
+                  SyncStore.canonicalDeviceID(id) == canonical else { continue }
+            var facts: [String] = []
+            if config["autoAcceptFolders"] as? Bool == true {
+                facts.append("auto-accept folders is ON for this existing device, so folders it offers may be accepted automatically")
+            }
+            if config["introducer"] as? Bool == true {
+                facts.append("introducer is ON for this existing device, so devices it introduces are added automatically")
+            }
+            if !facts.isEmpty {
+                existingDeviceWarning = "This device is already configured: " + facts.joined(separator: "; ") + ". Pairing never shares a folder by itself."
+            }
+            warningPreflightDone = true
+            return
+        }
+        warningPreflightDone = true
     }
 
     private func connect() {

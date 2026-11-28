@@ -24,6 +24,16 @@ export PATH="$(go env GOPATH)/bin:$PATH"
 go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION"
 gomobile init
 
+PATCH_FILE="$ROOT/Core/syncthing-close-on-network-change.patch"
+if git -C "$SOURCE_DIR" apply --reverse --check "$PATCH_FILE" >/dev/null 2>&1; then
+	:
+elif git -C "$SOURCE_DIR" apply --check "$PATCH_FILE" >/dev/null 2>&1; then
+	git -C "$SOURCE_DIR" apply "$PATCH_FILE"
+else
+	printf 'the embedded Syncthing source drifted from the pinned close-on-network-change patch\n' >&2
+	exit 1
+fi
+
 mkdir -p "$SOURCE_DIR/lib/roosyncmobile" "$SOURCE_DIR/lib/roospairing"
 cp "$ROOT/Core/Go/bridge.go" "$SOURCE_DIR/lib/roosyncmobile/bridge.go"
 cp "$ROOT/Core/Go/pairing.go" "$SOURCE_DIR/lib/roosyncmobile/pairing.go"

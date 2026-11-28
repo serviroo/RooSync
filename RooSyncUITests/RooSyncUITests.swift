@@ -264,7 +264,7 @@ final class RooSyncUITests: XCTestCase {
     func testAcceptingOfferForExistingFolderSharesWithoutReplacingIt() {
         let app = XCUIApplication()
         app.launch()
-        let accept = app.buttons["accept-folder-roosync-e2e-existing-offer"]
+        let accept = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-roosync-e2e-existing-offer-")).firstMatch
         XCTAssertTrue(accept.waitForExistence(timeout: 60))
         accept.tap()
         XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
@@ -348,7 +348,7 @@ final class RooSyncUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         let decomposedID = "cafe\u{0301}-e2e"
-        let accept = app.buttons["accept-folder-\(decomposedID)"]
+        let accept = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-\(decomposedID)-")).firstMatch
         XCTAssertTrue(accept.waitForExistence(timeout: 60))
         accept.tap()
         XCTAssertTrue(app.alerts.staticTexts["A folder ID differs only by Unicode normalization; RooSync stopped to avoid sharing the wrong folder."].waitForExistence(timeout: 10))
@@ -391,11 +391,11 @@ final class RooSyncUITests: XCTestCase {
     func testAcceptingUnsafeFolderLabelsUsesSafePaths() {
         let app = XCUIApplication()
         app.launch()
-        let slashOffer = app.buttons["accept-folder-roosync-e2e-slash-label"]
+        let slashOffer = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-roosync-e2e-slash-label-")).firstMatch
         XCTAssertTrue(slashOffer.waitForExistence(timeout: 60))
         slashOffer.tap()
         XCTAssertTrue(slashOffer.waitForNonExistence(timeout: 30))
-        let emptyOffer = app.buttons["accept-folder-roosync-e2e-empty-label"]
+        let emptyOffer = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-roosync-e2e-empty-label-")).firstMatch
         XCTAssertTrue(emptyOffer.waitForExistence(timeout: 30))
         emptyOffer.tap()
         XCTAssertTrue(emptyOffer.waitForNonExistence(timeout: 30))
@@ -423,7 +423,7 @@ final class RooSyncUITests: XCTestCase {
 
         let folderIDs = ["roosync-e2e-blank-label-offer", "roosync-e2e-unlabeled-offer"]
         for folderID in folderIDs {
-            let accept = app.buttons["accept-folder-\(folderID)"]
+            let accept = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-\(folderID)-")).firstMatch
             accept.tap()
             XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
         }
@@ -982,15 +982,17 @@ final class RooSyncUITests: XCTestCase {
     @MainActor
     func testPairingAcceptSharedFolder() {
         let environment = ProcessInfo.processInfo.environment
-        guard let folderID = environment["ROOSYNC_PAIRING_FOLDER_ID"], !folderID.isEmpty else {
-            XCTFail("The pairing folder fixture was not provided.")
+        guard let folderID = environment["ROOSYNC_PAIRING_FOLDER_ID"], !folderID.isEmpty,
+              let peerID = environment["ROOSYNC_PAIRING_PEER_ID"], !peerID.isEmpty else {
+            XCTFail("The pairing folder and peer fixtures were not provided.")
             return
         }
         let app = pairingApp()
         app.launch()
         XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
 
-        let acceptButton = app.buttons["accept-folder-\(folderID)"]
+        // The identifier carries the full sharing device ID, not a prefix.
+        let acceptButton = app.buttons["accept-folder-\(folderID)-\(peerID)"]
         XCTAssertTrue(acceptButton.waitForExistence(timeout: 60), "The shared folder offer never appeared.")
         attachScreenshot(named: "pairing-folder-offer")
         acceptButton.tap()
@@ -1000,6 +1002,155 @@ final class RooSyncUITests: XCTestCase {
             "The accepted folder never appeared in the folder list."
         )
         attachScreenshot(named: "pairing-folder-accepted")
+    }
+
+    @MainActor
+    func testPairingAcceptsBothOffersForOneFolder() {
+        guard let firstPeerID = ProcessInfo.processInfo.environment["ROOSYNC_PAIRING_PEER_ID"], !firstPeerID.isEmpty else {
+            XCTFail("The pairing peer ID fixture was not provided.")
+            return
+        }
+        let folderID = "roosync-two-offers"
+        let prefix = "accept-folder-\(folderID)-"
+        let firstIdentifier = prefix + firstPeerID
+        let app = pairingApp()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+
+        let firstAccept = app.buttons[firstIdentifier]
+        let otherAccept = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", prefix, firstIdentifier)
+        ).firstMatch
+        guard firstAccept.waitForExistence(timeout: 60), otherAccept.waitForExistence(timeout: 30) else {
+            XCTFail("Both peers' offers for the one folder must be pending before accepting.")
+            return
+        }
+        XCTAssertNotEqual(otherAccept.identifier, firstIdentifier)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix)).count, 2)
+        attachScreenshot(named: "pairing-two-offers-pending")
+
+        firstAccept.tap()
+        otherAccept.tap()
+        XCTAssertTrue(firstAccept.waitForNonExistence(timeout: 30), "The first offer stayed pending.")
+        XCTAssertTrue(otherAccept.waitForNonExistence(timeout: 30), "The other offer stayed pending.")
+        XCTAssertTrue(visibleFolderRow(folderID, in: app).exists)
+        XCTAssertEqual(
+            app.buttons.matching(identifier: "folder-row-\(folderID)").count,
+            1,
+            "The folder offered by both peers must exist once."
+        )
+        attachScreenshot(named: "pairing-two-offers-accepted")
+    }
+
+    @MainActor
+    func testPairingLANPolicyDisconnectAndRestore() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let folderID = environment["ROOSYNC_PAIRING_FOLDER_ID"], !folderID.isEmpty,
+              let peerVault = environment["ROOSYNC_PAIRING_PEER_VAULT"], !peerVault.isEmpty,
+              let markerPrefix = environment["ROOSYNC_PAIRING_LAN_MARKER_PREFIX"], !markerPrefix.isEmpty,
+              let peer = PeerREST(environment: environment) else {
+            XCTFail("The LAN policy fixtures (loopback peer REST, vault, marker prefix) were not provided.")
+            return
+        }
+        let app = pairingApp()
+        app.launch()
+        let ownID = app.staticTexts["device-id"]
+        XCTAssertTrue(ownID.waitForExistence(timeout: 30))
+        let appID = ownID.label
+        XCTAssertEqual(appID.count, 63, "The app did not show its full device ID.")
+
+        setLANOnly(false, in: app)
+        XCTAssertTrue(
+            waitUntil(timeout: 150) { peer.isConnected(appID) == true },
+            "The app never connected to the disposable peer before LAN only was enabled."
+        )
+        let firstAppState = app.state
+        XCTAssertEqual(firstAppState, .runningForeground)
+        attachScreenshot(named: "lan-policy-connected-before")
+
+        setLANOnly(true, in: app)
+        XCTAssertTrue(
+            waitUntil(timeout: 60) { peer.isConnected(appID) == false },
+            "Enabling LAN only did not disconnect the tailnet peer."
+        )
+        XCTAssertEqual(app.state, .runningForeground, "The app must stay alive while blocked.")
+
+        let marker = "\(markerPrefix)-\(UUID().uuidString).txt"
+        let markerURL = URL(fileURLWithPath: peerVault).appendingPathComponent(marker)
+        try "lan-marker \(marker)\n".write(to: markerURL, atomically: true, encoding: .utf8)
+        _ = peer.request("POST", "/rest/db/scan", query: ["folder": folderID])
+        XCTAssertTrue(
+            waitUntil(timeout: 60) { peer.request("GET", "/rest/db/file", query: ["folder": folderID, "file": marker]).status == 200 },
+            "The peer never indexed the fresh marker."
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 60) { peer.remoteNeed(folderID, appID)?.contains(marker) == true },
+            "The peer does not report the blocked app as needing the marker."
+        )
+        let blockedDeadline = Date().addingTimeInterval(15)
+        while Date() < blockedDeadline {
+            XCTAssertEqual(peer.isConnected(appID), false, "The peer reconnected while LAN only was on.")
+            XCTAssertEqual(peer.remoteNeed(folderID, appID)?.contains(marker), true, "The marker arrived while LAN only was on.")
+            Thread.sleep(forTimeInterval: 3)
+        }
+        XCTAssertEqual(app.state, .runningForeground)
+        attachScreenshot(named: "lan-policy-blocked")
+
+        setLANOnly(false, in: app)
+        XCTAssertTrue(
+            waitUntil(timeout: 150) { peer.isConnected(appID) == true },
+            "Disabling LAN only did not reconnect the tailnet peer."
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 150) {
+                peer.remoteNeed(folderID, appID).map { !$0.contains(marker) } == true
+                    && peer.completion(folderID, appID) == 100
+            },
+            "The marker never reached the app after LAN only was disabled."
+        )
+        XCTAssertEqual(app.state, .runningForeground, "The same app instance must still be running after restore.")
+        attachScreenshot(named: "lan-policy-restored")
+    }
+
+    @MainActor
+    private func setLANOnly(_ enabled: Bool, in app: XCUIApplication) {
+        let settingsTab = app.tabBars.buttons["Settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 20))
+        settingsTab.tap()
+        let toggle = app.switches["settings-lan-only"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 20))
+        let wanted = enabled ? "1" : "0"
+        if (toggle.value as? String) != wanted {
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        }
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", wanted), object: toggle)], timeout: 10),
+            .completed,
+            "The LAN only switch did not change."
+        )
+        let save = app.buttons["settings-save"]
+        let list = app.collectionViews.firstMatch
+        for _ in 0..<8 where !(save.exists && save.isHittable) {
+            list.swipeUp()
+        }
+        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        save.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { save.label == "Save settings" && save.isEnabled },
+            "Saving settings never finished."
+        )
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Saving LAN only surfaced an error.")
+        list.swipeDown()
+    }
+
+    @MainActor
+    private func waitUntil(timeout: TimeInterval, poll: TimeInterval = 2, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(poll))
+        } while Date() < deadline
+        return condition()
     }
 
     @MainActor
@@ -1185,7 +1336,7 @@ final class RooSyncUITests: XCTestCase {
 
     @MainActor
     private func pendingFolderRow(_ folderID: String, in app: XCUIApplication) -> XCUIElement {
-        app.cells.containing(.button, identifier: "accept-folder-\(folderID)").firstMatch
+        app.cells.containing(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-\(folderID)-")).firstMatch
     }
 
     @MainActor
@@ -1218,5 +1369,85 @@ final class RooSyncUITests: XCTestCase {
     @MainActor
     private func openFolder(_ folderID: String, in app: XCUIApplication) {
         visibleFolderRow(folderID, in: app).tap()
+    }
+}
+
+private struct PeerREST {
+    let base: URL
+    private let apiKey: String
+
+    init?(environment: [String: String]) {
+        guard let gui = environment["ROOSYNC_PAIRING_PEER_GUI"], gui.hasPrefix("127.0.0.1:"),
+              let key = environment["ROOSYNC_PAIRING_PEER_API_KEY"], !key.isEmpty,
+              let base = URL(string: "http://\(gui)") else {
+            return nil
+        }
+        self.base = base
+        self.apiKey = key
+    }
+
+    func request(_ method: String, _ path: String, query: [String: String] = [:]) -> (status: Int, data: Data?) {
+        var components = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+        if !query.isEmpty {
+            components?.queryItems = query.sorted(by: { $0.key < $1.key }).map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        guard let url = components?.url else { return (0, nil) }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.httpMethod = method
+        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let box = ResponseBox()
+        session.dataTask(with: request) { data, response, _ in
+            box.store((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        }.resume()
+        return box.wait(seconds: 15)
+    }
+
+    private final class ResponseBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let done = DispatchSemaphore(value: 0)
+        private var status = 0
+        private var data: Data?
+
+        func store(_ status: Int, _ data: Data?) {
+            lock.lock()
+            self.status = status
+            self.data = data
+            lock.unlock()
+            done.signal()
+        }
+
+        func wait(seconds: Double) -> (status: Int, data: Data?) {
+            guard done.wait(timeout: .now() + seconds) == .success else { return (0, nil) }
+            lock.lock()
+            defer { lock.unlock() }
+            return (status, data)
+        }
+    }
+
+    private func json(_ path: String, query: [String: String] = [:]) -> [String: Any]? {
+        let response = request("GET", path, query: query)
+        guard response.status == 200, let data = response.data else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    func isConnected(_ deviceID: String) -> Bool? {
+        guard let value = json("/rest/system/connections"),
+              let connections = value["connections"] as? [String: Any] else { return nil }
+        guard let entry = connections[deviceID] as? [String: Any] else { return false }
+        return entry["connected"] as? Bool ?? false
+    }
+
+    func remoteNeed(_ folderID: String, _ deviceID: String) -> [String]? {
+        guard let value = json("/rest/db/remoteneed", query: ["folder": folderID, "device": deviceID, "perpage": "1000"]) else { return nil }
+        let files = value["files"] as? [[String: Any]] ?? []
+        return files.compactMap { $0["name"] as? String }
+    }
+
+    func completion(_ folderID: String, _ deviceID: String) -> Double? {
+        json("/rest/db/completion", query: ["folder": folderID, "device": deviceID])?["completion"] as? Double
     }
 }

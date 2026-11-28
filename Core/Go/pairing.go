@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strings"
 
+	"slices"
+
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/protocol"
 	roospairing "github.com/syncthing/syncthing/lib/roospairing"
@@ -109,6 +111,123 @@ func LocalDeviceID() (string, error) {
 	return protocol.NewDeviceID(active.cert.Certificate[0]).String(), nil
 }
 
+func PairingBoundEndpoint(hostsCSV string, statusJSON string) (string, error) {
+	var hosts []netip.Addr
+	for _, host := range strings.Split(hostsCSV, ",") {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil {
+			return "", fmt.Errorf("the host %q is not a numeric address: %w", host, err)
+		}
+		hosts = append(hosts, addr)
+	}
+	var status struct {
+		ConnectionServiceStatus map[string]roospairing.ListenerStatus `json:"connectionServiceStatus"`
+	}
+	if err := json.Unmarshal([]byte(statusJSON), &status); err != nil {
+		return "", fmt.Errorf("the system status is not valid JSON: %w", err)
+	}
+	endpoint, err := roospairing.BoundEndpoint(hosts, status.ConnectionServiceStatus)
+	if err != nil {
+		return "", err
+	}
+	return endpoint.String(), nil
+}
+
+func PairingApplyDevice(rawInvite string, lanOnly bool, originalRulesJSON string) error {
+	mu.Lock()
+	active := current
+	mu.Unlock()
+	if active == nil {
+		return fmt.Errorf("Syncthing is not running")
+	}
+	invite, err := roospairing.Parse(rawInvite)
+	if err != nil {
+		return err
+	}
+	peer, err := protocol.DeviceIDFromString(invite.ID)
+	if err != nil {
+		return fmt.Errorf("the device ID is invalid: %w", err)
+	}
+	local := protocol.NewDeviceID(active.cert.Certificate[0])
+	if peer == local {
+		return fmt.Errorf("this invite belongs to this device itself")
+	}
+	invite.ID = peer.String()
+	var originalRules []string
+	hasOriginal := false
+	if originalRulesJSON != "" && originalRulesJSON != "null" {
+		if err := json.Unmarshal([]byte(originalRulesJSON), &originalRules); err != nil {
+			return fmt.Errorf("the saved original network rules are not valid JSON: %w", err)
+		}
+		hasOriginal = true
+	}
+	var applyErr error
+	waiter, err := active.cfg.Modify(func(c *config.Configuration) {
+		// Validate on a copy; c is only mutated once every check has passed.
+		index := -1
+		for i := range c.Devices {
+			if c.Devices[i].DeviceID == peer {
+				index = i
+				break
+			}
+		}
+		var dev config.DeviceConfiguration
+		if index < 0 {
+			dev = c.Defaults.Device.Copy()
+		} else {
+			dev = c.Devices[index].Copy()
+		}
+		policy := dev.AllowedNetworks
+		if index >= 0 && lanOnly && hasOriginal {
+			// Under LAN-only the stored rules are the restricted form of the
+			// user-authorized originals; validate against the originals only
+			// when the restriction still matches exactly.
+			expected, e := roospairing.IntersectForLANOnly(originalRules)
+			if e != nil || !slices.Equal(expected, policy) {
+				applyErr = fmt.Errorf("device network policy changed")
+				return
+			}
+			policy = originalRules
+		}
+		if !roospairing.RuleAllows(policy, invite.Endpoint.Addr()) {
+			applyErr = fmt.Errorf("device network policy excludes %s", invite.Endpoint.Addr())
+			return
+		}
+		effective := []string{invite.Network()}
+		if lanOnly {
+			var e error
+			effective, e = roospairing.IntersectForLANOnly(effective)
+			if e != nil {
+				applyErr = e
+				return
+			}
+		}
+		dev.DeviceID = peer
+		dev.Addresses = []string{invite.Address()}
+		dev.AllowedNetworks = effective
+		if index < 0 {
+			dev.Name = ""
+			dev.Introducer = false
+			dev.AutoAcceptFolders = false
+			c.Devices = append(c.Devices, dev)
+		} else {
+			c.Devices[index] = dev
+		}
+	})
+	if err != nil {
+		return err
+	}
+	waiter.Wait()
+	if applyErr != nil {
+		return applyErr
+	}
+	return active.cfg.Save()
+}
+
 func ShareFolderWithPeer(folderID, deviceID string, shared bool) error {
 	mu.Lock()
 	active := current
@@ -156,5 +275,5 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool) error {
 	if !found {
 		return fmt.Errorf("no folder with ID %q is configured", folderID)
 	}
-	return nil
+	return active.cfg.Save()
 }

@@ -18,6 +18,8 @@ struct NetworkPreferences: Equatable {
 
 @MainActor
 final class SyncStore: ObservableObject {
+    private static let sharedFolderGate = NetworkConfigGate()
+
     static let shared = SyncStore()
 
     @Published private(set) var deviceID = ""
@@ -351,23 +353,30 @@ final class SyncStore: ObservableObject {
             guard !duplicate else {
                 throw SyncStoreError.deviceAlreadyExists
             }
+            let lanOnly = UserDefaults.standard.bool(forKey: "lanOnly")
             var allowedNetworks: [String]?
-            if preferences.lanOnly {
-                allowedNetworks = try intersectNetworksForLANOnly([])
+            var originalNetworks: [String] = []
+            if lanOnly {
+                originalNetworks = try await api.deviceDefaultNetworks()
+                allowedNetworks = try intersectNetworksForLANOnly(originalNetworks)
             }
             try await api.addDevice(id: normalizedID, name: name, address: address, allowedNetworks: allowedNetworks)
-            if preferences.lanOnly {
-                setOriginalAllowedNetworks([], deviceID: normalizedID)
+            if lanOnly {
+                setOriginalAllowedNetworks(originalNetworks, deviceID: normalizedID)
             }
         }
         await refresh()
     }
 
     func addFolder(id: String, name: String) async throws {
+        await Self.sharedFolderGate.acquire()
+        defer { Self.sharedFolderGate.release() }
         try await addDocumentsFolder(id: id, name: name, sharedWith: [])
     }
 
     func addFolder(id: String, name: String, externalURL: URL) async throws {
+        await Self.sharedFolderGate.acquire()
+        defer { Self.sharedFolderGate.release() }
         let folderID = try normalizedFolderID(id)
         let label = try normalizedFolderName(name)
         try await ensureFolderIDAvailable(folderID)
@@ -441,9 +450,18 @@ final class SyncStore: ObservableObject {
     }
 
     func setSharing(_ folder: SyncthingFolder, deviceID: String, shared: Bool) async {
+        await Self.sharedFolderGate.acquire()
         guard !isLocalDeviceID(deviceID) else {
+            Self.sharedFolderGate.release()
             errorMessage = SyncStoreError.localDeviceCannotBeShared.localizedDescription
             return
+        }
+        var gateHeld = true
+        func releaseGate() {
+            if gateHeld {
+                gateHeld = false
+                Self.sharedFolderGate.release()
+            }
         }
         do {
             let folderID = folder.id
@@ -453,8 +471,10 @@ final class SyncStore: ObservableObject {
                     throw error ?? SyncStoreError.sharingUpdateFailed
                 }
             }.value
+            releaseGate()
             await refresh()
         } catch {
+            releaseGate()
             errorMessage = error.localizedDescription
         }
     }
@@ -470,6 +490,14 @@ final class SyncStore: ObservableObject {
     }
 
     func accept(_ folder: PendingFolder) async {
+        await Self.sharedFolderGate.acquire()
+        var gateHeld = true
+        func releaseGate() {
+            if gateHeld {
+                gateHeld = false
+                Self.sharedFolderGate.release()
+            }
+        }
         do {
             try await coreStartupTask.value
             guard !isLocalDeviceID(folder.deviceID) else {
@@ -485,13 +513,16 @@ final class SyncStore: ObservableObject {
                         throw error ?? SyncStoreError.sharingUpdateFailed
                     }
                 }.value
+                releaseGate()
                 await refresh()
             } else if configuredFolders.contains(where: { $0.id == folder.id }) {
                 throw SyncStoreError.canonicalFolderIDCollision
             } else {
                 try await addFolder(id: folder.id, name: folder.name, sharedWith: [folder.deviceID])
+                releaseGate()
             }
         } catch {
+            releaseGate()
             errorMessage = error.localizedDescription
         }
     }
@@ -835,7 +866,7 @@ final class SyncStore: ObservableObject {
             try await api.addFolder(id: folderID, name: label, path: path.path, sharedWith: sharedWith)
             await refresh()
         } catch {
-            try? fileManager.removeItem(at: path)
+            _ = Darwin.rmdir(path.path)
             throw error
         }
     }
@@ -933,6 +964,11 @@ final class SyncStore: ObservableObject {
     func isLocalDeviceID(_ candidate: String) -> Bool {
         guard !deviceID.isEmpty else { return false }
         return Self.canonicalDeviceID(normalizeDeviceID(candidate)) == Self.canonicalDeviceID(deviceID)
+    }
+
+    func existingDeviceConfigurations() async throws -> [[String: Any]] {
+        try await coreStartupTask.value
+        return try await api.deviceConfigurations()
     }
 
     static func canonicalDeviceID(_ value: String) -> String {

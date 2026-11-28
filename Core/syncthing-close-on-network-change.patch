@@ -1,0 +1,14 @@
+diff --git a/lib/model/model.go b/lib/model/model.go
+index 4c77949..39c97b0 100644
+--- a/lib/model/model.go
++++ b/lib/model/model.go
+@@ -3049,6 +3049,9 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
+ 			continue
+ 		}
+ 		delete(fromDevices, deviceID)
++		if !slices.Equal(fromCfg.AllowedNetworks, toCfg.AllowedNetworks) {
++			closeDevices = append(closeDevices, deviceID)
++		}
+ 		if fromCfg.Paused == toCfg.Paused {
+ 			continue
+ 		}

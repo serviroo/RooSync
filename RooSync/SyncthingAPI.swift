@@ -150,6 +150,11 @@ final class SyncthingAPI {
         try await send("/rest/config/devices", method: "POST", json: value)
     }
 
+    func deviceDefaultNetworks() async throws -> [String] {
+        let value = try await json("/rest/config/defaults/device") as? [String: Any] ?? [:]
+        return value["allowedNetworks"] as? [String] ?? []
+    }
+
     func deviceConfigurations() async throws -> [[String: Any]] {
         try await json("/rest/config/devices") as? [[String: Any]] ?? []
     }

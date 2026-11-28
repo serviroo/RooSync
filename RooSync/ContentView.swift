@@ -105,7 +105,7 @@ private struct FolderListView: View {
                                 Button("Accept") { Task { await store.accept(folder) } }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
-                                    .accessibilityIdentifier("accept-folder-\(folder.id)")
+                                    .accessibilityIdentifier("accept-folder-\(folder.id)-\(folder.deviceID)")
                             }
                         }
                     }
@@ -733,6 +733,7 @@ private struct NetworkSettingsView: View {
                     Toggle("Local discovery", isOn: $draft.discoveryEnabled)
                     Toggle("Relays", isOn: $draft.relaysEnabled)
                     Toggle("LAN only", isOn: $draft.lanOnly)
+                        .accessibilityIdentifier("settings-lan-only")
                 }
                 Section("Bandwidth limits (KB/s, 0 = unlimited)") {
                     Stepper("Send: \(draft.maxSendKbps)", value: $draft.maxSendKbps, in: 0...100_000, step: 64)
@@ -754,6 +755,7 @@ private struct NetworkSettingsView: View {
                 Section {
                     Button(isSaving ? "Saving…" : "Save settings") { save() }
                         .disabled(isSaving)
+                        .accessibilityIdentifier("settings-save")
                 }
             }
             .navigationTitle("Settings")
