@@ -23,6 +23,10 @@ targets:
       path: RooSync/Info.plist
       properties:
         CFBundleDisplayName: RooSync
+        CFBundleURLTypes:
+          - CFBundleURLName: com.rooindustries.roosync.pairing
+            CFBundleURLSchemes:
+              - roosync
         BGTaskSchedulerPermittedIdentifiers:
           - com.rooindustries.roosync.refresh
           - com.rooindustries.roosync.processing

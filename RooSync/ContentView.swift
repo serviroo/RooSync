@@ -7,6 +7,7 @@ import UIKit
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = SyncStore.shared
+    @State private var incomingInvite: PairingInvite?
 
     var body: some View {
         TabView {
@@ -29,6 +30,16 @@ struct ContentView: View {
             }
         }
         .task { store.start() }
+        .onOpenURL { url in
+            do {
+                incomingInvite = try PairingInvite.parse(url.absoluteString)
+            } catch {
+                store.report(error)
+            }
+        }
+        .sheet(item: $incomingInvite) { invite in
+            PairingConnectView(invite: invite)
+        }
         .onAppear { store.updateSceneActivity(scenePhase == .active) }
         .onChange(of: scenePhase) { _, phase in
             store.updateSceneActivity(phase == .active)
@@ -83,7 +94,7 @@ private struct FolderListView: View {
                                     .controlSize(.small)
                             }
                         }
-                        ForEach(store.pendingFolders) { folder in
+                        ForEach(store.pendingFolders, id: \.rowID) { folder in
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(folder.displayName)
@@ -218,6 +229,7 @@ private struct DeviceIdentityView: View {
                     Label("Share ID", systemImage: "square.and.arrow.up")
                         .font(.subheadline)
                 }
+                ShareTailscaleInviteButton()
             }
         }
     }
@@ -280,6 +292,7 @@ private struct AddDeviceView: View {
     @State private var name = ""
     @State private var address = ""
     @State private var showingScanner = false
+    @State private var scannedInvite: PairingInvite?
 
     var body: some View {
         NavigationStack {
@@ -316,6 +329,14 @@ private struct AddDeviceView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
+                        if deviceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("roosync://") {
+                            do {
+                                scannedInvite = try PairingInvite.parse(deviceID)
+                            } catch {
+                                store.report(error)
+                            }
+                            return
+                        }
                         Task {
                             do {
                                 try await store.addDevice(id: deviceID, name: name, address: address.isEmpty ? nil : address)
@@ -335,6 +356,16 @@ private struct AddDeviceView: View {
                 QRScannerView { value in
                     deviceID = value
                     showingScanner = false
+                    if let invite = try? PairingInvite.parse(value) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            scannedInvite = invite
+                        }
+                    }
+                }
+            }
+            .sheet(item: $scannedInvite) { invite in
+                PairingConnectView(invite: invite) {
+                    dismiss()
                 }
             }
         }

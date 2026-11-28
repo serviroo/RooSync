@@ -20,11 +20,6 @@ struct NetworkPreferences: Equatable {
 final class SyncStore: ObservableObject {
     static let shared = SyncStore()
 
-    private static let lanOnlyNetworks = [
-        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
-        "fc00::/7", "fe80::/10", "::1/128"
-    ]
-
     @Published private(set) var deviceID = ""
     @Published private(set) var folders: [SyncthingFolder] = []
     @Published private(set) var devices: [SyncthingDevice] = []
@@ -43,9 +38,9 @@ final class SyncStore: ObservableObject {
     @Published var preferences = NetworkPreferences()
     @Published var sceneIsActive = false
 
-    private let api: SyncthingAPI
+    let api: SyncthingAPI
     private let apiKey: String
-    private let coreStartupTask: Task<Void, Error>
+    let coreStartupTask: Task<Void, Error>
 #if DEBUG
     private let coreConfigDirectory: URL
     private let coreDataDirectory: URL
@@ -60,9 +55,37 @@ final class SyncStore: ObservableObject {
     private var bookmarksRestored = false
     private var foldersLoaded = false
 
+    nonisolated static func resolvedGUIAddress() -> String {
+#if DEBUG
+        if let override = ProcessInfo.processInfo.environment["STGUIADDRESS"], !override.isEmpty {
+            if guiAddressIsNumericLoopback(override) {
+                return override
+            }
+        }
+#endif
+        return "127.0.0.1:8384"
+    }
+
+    nonisolated private static func guiAddressIsNumericLoopback(_ value: String) -> Bool {
+        guard let colon = value.lastIndex(of: ":") else { return false }
+        var host = String(value[..<colon])
+        let port = String(value[value.index(after: colon)...])
+        guard Int(port) != nil else { return false }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let v4 = IPv4Address(host) {
+            return v4.rawValue[0] == 127
+        }
+        if let v6 = IPv6Address(host) {
+            return v6.rawValue == IPv6Address("::1")?.rawValue
+        }
+        return false
+    }
+
     private init() {
         apiKey = APIKeyStore.loadOrCreate()
-        api = SyncthingAPI(apiKey: apiKey)
+        api = SyncthingAPI(apiKey: apiKey, apiAddress: Self.resolvedGUIAddress())
         let fileManager = FileManager.default
         let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("RooSync", isDirectory: true)
@@ -77,8 +100,10 @@ final class SyncStore: ObservableObject {
         e2eCoreControlsEnabled = ProcessInfo.processInfo.arguments.contains("--roosync-e2e-core-controls")
 #endif
         let startupAPIKey = apiKey
+        let guiAddress = Self.resolvedGUIAddress()
         coreStartupTask = Task.detached(priority: .userInitiated) {
             try GoCoreBridge.start(
+                apiAddress: guiAddress,
                 configDirectory: configDirectory,
                 dataDirectory: dataDirectory,
                 defaultFolder: defaultFolder,
@@ -168,7 +193,7 @@ final class SyncStore: ObservableObject {
                 }
             }
             let optionValues = try await api.options()
-            try await applyLANRestriction(mergeNetworkPreferences(from: optionValues).lanOnly)
+            try await applyLANRestriction()
             let reauthorizationWarning = foldersNeedingReauthorization.isEmpty
                 ? nil
                 : "RooSync needs folder access again. Open each affected folder and choose its location."
@@ -216,6 +241,7 @@ final class SyncStore: ObservableObject {
         do {
             try await Task.detached {
                 try GoCoreBridge.start(
+                    apiAddress: SyncStore.resolvedGUIAddress(),
                     configDirectory: configDirectory,
                     dataDirectory: dataDirectory,
                     defaultFolder: defaultFolder,
@@ -246,7 +272,7 @@ final class SyncStore: ObservableObject {
             let optionValues = try await api.options()
             let loadedPreferences = mergeNetworkPreferences(from: optionValues)
             if preferences != loadedPreferences { preferences = loadedPreferences }
-            try await applyLANRestriction(preferences.lanOnly)
+            try await applyLANRestriction()
             await applyPowerPolicy()
             folders = try await loadConfiguredFolders()
             for folder in folders where !folder.paused {
@@ -306,15 +332,33 @@ final class SyncStore: ObservableObject {
     }
 
     func addDevice(id: String, name: String, address: String? = nil) async throws {
-        let normalizedID = normalizeDeviceID(id)
+        let normalizedID = Self.canonicalDeviceID(normalizeDeviceID(id))
+        guard !normalizedID.hasPrefix("\u{0}") else {
+            throw SyncStoreError.invalidDeviceID
+        }
         try await coreStartupTask.value
         guard !isLocalDeviceID(normalizedID) else {
             throw SyncStoreError.localDeviceCannotBeAdded
         }
-        let allowedNetworks = preferences.lanOnly ? Self.lanOnlyNetworks : nil
-        try await api.addDevice(id: normalizedID, name: name, address: address, allowedNetworks: allowedNetworks)
-        if preferences.lanOnly {
-            rememberOriginalAllowedNetworks([], deviceID: normalizedID)
+        await networkGate.acquire()
+        do {
+            defer { networkGate.release() }
+            let configurations = try await api.deviceConfigurations()
+            let duplicate = configurations.contains { configuration in
+                guard let existing = configuration["deviceID"] as? String else { return false }
+                return Self.canonicalDeviceID(normalizeDeviceID(existing)) == Self.canonicalDeviceID(normalizedID)
+            }
+            guard !duplicate else {
+                throw SyncStoreError.deviceAlreadyExists
+            }
+            var allowedNetworks: [String]?
+            if preferences.lanOnly {
+                allowedNetworks = try intersectNetworksForLANOnly([])
+            }
+            try await api.addDevice(id: normalizedID, name: name, address: address, allowedNetworks: allowedNetworks)
+            if preferences.lanOnly {
+                setOriginalAllowedNetworks([], deviceID: normalizedID)
+            }
         }
         await refresh()
     }
@@ -401,14 +445,14 @@ final class SyncStore: ObservableObject {
             errorMessage = SyncStoreError.localDeviceCannotBeShared.localizedDescription
             return
         }
-        var deviceIDs = folder.devices.map(\.deviceID)
-        if shared {
-            deviceIDs.append(deviceID)
-        } else {
-            deviceIDs.removeAll { $0 == deviceID }
-        }
         do {
-            try await api.setFolderSharing(folder.id, deviceIDs: Array(Set(deviceIDs)))
+            let folderID = folder.id
+            try await Task.detached {
+                var error: NSError?
+                if !RoosyncmobileShareFolderWithPeer(folderID, deviceID, shared, &error) {
+                    throw error ?? SyncStoreError.sharingUpdateFailed
+                }
+            }.value
             await refresh()
         } catch {
             errorMessage = error.localizedDescription
@@ -433,11 +477,14 @@ final class SyncStore: ObservableObject {
             }
             let configuredFolders = try await loadConfiguredFolders()
             if let existing = configuredFolders.first(where: { folderIDsMatchExactly($0.id, folder.id) }) {
-                var deviceIDs = existing.devices.map(\.deviceID)
-                if !deviceIDs.contains(folder.deviceID) {
-                    deviceIDs.append(folder.deviceID)
-                }
-                try await api.setFolderSharing(existing.id, deviceIDs: Array(Set(deviceIDs)))
+                let folderID = existing.id
+                let offeringDevice = folder.deviceID
+                try await Task.detached {
+                    var error: NSError?
+                    if !RoosyncmobileShareFolderWithPeer(folderID, offeringDevice, true, &error) {
+                        throw error ?? SyncStoreError.sharingUpdateFailed
+                    }
+                }.value
                 await refresh()
             } else if configuredFolders.contains(where: { $0.id == folder.id }) {
                 throw SyncStoreError.canonicalFolderIDCollision
@@ -505,7 +552,9 @@ final class SyncStore: ObservableObject {
     }
 
     func savePreferences(_ value: NetworkPreferences) async {
+        await networkGate.acquire()
         do {
+            defer { networkGate.release() }
             var options = try await api.options()
             options["localAnnounceEnabled"] = value.discoveryEnabled
             options["globalAnnounceEnabled"] = value.discoveryEnabled && !value.lanOnly
@@ -514,7 +563,7 @@ final class SyncStore: ObservableObject {
             options["maxSendKbps"] = value.maxSendKbps
             options["maxRecvKbps"] = value.maxReceiveKbps
             try await api.saveOptions(options)
-            try await applyLANRestriction(value.lanOnly)
+            try await applyLANRestrictionCore(value.lanOnly)
             preferences = value
             UserDefaults.standard.set(value.discoveryEnabled, forKey: "discoveryEnabled")
             UserDefaults.standard.set(value.relaysEnabled, forKey: "relaysEnabled")
@@ -617,22 +666,32 @@ final class SyncStore: ObservableObject {
         return loaded
     }
 
-    private func applyLANRestriction(_ enabled: Bool) async throws {
+    func applyLANRestriction() async throws {
+        await networkGate.acquire()
+        defer { networkGate.release() }
+        let enabled = UserDefaults.standard.object(forKey: "lanOnly") as? Bool ?? false
+        try await applyLANRestrictionCore(enabled)
+    }
+
+    func applyLANRestrictionCore(_ enabled: Bool) async throws {
         let configurations = try await api.deviceConfigurations()
         var originalNetworks = UserDefaults.standard.dictionary(forKey: "originalAllowedNetworks") as? [String: [String]] ?? [:]
         let deviceIDs = Set(configurations.compactMap { $0["deviceID"] as? String })
         for configuration in configurations {
             guard let deviceID = configuration["deviceID"] as? String else { continue }
+            let key = Self.canonicalDeviceID(deviceID)
             let configuredNetworks = configuration["allowedNetworks"] as? [String] ?? []
             if enabled {
-                if originalNetworks[deviceID] == nil {
-                    originalNetworks[deviceID] = configuredNetworks
+                if originalNetworks[key] == nil {
+                    originalNetworks[key] = configuredNetworks
                     UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
                 }
-                if configuredNetworks != Self.lanOnlyNetworks {
-                    try await api.setAllowedNetworks(Self.lanOnlyNetworks, deviceID: deviceID)
+                let intended = originalNetworks[key] ?? configuredNetworks
+                let restricted = try intersectNetworksForLANOnly(intended)
+                if configuredNetworks != restricted {
+                    try await api.setAllowedNetworks(restricted, deviceID: deviceID)
                 }
-            } else if let previousNetworks = originalNetworks.removeValue(forKey: deviceID),
+            } else if let previousNetworks = originalNetworks.removeValue(forKey: key),
                       configuredNetworks != previousNetworks {
                 try await api.setAllowedNetworks(previousNetworks, deviceID: deviceID)
             }
@@ -641,12 +700,15 @@ final class SyncStore: ObservableObject {
         UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
     }
 
-    private func rememberOriginalAllowedNetworks(_ networks: [String], deviceID: String) {
+    func setOriginalAllowedNetworks(_ networks: [String], deviceID: String) {
         var originalNetworks = UserDefaults.standard.dictionary(forKey: "originalAllowedNetworks") as? [String: [String]] ?? [:]
-        if originalNetworks[deviceID] == nil {
-            originalNetworks[deviceID] = networks
-            UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
-        }
+        originalNetworks[Self.canonicalDeviceID(deviceID)] = networks
+        UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
+    }
+
+    func originalAllowedNetworks(deviceID: String) -> [String]? {
+        let originalNetworks = UserDefaults.standard.dictionary(forKey: "originalAllowedNetworks") as? [String: [String]] ?? [:]
+        return originalNetworks[Self.canonicalDeviceID(deviceID)]
     }
 
     private func savePolicyPausedFolders() {
@@ -873,8 +935,13 @@ final class SyncStore: ObservableObject {
         return Self.canonicalDeviceID(normalizeDeviceID(candidate)) == Self.canonicalDeviceID(deviceID)
     }
 
-    private static func canonicalDeviceID(_ value: String) -> String {
-        value.filter { $0.isLetter || $0.isNumber }.uppercased()
+    static func canonicalDeviceID(_ value: String) -> String {
+        var error: NSError?
+        let normalized = RoosyncmobileNormalizeDeviceID(value, &error)
+        if error == nil, !normalized.isEmpty {
+            return normalized
+        }
+        return "\u{0}invalid:\(value)"
     }
 }
 
@@ -884,13 +951,13 @@ struct ConflictFile: Identifiable {
 }
 
 private enum GoCoreBridge {
-    static func start(configDirectory: URL, dataDirectory: URL, defaultFolder: URL, apiKey: String) throws {
+    static func start(apiAddress: String, configDirectory: URL, dataDirectory: URL, defaultFolder: URL, apiKey: String) throws {
         var error: NSError?
         let started = RoosyncmobileStartCore(
             configDirectory.path,
             dataDirectory.path,
             defaultFolder.path,
-            "127.0.0.1:8384",
+            apiAddress,
             apiKey,
             &error
         )
@@ -953,6 +1020,9 @@ private enum SyncStoreError: LocalizedError {
     case invalidFolderName
     case invalidConflictName
     case folderAlreadyExists
+    case deviceAlreadyExists
+    case sharingUpdateFailed
+    case invalidDeviceID
 
     var errorDescription: String? {
         switch self {
@@ -965,6 +1035,9 @@ private enum SyncStoreError: LocalizedError {
         case .invalidFolderName: "Choose a folder name without path separators."
         case .invalidConflictName: "The conflict file name is not a valid Syncthing conflict copy."
         case .folderAlreadyExists: "A folder with this Syncthing ID already exists."
+        case .deviceAlreadyExists: "This device is already added."
+        case .sharingUpdateFailed: "The sharing change could not be applied."
+        case .invalidDeviceID: "This is not a valid Syncthing device ID."
         }
     }
 }

@@ -78,6 +78,7 @@ struct PendingFolder: Identifiable, Equatable, Sendable {
     let name: String
     let deviceID: String
 
+    var rowID: String { id + "\u{1F}" + deviceID }
     var displayName: String { nonBlank(name, or: id) }
 }
 
@@ -89,9 +90,11 @@ func nonBlank(_ name: String, or fallback: String) -> String {
 final class SyncthingAPI {
     private let apiKey: String
     private let session: URLSession
+    private let apiAddress: String
 
-    init(apiKey: String) {
+    init(apiKey: String, apiAddress: String = "127.0.0.1:8384") {
         self.apiKey = apiKey
+        self.apiAddress = apiAddress
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 3
         configuration.timeoutIntervalForResource = 5
@@ -102,6 +105,28 @@ final class SyncthingAPI {
         let value = try await json("/rest/system/status") as? [String: Any]
         guard let deviceID = value?["myID"] as? String else { throw APIError.invalidResponse }
         return deviceID
+    }
+
+    func systemStatus() async throws -> [String: Any] {
+        try await json("/rest/system/status") as? [String: Any] ?? [:]
+    }
+
+    func pinDevice(_ deviceID: String, address: String, networks: [String]) async throws {
+        try await send(try deviceConfigPath(deviceID), method: "PATCH", json: [
+            "addresses": [address],
+            "allowedNetworks": networks
+        ])
+    }
+
+    func addPairedDevice(id: String, address: String, allowedNetworks: [String]) async throws {
+        var value = try await json("/rest/config/defaults/device") as? [String: Any] ?? [:]
+        value["deviceID"] = id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        value["name"] = ""
+        value["addresses"] = [address]
+        value["allowedNetworks"] = allowedNetworks
+        value["autoAcceptFolders"] = false
+        value["introducer"] = false
+        try await send("/rest/config/devices", method: "POST", json: value)
     }
 
     func devices() async throws -> [SyncthingDevice] {
@@ -341,8 +366,18 @@ final class SyncthingAPI {
     private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil) async throws -> Data {
         var components = URLComponents()
         components.scheme = "http"
-        components.host = "127.0.0.1"
-        components.port = 8384
+        var host = apiAddress
+        if let closing = host.firstIndex(of: "]"), host.hasPrefix("[") {
+            host = String(host[host.index(after: host.startIndex)..<closing])
+        } else if let colon = host.lastIndex(of: ":") {
+            host = String(host[..<colon])
+        }
+        var port = 8384
+        if let colon = apiAddress.lastIndex(of: ":"), let parsed = Int(apiAddress[apiAddress.index(after: colon)...]) {
+            port = parsed
+        }
+        components.host = host
+        components.port = port
         components.percentEncodedPath = path
         components.queryItems = query.isEmpty ? nil : query
         components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")

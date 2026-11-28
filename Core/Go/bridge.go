@@ -8,6 +8,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"crypto/tls"
 	"log"
 	"os"
 	"sync"
@@ -24,6 +25,8 @@ import (
 
 type session struct {
 	app    *syncthing.App
+	cfg    config.Wrapper
+	cert   tls.Certificate
 	cancel context.CancelFunc
 }
 
@@ -135,7 +138,7 @@ func StartCore(configDir, dataDir, defaultFolder, apiAddress, apiKey string) err
 		return err
 	}
 	log.Print("RooSync core: stage=api-ready")
-	current = &session{app: app, cancel: cancel}
+	current = &session{app: app, cfg: cfg, cert: cert, cancel: cancel}
 	return nil
 }
 

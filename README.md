@@ -141,6 +141,105 @@ exercise the Files picker and security-scoped bookmark flow. No physical iPhone
 test has confirmed that Obsidian can open a RooSync-owned or bookmark-granted
 vault; verify that workflow on the intended device before relying on it.
 
+## Tailscale pairing
+
+RooSync can pair two devices over an existing [Tailscale](https://tailscale.com/)
+tailnet instead of manual device ID exchange. Syncthing still does the file
+sync; the pairing link only carries the sender's Syncthing device ID and their
+tailnet address and port. It never carries a password, key, token, or any
+Tailscale secret, and it is not a second VPN: both devices use their installed,
+already signed-in official Tailscale client. RooSync never enrolls a node,
+never reads the Tailscale admin API, never scans networks, and never assumes
+that tailnet membership alone makes a device trusted.
+
+The flow on either platform:
+
+1. On the sending device, choose **Share Tailscale invite** and send the
+   `roosync://pair/v1` link through any messenger. Generating the invite reads
+   the healthy TCP listener Syncthing actually reports; RooSync never assumes
+   the default port on a custom configuration.
+2. On the receiving device, opening the link shows the sender's Syncthing ID
+   fingerprint and exact tailnet endpoint with one explicit **Connect** button.
+   Nothing is written before that tap; Cancel changes nothing.
+3. Each device approves the other exactly once through the normal Syncthing
+   device approval (or by exchanging invites both ways). Pairing never shares
+   any folder by itself: folder sharing stays an explicit per-folder choice.
+4. The pairing pins the peer to its invited tailnet address and restricts its
+   allowed networks to that address. It never punches a hole through an
+   existing stricter network restriction, never re-enables public discovery
+   for the peer, and the **LAN only** setting treats the tailnet as what it
+   is (not a physical LAN), so tailnet peers stay unreachable while LAN only
+   is on.
+
+Prerequisites on both devices: Tailscale installed and connected (the official
+app, already signed in) and Syncthing already running. On iPhone and iPad that
+means RooSync itself; on macOS, Windows, and Linux the small `roosync-pair`
+desktop companion pairs the computer's existing Syncthing installation. The
+companion manages only the loopback Syncthing GUI of the invoking user,
+follows no redirects or proxies, and never puts secrets on the command line.
+If either prerequisite is missing the companion says what to install or
+connect instead of faking connectivity.
+
+If a device is offline, or the tailnet ACL does not allow the pair to reach
+each other, the connection simply does not establish; RooSync does not fall
+back to public discovery for a paired peer. Check `tailscale status` and the
+tailnet ACLs in that case.
+
+Android is a planned consumer of the same versioned invite link format and is
+not shipped in this version.
+
+### Desktop companion
+
+`Scripts/package-desktop.sh [fresh-output-dir]` builds one ready-to-use
+archive per OS/architecture, each containing the companion and the license
+texts of its Go dependencies. The output directory must not exist yet. Linux
+and Windows cross-build anywhere; the signed macOS app builds only on a Mac,
+where `osacompile` and `codesign` exist:
+
+```text
+roosync-pair                   choose Share or Open in a native dialog
+roosync-pair invite            print this device's invite link
+roosync-pair open <url>        review an invite, then connect on approval
+roosync-pair register          open roosync:// links with roosync-pair (per user)
+```
+
+Installing and using the companion is the one manual step; after it, approving
+an invite is exactly one click on **Connect**. Nothing installs Tailscale,
+signs it in, or enrolls a node for you, and approving an invite is not a
+connection by itself: the other device still approves yours in Syncthing and
+folders are shared explicitly.
+
+- **Linux**: unpack the tarball anywhere and run `roosync-pair`. The native
+  dialogs use [zenity](https://helpmanual.io/packages/zenity/) (`apt`/`dnf`/
+  `pacman` package `zenity`); if it is missing the companion says so. Choose
+  **Open roosync:// links with this app** in its menu to create the per-user
+  `.desktop` handler. If another app already owns `x-scheme-handler/roosync`
+  the companion refuses and leaves the existing default alone.
+- **macOS**: unzip `roosync-pair-darwin-<arch>.zip` and drag **RooSync
+  Pair.app** into Applications, then open it once. The app is ad-hoc signed
+  and not notarized, so Gatekeeper treats it as an unidentified developer app;
+  the bundle is exactly what `Scripts/package-desktop.sh` produces on a Mac,
+  and you can build it from source yourself. Menu option **Open roosync:// links
+  with this app** asks LaunchServices to register the app; it never overwrites
+  another handler you chose. Normal launches open the action menu; incoming
+  `roosync://` links go straight to the invite review dialog.
+- **Windows**: unpack the zip anywhere and run `roosync-pair.exe`. The builds
+  are unsigned, so SmartScreen may warn about an unrecognized app; the binary
+  is exactly what `Scripts/package-desktop.sh` produces, and building from
+  source yourself takes one `go build` in `Desktop/` if you prefer. The menu
+  registration writes only the per-user HKCU class entry and refuses to
+  replace a different existing handler.
+
+Some messengers do not turn custom schemes into clickable links. In that case
+copy the whole `roosync://pair/v1?...` text, open the companion, choose **Open
+Tailscale invite**, and paste it — same review dialog, same explicit Connect.
+
+The companion manages only the invoking user's own Syncthing GUI — numeric
+loopback, or the local unix-domain socket when Syncthing is configured that
+way — follows no redirects or proxies, verifies TLS where it is configured,
+and never puts secrets on the command line. There is no browser control API,
+no new RPC service, and no change to the existing sync engine.
+
 ## RooSync and Möbius Sync
 
 | | RooSync | Möbius Sync |
@@ -165,6 +264,20 @@ both directions and verifies conflict-file handling.
 xcodegen generate
 ./Scripts/e2e.sh
 ```
+
+The Tailscale pairing flow has its own simulator end-to-end check, which needs
+a Mac signed in to Tailscale and the official `syncthing` binary:
+
+```sh
+./Scripts/e2e-pairing.sh
+```
+
+It boots a disposable simulator and a disposable Syncthing peer, opens real
+`roosync://` deep links, and asserts Cancel writes nothing, Connect pins
+exactly the invited endpoint and network, reimport is idempotent, non-tailnet
+and garbage links change nothing, self-invites fail, and a sentinel file
+arrives in both directions. It is a simulator result, not physical-iPhone
+proof; the pairing flow has not yet been exercised on a physical iPhone.
 
 The end-to-end script requires Xcode, an iOS Simulator runtime, and a working
 Docker engine. On a macOS host without nested virtualization, start Colima with

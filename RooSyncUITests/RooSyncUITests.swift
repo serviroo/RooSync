@@ -873,6 +873,200 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Rescan now"].waitForExistence(timeout: 15))
     }
 
+
+    @MainActor
+    func testPairingDeepLinkCancelLeavesNoPeer() {
+        let invite = pairingInviteFixture()
+        let app = pairingApp()
+        openInviteDeepLink(invite, in: app)
+        XCTAssertTrue(app.staticTexts["invite-fingerprint"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["invite-endpoint"].exists)
+        attachScreenshot(named: "pairing-deeplink-connect-sheet")
+
+        app.buttons["invite-cancel"].tap()
+        XCTAssertTrue(app.buttons["invite-connect"].waitForNonExistence(timeout: 10))
+
+        XCTAssertTrue(
+            app.staticTexts["Add a trusted Syncthing device to share folders."].waitForExistence(timeout: 20),
+            "Cancelling the invite left a peer behind."
+        )
+    }
+
+    @MainActor
+    func testPairingDeepLinkConnectAddsPeerAndReimportIsIdempotent() {
+        let invite = pairingInviteFixture()
+        let app = pairingApp()
+        openInviteDeepLink(invite, in: app)
+        XCTAssertTrue(app.staticTexts["invite-fingerprint"].waitForExistence(timeout: 20))
+        attachScreenshot(named: "pairing-deeplink-before-connect")
+        app.buttons["invite-connect"].tap()
+        XCTAssertTrue(app.buttons["invite-connect"].waitForNonExistence(timeout: 30))
+
+        let emptyDevices = app.staticTexts["Add a trusted Syncthing device to share folders."]
+        XCTAssertFalse(emptyDevices.exists, "The accepted invite did not add a peer.")
+        attachScreenshot(named: "pairing-peer-added")
+
+        openInviteDeepLink(invite, in: app)
+        XCTAssertTrue(app.staticTexts["invite-fingerprint"].waitForExistence(timeout: 20))
+        app.buttons["invite-connect"].tap()
+        XCTAssertTrue(app.buttons["invite-connect"].waitForNonExistence(timeout: 30))
+        XCTAssertFalse(
+            app.staticTexts["invite-connect-error"].exists,
+            "Reimporting the same invite surfaced an error."
+        )
+        attachScreenshot(named: "pairing-peer-reimported")
+    }
+
+    @MainActor
+    func testPairingRejectsNonTailnetAndGarbageDeepLinks() {
+        let environment = ProcessInfo.processInfo.environment
+        guard let peerID = environment["ROOSYNC_PAIRING_PEER_ID"], !peerID.isEmpty else {
+            XCTFail("The pairing peer ID fixture was not provided.")
+            return
+        }
+        let app = pairingApp()
+
+        let lanInvite = "roosync://pair/v1?id=\(peerID)&endpoint=192.168.1.20%3A22000"
+        openInviteDeepLink(lanInvite, in: app)
+        XCTAssertFalse(
+            app.buttons["invite-connect"].waitForExistence(timeout: 5),
+            "A non-tailnet endpoint must not reach the connect sheet."
+        )
+        dismissErrorAlert(in: app)
+
+        let garbageInvite = "roosync://pair/v1?id=not-an-id&endpoint=100.64.0.1%3A22000"
+        openInviteDeepLink(garbageInvite, in: app)
+        XCTAssertFalse(
+            app.buttons["invite-connect"].waitForExistence(timeout: 5),
+            "A garbage device ID must not reach the connect sheet."
+        )
+        dismissErrorAlert(in: app)
+
+        app.launch()
+        XCTAssertTrue(
+            app.staticTexts["Add a trusted Syncthing device to share folders."].waitForExistence(timeout: 20),
+            "Rejected invites changed the peer list."
+        )
+    }
+
+    @MainActor
+    func testPairingSelfInviteFailsOnConnect() {
+        let environment = ProcessInfo.processInfo.environment
+        guard let endpoint = environment["ROOSYNC_PAIRING_ENDPOINT"], !endpoint.isEmpty else {
+            XCTFail("The pairing endpoint fixture was not provided.")
+            return
+        }
+        let app = pairingApp()
+        app.launch()
+        let ownID = app.staticTexts["device-id"]
+        XCTAssertTrue(ownID.waitForExistence(timeout: 30))
+
+        let encoded = endpoint.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? endpoint
+        let selfInvite = "roosync://pair/v1?id=\(ownID.label)&endpoint=\(encoded)"
+        openInviteDeepLink(selfInvite, in: app)
+        XCTAssertTrue(app.staticTexts["invite-fingerprint"].waitForExistence(timeout: 20))
+        app.buttons["invite-connect"].tap()
+
+        XCTAssertTrue(
+            app.staticTexts["invite-connect-error"].waitForExistence(timeout: 20),
+            "Connecting to the device's own invite must fail on the form."
+        )
+        XCTAssertTrue(app.buttons["invite-connect"].exists, "The failure must stay on the form.")
+        app.buttons["invite-cancel"].tap()
+        XCTAssertTrue(
+            app.staticTexts["Add a trusted Syncthing device to share folders."].waitForExistence(timeout: 20),
+            "The rejected self invite added a peer."
+        )
+    }
+
+    @MainActor
+    func testPairingAcceptSharedFolder() {
+        let environment = ProcessInfo.processInfo.environment
+        guard let folderID = environment["ROOSYNC_PAIRING_FOLDER_ID"], !folderID.isEmpty else {
+            XCTFail("The pairing folder fixture was not provided.")
+            return
+        }
+        let app = pairingApp()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+
+        let acceptButton = app.buttons["accept-folder-\(folderID)"]
+        XCTAssertTrue(acceptButton.waitForExistence(timeout: 60), "The shared folder offer never appeared.")
+        attachScreenshot(named: "pairing-folder-offer")
+        acceptButton.tap()
+        XCTAssertTrue(acceptButton.waitForNonExistence(timeout: 20))
+        XCTAssertTrue(
+            app.descendants(matching: .any).matching(identifier: "folder-row-\(folderID)").firstMatch.waitForExistence(timeout: 30),
+            "The accepted folder never appeared in the folder list."
+        )
+        attachScreenshot(named: "pairing-folder-accepted")
+    }
+
+    @MainActor
+    private func pairingApp() -> XCUIApplication {
+        let app = XCUIApplication()
+        if let gui = ProcessInfo.processInfo.environment["ROOSYNC_TEST_GUI_ADDRESS"], !gui.isEmpty {
+            app.launchEnvironment["STGUIADDRESS"] = gui
+        }
+        return app
+    }
+
+    @MainActor
+    private func pairingInviteFixture() -> String {
+        guard let invite = ProcessInfo.processInfo.environment["ROOSYNC_PAIRING_INVITE"], !invite.isEmpty else {
+            XCTFail("The pairing invite fixture was not provided.")
+            return ""
+        }
+        return invite
+    }
+
+    @MainActor
+    private func openInviteDeepLink(_ invite: String, in app: XCUIApplication) {
+        guard let url = URL(string: invite) else {
+            XCTFail("The invite fixture is not a URL.")
+            return
+        }
+        app.open(url)
+    }
+
+    @MainActor
+    private func dismissErrorAlert(in app: XCUIApplication) {
+        let alert = app.alerts.firstMatch
+        if alert.waitForExistence(timeout: 10) {
+            alert.buttons["OK"].tap()
+        }
+    }
+
+    @MainActor
+    private func openAddDeviceAndPaste(_ text: String, in app: XCUIApplication) {
+        tapAddMenu(in: app)
+        app.buttons["Add device"].tap()
+        let idField = app.descendants(matching: .any).matching(identifier: "device-id-entry").firstMatch
+        XCTAssertTrue(idField.waitForExistence(timeout: 15))
+        paste(text, into: idField, in: app)
+        let addButton = app.buttons["add-device-confirmation"]
+        XCTAssertTrue(addButton.waitForExistence(timeout: 10))
+        XCTAssertTrue(addButton.isEnabled)
+        addButton.tap()
+    }
+
+    @MainActor
+    private func paste(_ text: String, into field: XCUIElement, in app: XCUIApplication) {
+        UIPasteboard.general.string = text
+        field.tap()
+        var pasteItem = app.menuItems["Paste"]
+        if !pasteItem.waitForExistence(timeout: 3) {
+            field.press(forDuration: 1.1)
+            pasteItem = app.menuItems["Paste"]
+        }
+        if !pasteItem.waitForExistence(timeout: 5) {
+            field.tap()
+            pasteItem = app.menuItems["Paste"]
+        }
+        XCTAssertTrue(pasteItem.waitForExistence(timeout: 5), "The paste menu did not appear.")
+        pasteItem.tap()
+    }
+
     @MainActor
     private func tapAddMenu(in app: XCUIApplication) {
         let addMenu = app.buttons["Add"]

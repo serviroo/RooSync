@@ -24,12 +24,14 @@ export PATH="$(go env GOPATH)/bin:$PATH"
 go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION"
 gomobile init
 
-mkdir -p "$SOURCE_DIR/lib/roosyncmobile"
+mkdir -p "$SOURCE_DIR/lib/roosyncmobile" "$SOURCE_DIR/lib/roospairing"
 cp "$ROOT/Core/Go/bridge.go" "$SOURCE_DIR/lib/roosyncmobile/bridge.go"
+cp "$ROOT/Core/Go/pairing.go" "$SOURCE_DIR/lib/roosyncmobile/pairing.go"
+cp "$ROOT/Core/Pairing/invite.go" "$SOURCE_DIR/lib/roospairing/invite.go"
 (
 	cd "$SOURCE_DIR"
 	go generate ./lib/api/auto
-	go test ./lib/roosyncmobile
+	go test ./lib/roosyncmobile ./lib/roospairing
 	go mod edit -require="golang.org/x/mobile@$GOMOBILE_VERSION"
 	go mod download golang.org/x/mobile
 	gomobile bind -trimpath -target=ios,iossimulator -iosversion=18.0 \
