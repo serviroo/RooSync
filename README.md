@@ -227,7 +227,11 @@ row for any local directory, and nothing is written until the final explicit
 **Share** question; already shared folders are shown read-only, and canceling
 writes nothing. New folders get a random unique ID (never derived from the
 label, so same-named folders on different machines never merge) and their
-label is only the folder's base name, not the full local path. Folder writes
+label is only the folder's base name, not the full local path. When the
+selected device is untrusted in Syncthing, sharing a folder requires the
+encrypted form: the companion asks for the folder password with a hidden
+entry before writing anything, stores it as the membership's encryption
+password, and canceling the prompt writes nothing. Folder writes
 re-read the live folder entry under the companion's per-user lock and patch
 only its device list, so no other setting is overwritten; a partial failure
 is reported as partial and can be retried.

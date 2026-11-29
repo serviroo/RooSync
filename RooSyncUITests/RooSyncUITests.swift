@@ -1129,6 +1129,62 @@ final class RooSyncUITests: XCTestCase {
     }
 
     @MainActor
+    func testPairingEncryptedShareToUntrustedPeer() {
+        guard let peerID = ProcessInfo.processInfo.environment["ROOSYNC_PAIRING_PEER_ID"], !peerID.isEmpty else {
+            XCTFail("The pairing peer ID fixture was not provided.")
+            return
+        }
+        let app = pairingApp()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+
+        let chooser = app.buttons["choose-folders-\(peerID)"]
+        XCTAssertTrue(scrollToReveal(chooser, in: app), "The untrusted peer must offer a choose-folders row.")
+        chooser.tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+
+        let privateRow = app.buttons["pick-folder-picker-test-private"]
+        XCTAssertTrue(privateRow.waitForExistence(timeout: 10), "The unshared private folder must be offered.")
+        privateRow.tap()
+        XCTAssertEqual(privateRow.value as? String, "Selected", "The row must stage on tap.")
+        let passwordField = app.secureTextFields["pick-password-picker-test-private"]
+        XCTAssertTrue(passwordField.waitForExistence(timeout: 10), "An untrusted peer must require the secure folder password field.")
+        XCTAssertFalse(app.buttons["folder-pick-share"].isEnabled, "Share must stay disabled until the password is provided.")
+
+        app.buttons["folder-pick-not-now"].tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForNonExistence(timeout: 10))
+
+        XCTAssertTrue(scrollToReveal(chooser, in: app), "The choose-folders row must be reachable after the encrypted skip.")
+        chooser.tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        let privateAgain = app.buttons["pick-folder-picker-test-private"]
+        XCTAssertTrue(privateAgain.waitForExistence(timeout: 10), "A skipped encrypted share must leave the folder unshared.")
+        XCTAssertEqual(privateAgain.value as? String, "Not selected", "The folder must stay unstaged after skipping.")
+        privateAgain.tap()
+        XCTAssertEqual(privateAgain.value as? String, "Selected", "The row must stage on the second pass.")
+        let alreadyEncryptedRow = app.buttons["pick-folder-picker-already-encrypted"]
+        if !alreadyEncryptedRow.waitForExistence(timeout: 5) {
+            app.collectionViews.firstMatch.swipeUp()
+        }
+        XCTAssertTrue(alreadyEncryptedRow.waitForExistence(timeout: 10), "The receiveencrypted fixture folder must be offered.")
+        if alreadyEncryptedRow.value as? String != "Selected" { alreadyEncryptedRow.tap() }
+        XCTAssertEqual(alreadyEncryptedRow.value as? String, "Selected", "The receiveencrypted folder must stage on tap.")
+        XCTAssertFalse(
+            app.secureTextFields["pick-password-picker-already-encrypted"].waitForExistence(timeout: 1.5),
+            "A receiveencrypted folder must not prompt for a per-folder password."
+        )
+        let fieldAgain = app.secureTextFields["pick-password-picker-test-private"]
+        XCTAssertTrue(fieldAgain.waitForExistence(timeout: 10))
+        fieldAgain.tap()
+        fieldAgain.typeText("e2e-synthetic-test-value")
+        XCTAssertTrue(app.buttons["folder-pick-share"].isEnabled, "Share must enable once the password is provided.")
+        attachScreenshot(named: "encrypted-share-staged")
+        app.buttons["folder-pick-share"].tap()
+        XCTAssertTrue(app.buttons["folder-pick-share"].waitForNonExistence(timeout: 30), "The picker must finish after the encrypted share.")
+        attachScreenshot(named: "encrypted-share-after")
+    }
+
+    @MainActor
     func testPairingLANPolicyDisconnectAndRestore() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let folderID = environment["ROOSYNC_PAIRING_FOLDER_ID"], !folderID.isEmpty,

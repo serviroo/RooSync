@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-func guiEntry() error { return guiEntryRoot() }
+func guiEntry() error { return chooseDevicesGUI() }
 
 func enclosingAppBundle() (string, error) {
 	exe, err := os.Executable()

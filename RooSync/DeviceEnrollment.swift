@@ -16,12 +16,42 @@ struct DeviceFolderPicker: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var store = SyncStore.shared
     @State private var staged: [String: String] = [:]
+    @State private var passwords: [String: String] = [:]
+    @State private var defaultsType: String?
     @State private var pickedURLs: [URL] = []
     @State private var showingFolderPicker = false
     @State private var isSharing = false
     @State private var shareError: String?
 
     private var canonicalID: String { SyncStore.canonicalDeviceID(deviceID) }
+
+    private var targetUntrusted: Bool {
+        store.devices.first { SyncStore.canonicalDeviceID($0.deviceID) == canonicalID }?.isUntrusted ?? false
+    }
+
+    private func needsPassword(type: String) -> Bool {
+        targetUntrusted && type != "receiveencrypted"
+    }
+
+    private func pickedType(for url: URL) -> String {
+        if let configured = store.folders.first(where: { $0.path == url.path }) {
+            return configured.type
+        }
+        return defaultsType ?? "sendreceive"
+    }
+
+    private var missingPasswords: Bool {
+        guard targetUntrusted else { return false }
+        for row in sharingState where !row.shared {
+            if staged[row.folder.id] != nil && needsPassword(type: row.folder.type) && (passwords[row.folder.id] ?? "").isEmpty {
+                return true
+            }
+        }
+        for url in pickedURLs where needsPassword(type: pickedType(for: url)) && (passwords["ext:" + url.path] ?? "").isEmpty {
+            return true
+        }
+        return false
+    }
 
     private var sharingState: [(folder: SyncthingFolder, shared: Bool)] {
         store.folders.map { folder in
@@ -53,6 +83,7 @@ struct DeviceFolderPicker: View {
                         Button {
                             if staged[row.folder.id] != nil {
                                 staged.removeValue(forKey: row.folder.id)
+                                passwords.removeValue(forKey: row.folder.id)
                             } else {
                                 staged[row.folder.id] = row.folder.path
                             }
@@ -76,13 +107,39 @@ struct DeviceFolderPicker: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("pick-folder-\(row.folder.id)")
                         .accessibilityValue(staged[row.folder.id] != nil ? "Selected" : "Not selected")
+                        .disabled(isSharing)
+                        if staged[row.folder.id] != nil && needsPassword(type: row.folder.type) {
+                            SecureField("Folder password", text: passwordBinding(for: row.folder.id))
+                                .textContentType(.password)
+                                .accessibilityIdentifier("pick-password-\(row.folder.id)")
+                                .disabled(isSharing)
+                        }
                     }
                 }
             }
             if !pickedURLs.isEmpty {
                 Section("Picked folders") {
                     ForEach(pickedURLs, id: \.path) { url in
-                        Text(url.lastPathComponent)
+                        HStack {
+                            Text(url.lastPathComponent)
+                            Spacer()
+                            Button {
+                                pickedURLs.removeAll { $0 == url }
+                                passwords.removeValue(forKey: "ext:" + url.path)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("remove-picked-\(url.lastPathComponent)")
+                            .disabled(isSharing)
+                        }
+                        if needsPassword(type: pickedType(for: url)) {
+                            SecureField("Folder password", text: passwordBinding(for: "ext:" + url.path))
+                                .textContentType(.password)
+                                .accessibilityIdentifier("pick-password-ext-\(url.lastPathComponent)")
+                                .disabled(isSharing)
+                        }
                     }
                 }
             }
@@ -93,6 +150,7 @@ struct DeviceFolderPicker: View {
                     Label("Choose another folder", systemImage: "folder.badge.plus")
                 }
                 .accessibilityIdentifier("pick-external-folder")
+                .disabled(isSharing)
             }
             if let shareError {
                 Section {
@@ -110,12 +168,17 @@ struct DeviceFolderPicker: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("folder-pick-share")
-                .disabled(isSharing || (staged.isEmpty && pickedURLs.isEmpty))
+                .disabled(isSharing || missingPasswords || (staged.isEmpty && pickedURLs.isEmpty))
                 Button("Not now") {
                     finish()
                 }
                 .accessibilityIdentifier("folder-pick-not-now")
                 .disabled(isSharing)
+            }
+        }
+        .task {
+            if defaultsType == nil {
+                defaultsType = try? await store.folderDefaultType()
             }
         }
         .navigationTitle("Folders for \(name)")
@@ -130,10 +193,18 @@ struct DeviceFolderPicker: View {
         }
     }
 
+    private func passwordBinding(for key: String) -> Binding<String> {
+        Binding(
+            get: { passwords[key] ?? "" },
+            set: { passwords[key] = $0 }
+        )
+    }
+
     private func share() async {
         isSharing = true
         shareError = nil
         var expected: [String: String] = [:]
+        var passwordRequiredIDs = Set<String>()
         var failures: [String] = []
         var primaryError: String?
         let snapshotFolders = store.folders
@@ -142,18 +213,22 @@ struct DeviceFolderPicker: View {
                 failures.append(folderID)
                 continue
             }
+            let password = passwords[folderID] ?? ""
             do {
-                try await store.updateSharing(folder, deviceID: canonicalID, shared: true, expectedPath: path)
+                try await store.updateSharing(folder, deviceID: canonicalID, shared: true, expectedPath: path, password: password)
                 expected[folder.id] = path
+                if !password.isEmpty { passwordRequiredIDs.insert(folder.id) }
             } catch {
                 failures.append(folder.displayName)
                 if primaryError == nil { primaryError = error.localizedDescription }
             }
         }
         for url in pickedURLs {
+            let password = passwords["ext:" + url.path] ?? ""
             do {
-                let created = try await store.shareExternalFolder(url: url, name: url.lastPathComponent, deviceID: canonicalID)
+                let created = try await store.shareExternalFolder(url: url, name: url.lastPathComponent, deviceID: canonicalID, password: password)
                 expected[created.id] = created.path
+                if !password.isEmpty { passwordRequiredIDs.insert(created.id) }
             } catch {
                 failures.append(url.lastPathComponent)
                 if primaryError == nil { primaryError = error.localizedDescription }
@@ -162,7 +237,7 @@ struct DeviceFolderPicker: View {
         await store.refresh()
         if !expected.isEmpty {
             do {
-                let missing = try await store.verifySharedFolders(deviceID: canonicalID, expected: expected)
+                let missing = try await store.verifySharedFolders(deviceID: canonicalID, expected: expected, passwordRequiredIDs: passwordRequiredIDs)
                 failures.append(contentsOf: missing)
             } catch {
                 failures.append("verification")
@@ -173,7 +248,13 @@ struct DeviceFolderPicker: View {
             finish()
         } else {
             var detail = "Could not share: \(failures.joined(separator: ", "))."
-            if let primaryError { detail += " \(primaryError)" }
+            if let primaryError {
+                var sanitized = primaryError
+                for secret in passwords.values where !secret.isEmpty {
+                    sanitized = sanitized.replacingOccurrences(of: secret, with: "<redacted>")
+                }
+                detail += " \(sanitized)"
+            }
             detail += " Review the remaining folders before trying again."
             shareError = detail
         }
@@ -345,7 +426,7 @@ struct ConnectDevicesSection: View {
                 }
                 .accessibilityIdentifier("connect-discovered-\(device.id)")
             }
-            if store.devices.isEmpty && visibleConnectable.isEmpty && store.pendingDevices.isEmpty {
+            if visibleConnectable.isEmpty && store.pendingDevices.isEmpty {
                 Text("No devices are offering to connect yet. Enter an invite or device ID you received.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)

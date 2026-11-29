@@ -306,7 +306,7 @@ func PairingResolvePending(id, source string, port int) (string, error) {
 	return invite.URL(), nil
 }
 
-func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath string) error {
+func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath string, password string) error {
 	mu.Lock()
 	active := current
 	mu.Unlock()
@@ -324,11 +324,15 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath st
 	found := false
 	pathMismatch := false
 	peerConfigured := false
+	peerUntrusted := false
+	needsPassword := false
+	staleEncryption := false
 	waiter, err := active.cfg.Modify(func(c *config.Configuration) {
 		if shared {
 			for i := range c.Devices {
 				if c.Devices[i].DeviceID == peer {
 					peerConfigured = true
+					peerUntrusted = c.Devices[i].Untrusted
 					break
 				}
 			}
@@ -354,7 +358,18 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath st
 				}
 			}
 			if shared && index < 0 {
-				devices = append(devices, config.FolderDeviceConfiguration{DeviceID: peer})
+				if peerUntrusted && c.Folders[i].Type != config.FolderTypeReceiveEncrypted {
+					if password == "" {
+						needsPassword = true
+						return
+					}
+					devices = append(devices, config.FolderDeviceConfiguration{DeviceID: peer, EncryptionPassword: password})
+				} else if password != "" {
+					staleEncryption = true
+					return
+				} else {
+					devices = append(devices, config.FolderDeviceConfiguration{DeviceID: peer})
+				}
 			}
 			if !shared && index >= 0 {
 				devices = append(devices[:index], devices[index+1:]...)
@@ -373,8 +388,92 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath st
 	if pathMismatch {
 		return fmt.Errorf("the folder %q no longer has the expected path; refusing to share a changed item", folderID)
 	}
+	if needsPassword {
+		return fmt.Errorf("the device %s is untrusted, so the folder %q can only be shared encrypted with a password", deviceID, folderID)
+	}
+	if staleEncryption {
+		return fmt.Errorf("the share of %q no longer needs encryption; refusing to fall back to plaintext, review the device and try again", folderID)
+	}
 	if !found {
 		return fmt.Errorf("no folder with ID %q is configured", folderID)
+	}
+	return active.cfg.Save()
+}
+
+func CreateFolderForPeer(folderID, label, path, deviceID, password string) error {
+	mu.Lock()
+	active := current
+	mu.Unlock()
+	if active == nil {
+		return fmt.Errorf("Syncthing is not running")
+	}
+	peer, err := protocol.DeviceIDFromString(deviceID)
+	if err != nil {
+		return fmt.Errorf("the device ID is invalid: %w", err)
+	}
+	local := protocol.NewDeviceID(active.cert.Certificate[0])
+	if peer == local {
+		return fmt.Errorf("the local device cannot be a share target")
+	}
+	peerMissing := false
+	conflict := false
+	needsPassword := false
+	staleEncryption := false
+	waiter, err := active.cfg.Modify(func(c *config.Configuration) {
+		peerConfigured := false
+		peerUntrusted := false
+		for i := range c.Devices {
+			if c.Devices[i].DeviceID == peer {
+				peerConfigured = true
+				peerUntrusted = c.Devices[i].Untrusted
+				break
+			}
+		}
+		if !peerConfigured {
+			peerMissing = true
+			return
+		}
+		for i := range c.Folders {
+			if c.Folders[i].ID == folderID || c.Folders[i].Path == path {
+				conflict = true
+				return
+			}
+		}
+		folder := c.Defaults.Folder.Copy()
+		folder.ID = folderID
+		folder.Label = label
+		folder.Path = path
+		var entry config.FolderDeviceConfiguration
+		if peerUntrusted && folder.Type != config.FolderTypeReceiveEncrypted {
+			if password == "" {
+				needsPassword = true
+				return
+			}
+			entry = config.FolderDeviceConfiguration{DeviceID: peer, EncryptionPassword: password}
+		} else if password != "" {
+			staleEncryption = true
+			return
+		} else {
+			entry = config.FolderDeviceConfiguration{DeviceID: peer}
+		}
+		folder.Devices = []config.FolderDeviceConfiguration{entry}
+		c.SetFolder(folder)
+	})
+	if err != nil {
+		return err
+	}
+	waiter.Wait()
+	if peerMissing {
+		return fmt.Errorf("the device %s is not configured anymore", deviceID)
+	}
+	if conflict {
+		return fmt.Errorf("a folder with this ID or path is already configured")
+	}
+	if needsPassword {
+		return fmt.Errorf("the device %s is untrusted, so this folder can only be shared encrypted with a password", deviceID)
+	}
+	if staleEncryption {
+		return fmt.Errorf("this share no longer needs encryption; refusing to fall back to plaintext, review the device and try again")
 	}
 	return active.cfg.Save()
 }

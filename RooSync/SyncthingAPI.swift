@@ -4,9 +4,11 @@ struct SyncthingDevice: Decodable, Identifiable, Equatable, Sendable {
     let deviceID: String
     let name: String
     let addresses: [String]?
+    let untrusted: Bool?
 
     var id: String { deviceID }
     var displayName: String { nonBlank(name, or: String(deviceID.prefix(7))) }
+    var isUntrusted: Bool { untrusted ?? false }
 }
 
 struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
@@ -15,6 +17,7 @@ struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
     let path: String
     let paused: Bool
     let devices: [FolderShare]
+    let type: String
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -23,18 +26,31 @@ struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
         path = try values.decodeIfPresent(String.self, forKey: .path) ?? ""
         paused = try values.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         devices = try values.decodeIfPresent([FolderShare].self, forKey: .devices) ?? []
+        type = try values.decodeIfPresent(String.self, forKey: .type) ?? "sendreceive"
     }
 
     var displayName: String { nonBlank(label, or: id) }
 
     private enum CodingKeys: String, CodingKey {
-        case id, label, path, paused, devices
+        case id, label, path, paused, devices, type
     }
 }
 
 struct FolderShare: Decodable, Identifiable, Equatable, Sendable {
     let deviceID: String
+    let isEncrypted: Bool
     var id: String { deviceID }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try values.decode(String.self, forKey: .deviceID)
+        let secret = try values.decodeIfPresent(String.self, forKey: .encryptionPassword) ?? ""
+        isEncrypted = !secret.isEmpty
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceID, encryptionPassword
+    }
 }
 
 struct FolderStatus: Decodable, Equatable, Sendable {
@@ -184,6 +200,11 @@ final class SyncthingAPI {
         value["path"] = path
         value["devices"] = sharedWith.map { ["deviceID": $0] }
         try await send("/rest/config/folders", method: "POST", json: value)
+    }
+
+    func folderDefaultType() async throws -> String {
+        let value = try await json("/rest/config/defaults/folder") as? [String: Any] ?? [:]
+        return value["type"] as? String ?? "sendreceive"
     }
 
     func updateFolderPath(_ folderID: String, path: String) async throws {

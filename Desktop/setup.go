@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -25,7 +26,7 @@ import (
 type rosterEntry struct {
 	row      string
 	deviceID string
-	addr     netip.Addr
+	addrs    []netip.Addr
 	online   bool
 	known    bool
 	action   string
@@ -55,16 +56,28 @@ func tailscaleRosterPeers(status tailscaleStatus, own []netip.Addr) []rosterEntr
 				v6 = addr
 			}
 		}
-		chosen := v4
-		if !chosen.IsValid() {
-			chosen = v6
+		var addrs []netip.Addr
+		if v4.IsValid() {
+			addrs = append(addrs, v4)
 		}
-		if chosen.IsValid() && !self[chosen] {
-			row := fmt.Sprintf("%s (%s)", name, chosen)
-			if !peer.Online {
-				row += " — offline"
+		if v6.IsValid() {
+			addrs = append(addrs, v6)
+		}
+		isSelf := false
+		for _, addr := range addrs {
+			if self[addr] {
+				isSelf = true
 			}
-			out = append(out, rosterEntry{row: row, addr: chosen, online: peer.Online})
+		}
+		if len(addrs) > 0 && !isSelf {
+			row := fmt.Sprintf("%s (%s)", name, addrs[0])
+			if len(addrs) > 1 {
+				row += fmt.Sprintf(" +%d", len(addrs)-1)
+			}
+			if !peer.Online {
+				row += " - offline"
+			}
+			out = append(out, rosterEntry{row: row, addrs: addrs, online: peer.Online})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].row < out[j].row })
@@ -110,58 +123,8 @@ const (
 	actionShare    = "Share Tailscale invite"
 	actionOpen     = "Open Tailscale invite link"
 	actionRegister = "Open roosync:// links with this app"
+	actionRetry    = "Retry the Syncthing connection"
 )
-
-func guiEntryRoot() error {
-	err := chooseDevicesGUI()
-	if err != nil {
-		zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-	}
-	return err
-}
-
-func actionOnlyRoster() error {
-	for {
-		rows := []string{actionShare, actionOpen, actionRegister}
-		selections, err := zenity.ListMultiple(
-			"Syncthing is not reachable, but these actions still work.",
-			rows,
-			zenity.Title("RooSync Pairing"),
-			zenity.Width(520),
-			zenity.Height(240),
-			zenity.CheckList(),
-			zenity.OKLabel("Continue"),
-			zenity.CancelLabel("Done"),
-		)
-		if err != nil {
-			if errors.Is(err, zenity.ErrCanceled) {
-				return nil
-			}
-			return fmt.Errorf("the action list dialog failed: %w", err)
-		}
-		if len(selections) == 0 {
-			continue
-		}
-		for _, row := range selections {
-			switch row {
-			case actionShare:
-				if err := guiShareInvite(); err != nil {
-					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-				}
-			case actionOpen:
-				if err := guiOpenInvite(); err != nil {
-					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-				}
-			case actionRegister:
-				if err := registerURLHandler(); err != nil {
-					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-				} else {
-					zenity.Info("roosync:// invite links now open with this app for your user.", zenity.Title("RooSync Pairing"))
-				}
-			}
-		}
-	}
-}
 
 func buildRoster(client *restClient) ([]rosterEntry, error) {
 	known, byID, err := knownDeviceEntries(client)
@@ -184,7 +147,13 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 			}
 		}
 		for _, peer := range tailscaleRosterPeers(tailscale, own) {
-			if pinned[peer.addr.String()] {
+			covered := false
+			for _, addr := range peer.addrs {
+				if pinned[addr.String()] {
+					covered = true
+				}
+			}
+			if covered {
 				continue
 			}
 			entries = append(entries, peer)
@@ -199,15 +168,36 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 }
 
 func chooseDevicesGUI() error {
-	client, err := openLocalSyncthing()
-	if err != nil {
-		zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-		return actionOnlyRoster()
-	}
+	client, clientErr := openLocalSyncthing()
+	errorShown := false
 	for {
-		entries, err := buildRoster(client)
-		if err != nil {
-			return err
+		var entries []rosterEntry
+		intro := "Which devices do you want to connect?\nCheck one or more, then Continue to review them and choose their folders."
+		if clientErr != nil {
+			if !errorShown {
+				zenity.Error(clientErr.Error(), zenity.Title("RooSync Pairing"))
+				errorShown = true
+			}
+			intro = "Syncthing is not reachable; only these actions work while it is down."
+			entries = []rosterEntry{
+				{row: actionRetry, action: actionRetry},
+				{row: actionRegister, action: actionRegister},
+			}
+		} else {
+			built, err := buildRoster(client)
+			if err != nil {
+				if !errorShown {
+					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
+					errorShown = true
+				}
+				intro = "The Syncthing daemon did not answer; only these actions work while it is down."
+				entries = []rosterEntry{
+					{row: actionRetry, action: actionRetry},
+					{row: actionRegister, action: actionRegister},
+				}
+			} else {
+				entries = built
+			}
 		}
 		rows := make([]string, len(entries))
 		byRow := map[string]rosterEntry{}
@@ -216,7 +206,7 @@ func chooseDevicesGUI() error {
 			byRow[entry.row] = entry
 		}
 		selections, err := zenity.ListMultiple(
-			"Which devices do you want to connect?\nCheck one or more, then Continue to review them and choose their folders.",
+			intro,
 			rows,
 			zenity.Title("Choose devices"),
 			zenity.Width(680),
@@ -236,27 +226,36 @@ func chooseDevicesGUI() error {
 		}
 		for _, row := range selections {
 			entry := byRow[row]
-			switch entry.action {
-			case actionShare:
-				if err := guiShareInvite(); err != nil {
-					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-				}
-			case actionOpen:
-				if err := guiOpenInvite(); err != nil {
-					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-				}
-			case actionRegister:
-				if err := registerURLHandler(); err != nil {
-					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-				} else {
-					zenity.Info("roosync:// invite links now open with this app for your user.", zenity.Title("RooSync Pairing"))
-				}
-			default:
-				if err := processRosterEntry(client, entry); err != nil {
-					zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-				}
+			if entry.action == actionRetry {
+				fresh, freshErr := openLocalSyncthing()
+				client, clientErr = fresh, freshErr
+				errorShown = false
+				continue
+			}
+			if actErr := dispatchRosterRow(client, entry); actErr != nil {
+				zenity.Error(actErr.Error(), zenity.Title("RooSync Pairing"))
 			}
 		}
+	}
+}
+
+func dispatchRosterRow(client *restClient, entry rosterEntry) error {
+	switch entry.action {
+	case actionShare:
+		return guiShareInvite()
+	case actionOpen:
+		return guiOpenInvite()
+	case actionRegister:
+		if err := registerURLHandler(); err != nil {
+			return err
+		}
+		zenity.Info("roosync:// invite links now open with this app for your user.", zenity.Title("RooSync Pairing"))
+		return nil
+	default:
+		if client == nil {
+			return fmt.Errorf("Syncthing is not reachable; use %q first", actionRetry)
+		}
+		return processRosterEntry(client, entry)
 	}
 }
 
@@ -275,25 +274,23 @@ func processRosterEntry(client *restClient, entry rosterEntry) error {
 	if _, tsErr := ownTailscaleAddrs(tailscale); tsErr != nil {
 		return fmt.Errorf("this device has no active tailnet address: %w", tsErr)
 	}
-	endpoint := netip.AddrPortFrom(entry.addr, 22000)
-	if discovered, ok := discoveryEndpoint(client, entry.addr); ok {
-		endpoint = discovered
-	}
-	invite, err := resolveTailnetPeer(client, endpoint)
+	invite, err := resolveTailnetIdentity(client, entry.addrs, 22000)
 	if err != nil {
 		raw, pickErr := zenity.Entry(
-			fmt.Sprintf("Could not reach Syncthing at %s.\nIf that device uses a different sync port, enter it here.", endpoint),
+			fmt.Sprintf("Could not reach Syncthing at %s on the default port.\nIf that device uses a different sync port, enter it here.", entry.addrs[0]),
 			zenity.Title("Syncthing port"),
 		)
 		if pickErr != nil {
+			if errors.Is(pickErr, zenity.ErrCanceled) {
+				return nil
+			}
 			return err
 		}
 		portNum, scanErr := strconv.ParseUint(strings.TrimSpace(raw), 10, 16)
 		if scanErr != nil || portNum == 0 {
 			return fmt.Errorf("%q is not a valid port", strings.TrimSpace(raw))
 		}
-		endpoint = netip.AddrPortFrom(entry.addr, uint16(portNum))
-		invite, err = resolveTailnetPeer(client, endpoint)
+		invite, err = resolveTailnetIdentity(client, entry.addrs, uint16(portNum))
 		if err != nil {
 			return err
 		}
@@ -329,6 +326,36 @@ func discoveryEndpoint(client *restClient, addr netip.Addr) (netip.AddrPort, boo
 		}
 	}
 	return netip.AddrPort{}, false
+}
+
+func resolveTailnetIdentity(client *restClient, addrs []netip.Addr, port uint16) (pairing.Invite, error) {
+	var candidates []netip.AddrPort
+	seen := map[netip.AddrPort]bool{}
+	for _, addr := range addrs {
+		if discovered, ok := discoveryEndpoint(client, addr); ok && !seen[discovered] {
+			seen[discovered] = true
+			candidates = append(candidates, discovered)
+		}
+	}
+	for _, addr := range addrs {
+		ep := netip.AddrPortFrom(addr, port)
+		if !seen[ep] {
+			seen[ep] = true
+			candidates = append(candidates, ep)
+		}
+	}
+	var lastErr error
+	for _, endpoint := range candidates {
+		invite, err := resolveTailnetPeer(client, endpoint)
+		if err == nil {
+			return invite, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no usable tailnet address")
+	}
+	return pairing.Invite{}, lastErr
 }
 
 func resolveTailnetPeer(client *restClient, endpoint netip.AddrPort) (pairing.Invite, error) {
@@ -382,6 +409,7 @@ type folderEntry struct {
 	ID      string            `json:"id"`
 	Label   string            `json:"label"`
 	Path    string            `json:"path"`
+	Type    string            `json:"type"`
 	Devices []json.RawMessage `json:"devices"`
 }
 
@@ -395,6 +423,53 @@ func folderDeviceID(raw json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+func daemonHomeDir(client *restClient) string {
+	data, err := client.do("GET", "/rest/system/paths", nil)
+	if err != nil {
+		return ""
+	}
+	var paths map[string]string
+	if err := json.Unmarshal(data, &paths); err != nil {
+		return ""
+	}
+	return paths["baseDir-userHome"]
+}
+
+func expandFolderPath(home, p string) string {
+	slashed := filepath.ToSlash(p)
+	if home != "" {
+		if slashed == "~" {
+			p = home
+		} else if strings.HasPrefix(slashed, "~/") {
+			p = filepath.Join(home, slashed[2:])
+		}
+	}
+	return filepath.Clean(filepath.FromSlash(p))
+}
+
+func sameFolderPath(home, a, b string) bool {
+	if a == b {
+		return true
+	}
+	ca, cb := expandFolderPath(home, a), expandFolderPath(home, b)
+	if ca == cb {
+		return true
+	}
+	if !filepath.IsAbs(ca) || !filepath.IsAbs(cb) {
+		return false
+	}
+	sa, errA := os.Stat(ca)
+	sb, errB := os.Stat(cb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return os.SameFile(sa, sb)
+}
+
+func folderNeedsCollection(id string) bool {
+	return strings.Contains(id, "/") || id == "." || id == ".."
 }
 
 func folderConfigPath(id string) string {
@@ -452,11 +527,8 @@ func chooseFolders(client *restClient, deviceID, displayName string) error {
 		return fmt.Errorf("the Syncthing GUI returned an unexpected folder list: %w", err)
 	}
 	rows := folderRows(folders, canonical)
+	home := daemonHomeDir(client)
 	staged := map[string]bool{}
-	seenPaths := map[string]bool{}
-	for _, r := range rows {
-		seenPaths[r.folder.Path] = true
-	}
 	for {
 		var items []string
 		var defaults []string
@@ -515,22 +587,28 @@ func chooseFolders(client *restClient, deviceID, displayName string) error {
 		if wantBrowse {
 			path, pickErr := zenity.SelectFile(zenity.Directory(), zenity.Title("Choose a folder to share"))
 			if pickErr == nil && path != "" {
-				if seenPaths[path] {
-					for _, r := range rows {
-						if r.folder.Path == path {
-							staged[r.key] = true
-						}
+				candidate := ""
+				matches := 0
+				for _, r := range rows {
+					if sameFolderPath(home, r.folder.Path, path) {
+						matches++
+						candidate = r.key
 					}
-				} else {
+				}
+				switch {
+				case matches > 1:
+					zenity.Error("That path is bound to more than one configured folder; share it through the existing row instead.", zenity.Title("RooSync Pairing"))
+				case matches == 1:
+					staged[candidate] = true
+				default:
 					key := "new:" + path
 					row := folderRow{
 						folder:  folderEntry{Path: path},
-						row:     fmt.Sprintf("%s — %s [new folder]", filepath.Base(path), path),
+						row:     fmt.Sprintf("%s - %s [new folder]", filepath.Base(path), path),
 						key:     key,
 						newPath: true,
 					}
 					rows = append(rows, row)
-					seenPaths[path] = true
 					staged[key] = true
 				}
 			}
@@ -566,6 +644,62 @@ func chooseFolders(client *restClient, deviceID, displayName string) error {
 }
 
 func shareChosenFolders(client *restClient, canonical, displayName string, chosen []folderRow) error {
+	deviceData, err := client.do("GET", deviceConfigPath(canonical), nil)
+	if err != nil {
+		return fmt.Errorf("the device %s is not configured in Syncthing anymore", displayName)
+	}
+	var device deviceConfig
+	if err := json.Unmarshal(deviceData, &device); err != nil {
+		return fmt.Errorf("the Syncthing GUI returned an unexpected device entry: %w", err)
+	}
+	passwords := map[string]string{}
+	if device.Untrusted {
+		var defaultsType string
+		for _, r := range chosen {
+			folderType := r.folder.Type
+			if r.newPath {
+				if defaultsType == "" {
+					defaults, err := client.do("GET", "/rest/config/defaults/folder", nil)
+					if err != nil {
+						return err
+					}
+					var value struct {
+						Type string `json:"type"`
+					}
+					if err := json.Unmarshal(defaults, &value); err != nil {
+						return err
+					}
+					defaultsType = value.Type
+				}
+				folderType = defaultsType
+			}
+			if folderType == "receiveencrypted" {
+				continue
+			}
+			label := r.folder.Label
+			if label == "" {
+				label = filepath.Base(r.folder.Path)
+			}
+			for {
+				pw, pwErr := zenity.Entry(
+					"Folder password for "+label,
+					zenity.HideText(),
+					zenity.Title("Encrypted share"),
+				)
+				if pwErr != nil {
+					if errors.Is(pwErr, zenity.ErrCanceled) {
+						return nil
+					}
+					return fmt.Errorf("the password dialog failed: %w", pwErr)
+				}
+				if strings.TrimSpace(pw) == "" {
+					continue
+				}
+				passwords[r.key] = pw
+				break
+			}
+		}
+	}
 	unlock, err := lockPairing(client.lockPath())
 	if err != nil {
 		return fmt.Errorf("cannot serialize sharing writes: %w", err)
@@ -573,7 +707,7 @@ func shareChosenFolders(client *restClient, canonical, displayName string, chose
 	var shared []string
 	var failures []string
 	for _, r := range chosen {
-		if err := shareStagedFolder(client, canonical, r); err != nil {
+		if err := shareStagedFolder(client, canonical, r, passwords[r.key]); err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", r.row, err))
 		} else {
 			shared = append(shared, r.row)
@@ -591,10 +725,103 @@ func shareChosenFolders(client *restClient, canonical, displayName string, chose
 	}
 }
 
-func shareStagedFolder(client *restClient, canonical string, r folderRow) error {
-	if _, err := client.do("GET", deviceConfigPath(canonical), nil); err != nil {
+func readFolderRecord(client *restClient, folderID string) (map[string]json.RawMessage, error) {
+	if folderNeedsCollection(folderID) {
+		data, err := client.do("GET", "/rest/config/folders", nil)
+		if err != nil {
+			return nil, err
+		}
+		var records []json.RawMessage
+		if err := json.Unmarshal(data, &records); err != nil {
+			return nil, fmt.Errorf("the Syncthing GUI returned an unexpected folder list: %w", err)
+		}
+		for _, raw := range records {
+			var probe struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(raw, &probe) != nil || probe.ID != folderID {
+				continue
+			}
+			var record map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &record); err != nil {
+				return nil, err
+			}
+			return record, nil
+		}
+		return nil, fmt.Errorf("no folder with ID %q is configured", folderID)
+	}
+	data, err := client.do("GET", folderConfigPath(folderID), nil)
+	if err != nil {
+		return nil, err
+	}
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal(data, &record); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+func recordStringField(record map[string]json.RawMessage, key string) string {
+	var value string
+	if raw, ok := record[key]; ok {
+		json.Unmarshal(raw, &value)
+	}
+	return value
+}
+
+func recordDevices(record map[string]json.RawMessage) ([]json.RawMessage, error) {
+	var devices []json.RawMessage
+	raw, ok := record["devices"]
+	if !ok {
+		return nil, nil
+	}
+	if err := json.Unmarshal(raw, &devices); err != nil {
+		return nil, fmt.Errorf("the live folder record has a malformed devices list; refusing to touch it: %w", err)
+	}
+	return devices, nil
+}
+
+func deviceEntryRaw(canonical, password string) json.RawMessage {
+	if password != "" {
+		raw, _ := json.Marshal(map[string]string{"deviceID": canonical, "encryptionPassword": password})
+		return raw
+	}
+	raw, _ := json.Marshal(map[string]string{"deviceID": canonical})
+	return raw
+}
+
+func writeFolderDevices(client *restClient, folderID string, record map[string]json.RawMessage, devices []json.RawMessage) error {
+	if folderNeedsCollection(folderID) {
+		rawDevices, err := json.Marshal(devices)
+		if err != nil {
+			return err
+		}
+		record["devices"] = rawDevices
+		body, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		_, err = client.do("POST", "/rest/config/folders", body)
+		return err
+	}
+	patch, err := json.Marshal(map[string]any{"devices": devices})
+	if err != nil {
+		return err
+	}
+	_, err = client.do("PATCH", folderConfigPath(folderID), patch)
+	return err
+}
+
+func shareStagedFolder(client *restClient, canonical string, r folderRow, password string) error {
+	deviceData, err := client.do("GET", deviceConfigPath(canonical), nil)
+	if err != nil {
 		return fmt.Errorf("the device is not configured in Syncthing anymore")
 	}
+	var device deviceConfig
+	if err := json.Unmarshal(deviceData, &device); err != nil {
+		return fmt.Errorf("the Syncthing GUI returned an unexpected device entry: %w", err)
+	}
+	home := daemonHomeDir(client)
 	folderID := r.folder.ID
 	if r.newPath {
 		existing, err := client.do("GET", "/rest/config/folders", nil)
@@ -605,11 +832,15 @@ func shareStagedFolder(client *restClient, canonical string, r folderRow) error 
 		if err := json.Unmarshal(existing, &folders); err != nil {
 			return err
 		}
+		matches := 0
 		for _, folder := range folders {
-			if folder.Path == r.folder.Path {
+			if sameFolderPath(home, folder.Path, r.folder.Path) {
 				folderID = folder.ID
-				break
+				matches++
 			}
+		}
+		if matches > 1 {
+			return fmt.Errorf("the path %s is bound to more than one configured folder ID; refusing to guess", r.folder.Path)
 		}
 		if folderID == "" {
 			folderID = newFolderID(folders)
@@ -621,10 +852,23 @@ func shareStagedFolder(client *restClient, canonical string, r folderRow) error 
 			if err := json.Unmarshal(defaults, &value); err != nil {
 				return err
 			}
+			folderType, _ := value["type"].(string)
+			if folderType == "" {
+				folderType = "sendreceive"
+			}
+			entryPassword := ""
+			if device.Untrusted && folderType != "receiveencrypted" {
+				if password == "" {
+					return fmt.Errorf("the device is untrusted, so this folder can only be shared encrypted with a password")
+				}
+				entryPassword = password
+			} else if password != "" {
+				return fmt.Errorf("this share no longer needs encryption; refusing to fall back to plaintext, review the device and try again")
+			}
 			value["id"] = folderID
 			value["label"] = filepath.Base(r.folder.Path)
 			value["path"] = r.folder.Path
-			value["devices"] = []map[string]string{{"deviceID": canonical}}
+			value["devices"] = []json.RawMessage{deviceEntryRaw(canonical, entryPassword)}
 			body, err := json.Marshal(value)
 			if err != nil {
 				return err
@@ -632,56 +876,71 @@ func shareStagedFolder(client *restClient, canonical string, r folderRow) error 
 			if _, err := client.do("POST", "/rest/config/folders", body); err != nil {
 				return err
 			}
-			return verifyFolderShared(client, folderID, canonical, r.folder.Path)
+			return verifyFolderShared(client, folderID, canonical, r.folder.Path, home, entryPassword != "")
 		}
 	}
-	data, err := client.do("GET", folderConfigPath(folderID), nil)
+	record, err := readFolderRecord(client, folderID)
 	if err != nil {
 		return err
 	}
-	var live folderEntry
-	if err := json.Unmarshal(data, &live); err != nil {
+	livePath := recordStringField(record, "path")
+	if !sameFolderPath(home, livePath, r.folder.Path) {
+		return fmt.Errorf("the folder %s now points at %s instead of the selected path; refusing to share a changed item", folderID, livePath)
+	}
+	liveType := recordStringField(record, "type")
+	if liveType == "" {
+		liveType = "sendreceive"
+	}
+	entryPassword := ""
+	if device.Untrusted && liveType != "receiveencrypted" {
+		if password == "" {
+			return fmt.Errorf("the device is untrusted, so this folder can only be shared encrypted with a password")
+		}
+		entryPassword = password
+	} else if password != "" {
+		return fmt.Errorf("this share no longer needs encryption; refusing to fall back to plaintext, review the device and try again")
+	}
+	devices, err := recordDevices(record)
+	if err != nil {
 		return err
 	}
-	if live.Path != r.folder.Path {
-		return fmt.Errorf("the folder %s now points at %s instead of %s; refusing to share a changed item", folderID, live.Path, r.folder.Path)
-	}
-	for _, raw := range live.Devices {
+	for _, raw := range devices {
 		if folderDeviceID(raw) == canonical {
 			return nil
 		}
 	}
-	deviceRaw, err := json.Marshal(map[string]string{"deviceID": canonical})
-	if err != nil {
+	devices = append(devices, deviceEntryRaw(canonical, entryPassword))
+	if err := writeFolderDevices(client, folderID, record, devices); err != nil {
 		return err
 	}
-	live.Devices = append(live.Devices, deviceRaw)
-	patch, err := json.Marshal(map[string]any{"devices": live.Devices})
-	if err != nil {
-		return err
-	}
-	if _, err := client.do("PATCH", folderConfigPath(folderID), patch); err != nil {
-		return err
-	}
-	return verifyFolderShared(client, folderID, canonical, r.folder.Path)
+	return verifyFolderShared(client, folderID, canonical, livePath, home, entryPassword != "")
 }
 
-func verifyFolderShared(client *restClient, folderID, canonical, path string) error {
-	data, err := client.do("GET", folderConfigPath(folderID), nil)
+func verifyFolderShared(client *restClient, folderID, canonical, path, home string, expectEncrypted bool) error {
+	record, err := readFolderRecord(client, folderID)
 	if err != nil {
 		return err
 	}
-	var saved folderEntry
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return err
-	}
-	if saved.Path != path {
+	if !sameFolderPath(home, recordStringField(record, "path"), path) {
 		return fmt.Errorf("the saved folder %s no longer has the expected path", folderID)
 	}
-	for _, raw := range saved.Devices {
-		if folderDeviceID(raw) == canonical {
-			return nil
+	saved, err := recordDevices(record)
+	if err != nil {
+		return err
+	}
+	for _, raw := range saved {
+		if folderDeviceID(raw) != canonical {
+			continue
 		}
+		if expectEncrypted {
+			var entry struct {
+				EncryptionPassword string `json:"encryptionPassword"`
+			}
+			if json.Unmarshal(raw, &entry) != nil || entry.EncryptionPassword == "" {
+				return fmt.Errorf("the folder %s saved the share without the required encryption", folderID)
+			}
+		}
+		return nil
 	}
 	return fmt.Errorf("the folder %s did not save the share with the device", folderID)
 }

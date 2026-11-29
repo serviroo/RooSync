@@ -464,6 +464,51 @@ else
 	failures=$((failures+1))
 fi
 
+relaunch_app
+KEY="$(wait_for_app_key || true)"
+[[ -n "$KEY" ]] || fail "app REST unavailable before the untrusted lane"
+curl --noproxy '*' -fsS -X PATCH -H "X-API-Key: $KEY" -H 'Content-Type: application/json' --data-binary '{"untrusted": true}' "http://$APP_GUI/rest/config/devices/$PEER_ID" >/dev/null || fail "could not mark the peer untrusted in the app"
+mkdir -p "$E2E_DIR/already-encrypted-folder"
+curl --noproxy '*' -fsS -X POST -H "X-API-Key: $KEY" -H 'Content-Type: application/json' --data-binary '{"id":"picker-already-encrypted","label":"Already Encrypted","path":"'"$E2E_DIR/already-encrypted-folder"'","type":"receiveencrypted"}' "http://$APP_GUI/rest/config/folders" >/dev/null || fail "could not seed the receiveencrypted fixture folder in the app"
+sleep 4
+RESULTS+=("peer-untrusted:patched")
+
+run_test encryption testPairingEncryptedShareToUntrustedPeer || failures=$((failures+1))
+relaunch_app
+KEY="$(wait_for_app_key || true)"
+[[ -n "$KEY" ]] || fail "app REST unavailable for encryption verification"
+app_api GET /rest/config/folders "$KEY" > "$E2E_DIR/app-folders-after-encryption.json" || fail "could not read app folders after encryption"
+python3 - "$PEER_ID" "$E2E_DIR/app-folders-after-encryption.json" <<'PY' && RESULTS+=("encryption-verify:green") || { RESULTS+=("encryption-verify:red"); failures=$((failures+1)); }
+import json, sys
+peer_id = sys.argv[1]
+folders = {f["id"]: f for f in json.load(open(sys.argv[2]))}
+target = folders.get("picker-test-private")
+assert target is not None, "picker-test-private missing from config"
+entries = [d for d in target.get("devices", []) if d.get("deviceID") == peer_id]
+assert len(entries) == 1, "expected exactly one membership for the peer in picker-test-private"
+assert entries[0].get("encryptionPassword") == "e2e-synthetic-test-value", "the stored encryption password is not the exact synthetic fixture value"
+recv = folders.get("picker-already-encrypted")
+assert recv is not None, "picker-already-encrypted missing from config"
+assert recv.get("type") == "receiveencrypted", "fixture folder type drifted"
+rentries = [d for d in recv.get("devices", []) if d.get("deviceID") == peer_id]
+assert len(rentries) == 1, "expected exactly one membership for the peer in picker-already-encrypted"
+assert not rentries[0].get("encryptionPassword"), "receiveencrypted membership must carry no per-device password"
+vault = folders.get("roosync-pairing-vault")
+if vault is not None:
+    leftover = [d for d in vault.get("devices", []) if d.get("deviceID") == peer_id and not d.get("encryptionPassword")]
+    print(f"note: vault plaintext entries for untrusted peer after upstream cleanup: {len(leftover)}")
+print("encrypted membership verified without echoing the secret")
+PY
+python3 - "$E2E_DIR/app-folders-after-encryption.json" <<'PY'
+import json, sys
+folders = json.load(open(sys.argv[1]))
+for f in folders:
+    for d in f.get("devices", []):
+        if d.get("encryptionPassword"):
+            d["encryptionPassword"] = "<redacted>"
+json.dump(folders, open(sys.argv[1], "w"))
+PY
+
 if (( failures > 0 )); then
 	fail "$failures pairing test(s) red; see $E2E_DIR"
 fi

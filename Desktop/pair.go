@@ -62,6 +62,7 @@ type deviceConfig struct {
 	Name            string   `json:"name"`
 	Addresses       []string `json:"addresses"`
 	AllowedNetworks []string `json:"allowedNetworks"`
+	Untrusted       bool     `json:"untrusted"`
 }
 
 func deviceConfigPath(id string) string {
