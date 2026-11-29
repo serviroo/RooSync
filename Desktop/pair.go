@@ -84,75 +84,19 @@ func refuseSelfInvite(client *restClient, invite pairing.Invite) error {
 	return nil
 }
 
-func applyInvite(client *restClient, invite pairing.Invite) error {
+func applyInvite(client *restClient, invite pairing.Invite, allowIntroducer, allowAutoAccept bool) error {
 	if err := refuseSelfInvite(client, invite); err != nil {
 		return err
 	}
-	unlock, err := lockPairing(client.lockPath())
-	if err != nil {
-		return fmt.Errorf("cannot serialize pairing writes: %w", err)
-	}
-	defer unlock()
-	data, err := client.do("GET", "/rest/config/devices", nil)
-	if err != nil {
-		return err
-	}
-	var devices []deviceConfig
-	if err := json.Unmarshal(data, &devices); err != nil {
-		return fmt.Errorf("the Syncthing GUI returned an unexpected device list: %w", err)
-	}
-	var existing *deviceConfig
-	for i := range devices {
-		candidate, err := pairing.CanonicalDeviceID(devices[i].DeviceID)
-		if err == nil && candidate == invite.ID {
-			existing = &devices[i]
-			break
-		}
-	}
-	if existing != nil {
-		if len(existing.AllowedNetworks) > 0 && !pairing.RuleAllows(existing.AllowedNetworks, invite.Endpoint.Addr()) {
-			return fmt.Errorf("the existing device entry restricts allowed networks to %s, which excludes %s; adjust the device entry in Syncthing yourself if you really want this pairing", strings.Join(existing.AllowedNetworks, ", "), invite.Endpoint.Addr())
-		}
-		patch, err := json.Marshal(map[string]any{
-			"addresses":       []string{invite.Address()},
-			"allowedNetworks": []string{invite.Network()},
-		})
-		if err != nil {
-			return err
-		}
-		if _, err := client.do("PATCH", deviceConfigPath(invite.ID), patch); err != nil {
-			return err
-		}
-		return verifySavedEndpoint(client, invite)
-	}
-	defaults, err := client.do("GET", "/rest/config/defaults/device", nil)
+	body, err := json.Marshal(map[string]any{
+		"invite":          invite.URL(),
+		"allowIntroducer": allowIntroducer,
+		"allowAutoAccept": allowAutoAccept,
+	})
 	if err != nil {
 		return err
 	}
-	var policy struct {
-		AllowedNetworks []string `json:"allowedNetworks"`
-	}
-	if err := json.Unmarshal(defaults, &policy); err != nil {
-		return err
-	}
-	if !pairing.RuleAllows(policy.AllowedNetworks, invite.Endpoint.Addr()) {
-		return fmt.Errorf("the device defaults exclude %s", invite.Endpoint.Addr())
-	}
-	var value map[string]any
-	if err := json.Unmarshal(defaults, &value); err != nil {
-		return fmt.Errorf("the Syncthing GUI returned unexpected device defaults: %w", err)
-	}
-	value["deviceID"] = invite.ID
-	value["name"] = ""
-	value["addresses"] = []string{invite.Address()}
-	value["allowedNetworks"] = []string{invite.Network()}
-	value["autoAcceptFolders"] = false
-	value["introducer"] = false
-	body, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	if _, err := client.do("POST", "/rest/config/devices", body); err != nil {
+	if _, err := client.do("POST", "/rest/roosync/v1/device", body); err != nil {
 		return err
 	}
 	return verifySavedEndpoint(client, invite)

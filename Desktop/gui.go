@@ -73,13 +73,21 @@ func openInviteGUI(raw string) error {
 }
 
 func reviewAndApplyGUI(client *restClient, invite pairing.Invite) error {
+	if err := requireRooSync(client); err != nil {
+		zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
+		return err
+	}
 	warning := ""
+	allowIntroducer := false
+	allowAutoAccept := false
 	if data, err := client.do("GET", deviceConfigPath(invite.ID), nil); err == nil {
 		var existing struct {
 			AutoAcceptFolders bool `json:"autoAcceptFolders"`
 			Introducer        bool `json:"introducer"`
 		}
 		if json.Unmarshal(data, &existing) == nil {
+			allowAutoAccept = existing.AutoAcceptFolders
+			allowIntroducer = existing.Introducer
 			var facts []string
 			if existing.AutoAcceptFolders {
 				facts = append(facts, "auto-accept folders is on for this existing device, so folders it offers may be accepted automatically")
@@ -110,7 +118,7 @@ func reviewAndApplyGUI(client *restClient, invite pairing.Invite) error {
 		}
 		return err
 	}
-	if err := applyInvite(client, invite); err != nil {
+	if err := applyInvite(client, invite, allowIntroducer, allowAutoAccept); err != nil {
 		zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
 		return err
 	}

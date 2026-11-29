@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base32"
@@ -11,7 +10,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -260,6 +258,9 @@ func dispatchRosterRow(client *restClient, entry rosterEntry) error {
 }
 
 func processRosterEntry(client *restClient, entry rosterEntry) error {
+	if err := requireRooSync(client); err != nil {
+		return err
+	}
 	if entry.known {
 		return chooseFolders(client, entry.deviceID, entry.row)
 	}
@@ -418,75 +419,40 @@ func resolveTailnetPeer(client *restClient, endpoint netip.AddrPort) (pairing.In
 	return pairing.Invite{ID: id, Endpoint: endpoint}, nil
 }
 
+type folderDeviceEntry struct {
+	DeviceID string `json:"deviceID"`
+}
+
 type folderEntry struct {
-	ID      string            `json:"id"`
-	Label   string            `json:"label"`
-	Path    string            `json:"path"`
-	Type    string            `json:"type"`
-	Devices []json.RawMessage `json:"devices"`
+	ID           string              `json:"id"`
+	Label        string              `json:"label"`
+	Path         string              `json:"path"`
+	ResolvedPath string              `json:"resolvedPath"`
+	Type         string              `json:"type"`
+	Devices      []folderDeviceEntry `json:"devices"`
 }
 
-func folderDeviceID(raw json.RawMessage) string {
-	var entry struct {
-		DeviceID string `json:"deviceID"`
-	}
-	if json.Unmarshal(raw, &entry) == nil {
-		if canonical, err := pairing.CanonicalDeviceID(entry.DeviceID); err == nil {
-			return canonical
-		}
-	}
-	return ""
-}
-
-func daemonHomeDir(client *restClient) string {
-	data, err := client.do("GET", "/rest/system/paths", nil)
+func canonicalOf(raw string) string {
+	canonical, err := pairing.CanonicalDeviceID(raw)
 	if err != nil {
 		return ""
 	}
-	var paths map[string]string
-	if err := json.Unmarshal(data, &paths); err != nil {
-		return ""
-	}
-	return paths["baseDir-userHome"]
+	return canonical
 }
 
-func expandFolderPath(home, p string) string {
-	slashed := filepath.ToSlash(p)
-	if home != "" {
-		if slashed == "~" {
-			p = home
-		} else if strings.HasPrefix(slashed, "~/") {
-			p = filepath.Join(home, slashed[2:])
-		}
+func sameResolvedPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
 	}
-	return filepath.Clean(filepath.FromSlash(p))
-}
-
-func sameFolderPath(home, a, b string) bool {
 	if a == b {
 		return true
 	}
-	ca, cb := expandFolderPath(home, a), expandFolderPath(home, b)
-	if ca == cb {
-		return true
-	}
-	if !filepath.IsAbs(ca) || !filepath.IsAbs(cb) {
-		return false
-	}
-	sa, errA := os.Stat(ca)
-	sb, errB := os.Stat(cb)
+	sa, errA := os.Stat(a)
+	sb, errB := os.Stat(b)
 	if errA != nil || errB != nil {
 		return false
 	}
 	return os.SameFile(sa, sb)
-}
-
-func folderNeedsCollection(id string) bool {
-	return strings.Contains(id, "/") || id == "." || id == ".."
-}
-
-func folderConfigPath(id string) string {
-	return "/rest/config/folders/" + url.PathEscape(id)
 }
 
 const chooseAnotherRow = "Choose another folder…"
@@ -507,8 +473,8 @@ func folderRows(folders []folderEntry, canonical string) []folderRow {
 			label = folder.ID
 		}
 		shared := false
-		for _, raw := range folder.Devices {
-			if folderDeviceID(raw) == canonical {
+		for _, entry := range folder.Devices {
+			if canonicalOf(entry.DeviceID) == canonical {
 				shared = true
 				break
 			}
@@ -531,7 +497,7 @@ func chooseFolders(client *restClient, deviceID, displayName string) error {
 	if _, err := client.do("GET", deviceConfigPath(canonical), nil); err != nil {
 		return fmt.Errorf("the device %s is not configured in Syncthing anymore", displayName)
 	}
-	data, err := client.do("GET", "/rest/config/folders", nil)
+	data, err := client.do("GET", "/rest/roosync/v1/folders", nil)
 	if err != nil {
 		return err
 	}
@@ -540,7 +506,6 @@ func chooseFolders(client *restClient, deviceID, displayName string) error {
 		return fmt.Errorf("the Syncthing GUI returned an unexpected folder list: %w", err)
 	}
 	rows := folderRows(folders, canonical)
-	home := daemonHomeDir(client)
 	staged := map[string]bool{}
 	for {
 		var items []string
@@ -603,7 +568,7 @@ func chooseFolders(client *restClient, deviceID, displayName string) error {
 				candidate := ""
 				matches := 0
 				for _, r := range rows {
-					if sameFolderPath(home, r.folder.Path, path) {
+					if sameResolvedPath(r.folder.ResolvedPath, path) {
 						matches++
 						candidate = r.key
 					}
@@ -713,20 +678,15 @@ func shareChosenFolders(client *restClient, canonical, displayName string, chose
 			}
 		}
 	}
-	unlock, err := lockPairing(client.lockPath())
-	if err != nil {
-		return fmt.Errorf("cannot serialize sharing writes: %w", err)
-	}
 	var shared []string
 	var failures []string
 	for _, r := range chosen {
-		if err := shareStagedFolder(client, canonical, r, passwords[r.key]); err != nil {
+		if err := shareStagedFolder(client, canonical, device.Untrusted, r, passwords[r.key]); err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", r.row, err))
 		} else {
 			shared = append(shared, r.row)
 		}
 	}
-	unlock()
 	switch {
 	case len(failures) > 0 && len(shared) > 0:
 		return fmt.Errorf("shared %d folder(s), but %d failed:\n%s\nReopen the folder list to retry the failed ones.", len(shared), len(failures), strings.Join(failures, "\n"))
@@ -738,235 +698,47 @@ func shareChosenFolders(client *restClient, canonical, displayName string, chose
 	}
 }
 
-func readFolderRecord(client *restClient, folderID string) (map[string]json.RawMessage, error) {
-	if folderNeedsCollection(folderID) {
-		data, err := client.do("GET", "/rest/config/folders", nil)
-		if err != nil {
-			return nil, err
-		}
-		var records []json.RawMessage
-		if err := json.Unmarshal(data, &records); err != nil {
-			return nil, fmt.Errorf("the Syncthing GUI returned an unexpected folder list: %w", err)
-		}
-		for _, raw := range records {
-			var probe struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(raw, &probe) != nil || probe.ID != folderID {
-				continue
-			}
-			var record map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &record); err != nil {
-				return nil, err
-			}
-			return record, nil
-		}
-		return nil, fmt.Errorf("no folder with ID %q is configured", folderID)
+func shareStagedFolder(client *restClient, canonical string, untrusted bool, r folderRow, password string) error {
+	request := map[string]any{
+		"deviceID":          canonical,
+		"expectedUntrusted": untrusted,
 	}
-	data, err := client.do("GET", folderConfigPath(folderID), nil)
-	if err != nil {
-		return nil, err
-	}
-	var record map[string]json.RawMessage
-	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, err
-	}
-	return record, nil
-}
-
-func recordStringField(record map[string]json.RawMessage, key string) string {
-	var value string
-	if raw, ok := record[key]; ok {
-		json.Unmarshal(raw, &value)
-	}
-	return value
-}
-
-func recordDevices(record map[string]json.RawMessage) ([]json.RawMessage, error) {
-	var devices []json.RawMessage
-	raw, ok := record["devices"]
-	if !ok {
-		return nil, nil
-	}
-	if err := json.Unmarshal(raw, &devices); err != nil {
-		return nil, fmt.Errorf("the live folder record has a malformed devices list; refusing to touch it: %w", err)
-	}
-	return devices, nil
-}
-
-func deviceEntryRaw(canonical, password string) json.RawMessage {
 	if password != "" {
-		raw, _ := json.Marshal(map[string]string{"deviceID": canonical, "encryptionPassword": password})
-		return raw
+		request["encryptionPassword"] = password
 	}
-	raw, _ := json.Marshal(map[string]string{"deviceID": canonical})
-	return raw
-}
-
-func writeFolderDevices(client *restClient, folderID string, record map[string]json.RawMessage, devices []json.RawMessage) error {
-	if folderNeedsCollection(folderID) {
-		rawDevices, err := json.Marshal(devices)
-		if err != nil {
-			return err
-		}
-		record["devices"] = rawDevices
-		body, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
-		_, err = client.do("POST", "/rest/config/folders", body)
-		return err
-	}
-	patch, err := json.Marshal(map[string]any{"devices": devices})
-	if err != nil {
-		return err
-	}
-	_, err = client.do("PATCH", folderConfigPath(folderID), patch)
-	return err
-}
-
-func shareStagedFolder(client *restClient, canonical string, r folderRow, password string) error {
-	deviceData, err := client.do("GET", deviceConfigPath(canonical), nil)
-	if err != nil {
-		return fmt.Errorf("the device is not configured in Syncthing anymore")
-	}
-	var device deviceConfig
-	if err := json.Unmarshal(deviceData, &device); err != nil {
-		return fmt.Errorf("the Syncthing GUI returned an unexpected device entry: %w", err)
-	}
-	home := daemonHomeDir(client)
-	folderID := r.folder.ID
 	if r.newPath {
-		existing, err := client.do("GET", "/rest/config/folders", nil)
-		if err != nil {
-			return err
-		}
-		var folders []folderEntry
-		if err := json.Unmarshal(existing, &folders); err != nil {
-			return err
-		}
-		matches := 0
-		for _, folder := range folders {
-			if sameFolderPath(home, folder.Path, r.folder.Path) {
-				folderID = folder.ID
-				matches++
-			}
-		}
-		if matches > 1 {
-			return fmt.Errorf("the path %s is bound to more than one configured folder ID; refusing to guess", r.folder.Path)
-		}
-		if folderID == "" {
-			folderID = newFolderID(folders)
-			defaults, err := client.do("GET", "/rest/config/defaults/folder", nil)
-			if err != nil {
-				return err
-			}
-			var value map[string]any
-			if err := json.Unmarshal(defaults, &value); err != nil {
-				return err
-			}
-			folderType, _ := value["type"].(string)
-			if folderType == "" {
-				folderType = "sendreceive"
-			}
-			entryPassword := ""
-			if device.Untrusted && folderType != "receiveencrypted" {
-				if password == "" {
-					return fmt.Errorf("the device is untrusted, so this folder can only be shared encrypted with a password")
-				}
-				entryPassword = password
-			} else if password != "" {
-				return fmt.Errorf("this share no longer needs encryption; refusing to fall back to plaintext, review the device and try again")
-			}
-			value["id"] = folderID
-			value["label"] = filepath.Base(r.folder.Path)
-			value["path"] = r.folder.Path
-			value["devices"] = []json.RawMessage{deviceEntryRaw(canonical, entryPassword)}
-			body, err := json.Marshal(value)
-			if err != nil {
-				return err
-			}
-			if _, err := client.do("POST", "/rest/config/folders", body); err != nil {
-				return err
-			}
-			return verifyFolderShared(client, folderID, canonical, r.folder.Path, home, entryPassword != "")
-		}
+		request["pickedPath"] = r.folder.Path
+	} else {
+		request["folderID"] = r.folder.ID
+		request["expectedPath"] = r.folder.Path
 	}
-	record, err := readFolderRecord(client, folderID)
+	body, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-	livePath := recordStringField(record, "path")
-	if !sameFolderPath(home, livePath, r.folder.Path) {
-		return fmt.Errorf("the folder %s now points at %s instead of the selected path; refusing to share a changed item", folderID, livePath)
-	}
-	liveType := recordStringField(record, "type")
-	if liveType == "" {
-		liveType = "sendreceive"
-	}
-	entryPassword := ""
-	if device.Untrusted && liveType != "receiveencrypted" {
-		if password == "" {
-			return fmt.Errorf("the device is untrusted, so this folder can only be shared encrypted with a password")
-		}
-		entryPassword = password
-	} else if password != "" {
-		return fmt.Errorf("this share no longer needs encryption; refusing to fall back to plaintext, review the device and try again")
-	}
-	devices, err := recordDevices(record)
+	data, err := client.do("POST", "/rest/roosync/v1/share", body)
 	if err != nil {
-		return err
-	}
-	for _, raw := range devices {
-		if folderDeviceID(raw) == canonical {
-			return nil
-		}
-	}
-	devices = append(devices, deviceEntryRaw(canonical, entryPassword))
-	if err := writeFolderDevices(client, folderID, record, devices); err != nil {
-		return err
-	}
-	return verifyFolderShared(client, folderID, canonical, livePath, home, entryPassword != "")
-}
-
-func verifyFolderShared(client *restClient, folderID, canonical, path, home string, expectEncrypted bool) error {
-	record, err := readFolderRecord(client, folderID)
-	if err != nil {
-		return err
-	}
-	if !sameFolderPath(home, recordStringField(record, "path"), path) {
-		return fmt.Errorf("the saved folder %s no longer has the expected path", folderID)
-	}
-	saved, err := recordDevices(record)
-	if err != nil {
-		return err
-	}
-	for _, raw := range saved {
-		if folderDeviceID(raw) != canonical {
-			continue
-		}
-		if expectEncrypted {
-			var entry struct {
-				EncryptionPassword string `json:"encryptionPassword"`
-			}
-			if json.Unmarshal(raw, &entry) != nil || entry.EncryptionPassword == "" {
-				return fmt.Errorf("the folder %s saved the share without the required encryption", folderID)
+		if password != "" {
+			if statusErr, ok := err.(*restStatusError); ok {
+				return fmt.Errorf("the daemon refused the encrypted share (%s)", statusErr.Status)
 			}
 		}
-		return nil
+		return err
 	}
-	return fmt.Errorf("the folder %s did not save the share with the device", folderID)
-}
-
-func newFolderID(existing []folderEntry) string {
-	used := map[string]bool{}
-	for _, folder := range existing {
-		used[folder.ID] = true
+	var saved struct {
+		ID   string `json:"id"`
+		Path string `json:"path"`
 	}
-	for {
-		candidate := "roosync-" + strings.ToLower(rand.Text())
-		if !used[candidate] {
-			return candidate
+	if err := json.Unmarshal(data, &saved); err != nil || saved.ID == "" {
+		return fmt.Errorf("the daemon returned an unexpected share response")
+	}
+	if !r.newPath {
+		if saved.ID != r.folder.ID {
+			return fmt.Errorf("the daemon shared folder %s instead of the selected %s", saved.ID, r.folder.ID)
+		}
+		if saved.Path != r.folder.Path {
+			return fmt.Errorf("the daemon reports the shared folder path as %q instead of the selected %q", saved.Path, r.folder.Path)
 		}
 	}
+	return nil
 }

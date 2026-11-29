@@ -270,18 +270,47 @@ Tailscale invite**, and paste it — same review dialog, same explicit Connect.
 The companion manages only the invoking user's own Syncthing GUI — numeric
 loopback, or the local unix-domain socket when Syncthing is configured that
 way — follows no redirects or proxies, verifies TLS where it is configured,
-and never puts secrets on the command line. There is no browser control API,
-no new RPC service, and no change to the existing sync engine.
+and never puts secrets on the command line. There is no browser control API
+and no new RPC service.
 
-Writes from concurrent companion invocations on the same GUI are serialized
-with a per-user lock file in the Syncthing config directory. One limit is
-architectural and stays open: stock Syncthing's REST POST is an unconditional
-upsert with no compare-and-swap, so a third-party tool editing the same
-Syncthing configuration at the exact same moment can still race the
-companion's write. Pairing is not safe to use against a live configuration
-that other software edits concurrently; closing that gap would need a
-compare-and-swap in upstream Syncthing or a managed engine, which is a
-product decision, not something this companion does to your daemon.
+Pairing and folder sharing run inside the managed RooSync desktop engine: the
+same Syncthing daemon version (pinned upstream 2.1.7) running the existing
+user profile, home, database and credentials, plus a small authenticated
+extension under `/rest/roosync/v1/` and a transactional fix for the two
+per-record PATCH routes. Every pairing write is validated and applied inside
+one serialized config transaction, so concurrent companion runs and ordinary
+per-record PATCH edits from other tools survive each other in either order.
+The engine is built with `noupgrade` and never self-upgrades onto a stock
+binary; it must never be pointed at a configuration written by a newer
+Syncthing than 2.1.7. Before replacing a daemon binary, back up the config
+directory; rolling back means restoring the previous binary, the profile
+itself is unchanged.
+
+Two honesty notes. Syncthing's own web GUI and some third-party tools write
+the *entire* configuration in one unconditional PUT (or full per-record
+replacement); those are blind last-writer writes by design, and no client or
+server transaction can stop such a writer from discarding concurrent work.
+Pairing is not safe to run concurrently with full-config replacement tools,
+and this slice does not change their semantics. The companion also refuses to
+pair or share against a stock daemon: the extension endpoints are missing
+there, and it says so before any consent dialog instead of falling back to
+unsafe writes.
+
+### Building the desktop engine
+
+`Scripts/build-desktop-engine.sh <output-path>` builds the managed engine from
+the pinned upstream 2.1.7 commit plus the tracked patch
+(`Core/syncthing-profile-transactions.patch`) and the extension sources
+(`Core/DesktopAPI/roosync.go`, `Core/Pairing/invite.go`), with the normal GUI
+assets and `noupgrade`. It never touches the shared source cache, existing
+installations or running services. `GOOS`/`GOARCH` cross-builds are supported;
+asset generation always runs on the host toolchain. The result is currently a
+developer and test artifact: it is not yet wired into
+`Scripts/package-desktop.sh`, and the bundled third-party license notices for
+a redistributed modified daemon are not assembled, so nothing here is a
+release or a public download. Do not point the engine at a configuration
+created by a newer Syncthing than 2.1.7, and do not swap it onto a live
+service without a config backup; rollback is restoring the previous binary.
 
 ## RooSync and Möbius Sync
 

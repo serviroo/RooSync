@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -127,10 +128,6 @@ type restClient struct {
 	apiKey    string
 	http      *http.Client
 	configDir string
-}
-
-func (c *restClient) lockPath() string {
-	return filepath.Join(c.configDir, "roosync-pair.lock")
 }
 
 func newRESTClient(config guiConfig) (*restClient, error) {
@@ -281,9 +278,42 @@ func (c *restClient) do(method, path string, body []byte) ([]byte, error) {
 		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("the Syncthing GUI answered %s: %s", response.Status, strings.TrimSpace(string(data)))
+		return nil, &restStatusError{
+			StatusCode: response.StatusCode,
+			Status:     response.Status,
+			Body:       strings.TrimSpace(string(data)),
+		}
 	}
 	return data, nil
+}
+
+type restStatusError struct {
+	StatusCode int
+	Status     string
+	Body       string
+}
+
+func (e *restStatusError) Error() string {
+	return fmt.Sprintf("the Syncthing GUI answered %s: %s", e.Status, e.Body)
+}
+
+func restStatusOf(err error) (int, bool) {
+	var statusErr *restStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode, true
+	}
+	return 0, false
+}
+
+func requireRooSync(client *restClient) error {
+	_, err := client.do("GET", "/rest/roosync/v1/folders", nil)
+	if err == nil {
+		return nil
+	}
+	if code, ok := restStatusOf(err); ok && code == http.StatusNotFound {
+		return fmt.Errorf("this Syncthing daemon does not carry the RooSync profile extension; pairing and folder sharing need the RooSync desktop engine running the existing profile, not a stock syncthing")
+	}
+	return err
 }
 
 func openLocalSyncthing() (*restClient, error) {

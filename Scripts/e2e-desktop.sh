@@ -7,6 +7,7 @@ OUTER_TMP="$1"
 HOST_HOME="$2"
 SYNCTHING_BIN="$3"
 ORIGINAL_NETNS="$4"
+STOCK_SYNCTHING_BIN="$5"
 
 if [ "$(readlink /proc/self/ns/net)" = "$ORIGINAL_NETNS" ]; then
 	echo "FAIL: still in the host network namespace; refusing to touch networking" >&2
@@ -96,7 +97,9 @@ say "generating disposable homes"
 make_home "$ALPHA_HOME" "$ALPHA_GUI_PORT" "tcp://:0"
 make_home "$BETA_HOME" "$BETA_GUI_PORT" "tcp://[$BETA_IP6]:22000"
 
-"$SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser >"$WORK/alpha.log" 2>&1 &
+DAEMON_CWD="$WORK/home"
+mkdir -p "$DAEMON_CWD"
+(cd "$DAEMON_CWD" && exec "$SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser) >"$WORK/alpha.log" 2>&1 &
 PIDS+=($!)
 "$SYNCTHING_BIN" serve --home="$BETA_HOME" --no-browser >"$WORK/beta.log" 2>&1 &
 PIDS+=($!)
@@ -452,6 +455,317 @@ assert not duplicates, f"a duplicate folder was created for the browsed path: {[
 print("browse alias reuses configured folder: green")
 INNEREOF
 
+say "TEST browse relative: folder path relative to the daemon cwd reuses by daemon-side resolution"
+mkdir -p "$DAEMON_CWD/data-rel"
+curl --config "$WORK/alpha.curlrc" -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+	-d '{"id":"browse-rel","label":"browse-rel","path":"data-rel","devices":[]}' >/dev/null || fail "could not seed the relative browse fixture folder"
+sleep 2
+RESOLVED=$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/folders" | python3 -c 'import json,sys; print([f["resolvedPath"] for f in json.load(sys.stdin) if f["id"]=="browse-rel"][0])')
+[ "$RESOLVED" = "$DAEMON_CWD/data-rel" ] || fail "daemon-side resolution drifts from the daemon cwd: $RESOLVED"
+
+run_pair
+sleep 2
+window_wait "Choose devices" || fail "roster did not reopen for the relative browse run"
+click_frac "Choose devices" 6 35
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 3
+window_wait "Choose folders" || fail "folder picker missing for the relative browse run"
+shot 16a-browse-rel-picker.png
+click_frac "Choose folders" 6 57
+sleep 1
+click_frac "Choose folders" 71 87
+sleep 3
+window_wait "Choose a folder to share" || fail "native directory picker never appeared for the relative browse"
+click_off "Choose a folder to share" 45 50
+sleep 2
+shot 16b-browse-rel-native-picker.png
+click_off "Choose a folder to share" 200 134
+sleep 1
+click_off "Choose a folder to share" -60 -25
+sleep 3
+window_wait "Choose folders" || fail "folder picker did not return after the relative browse selection"
+shot 16-browse-rel-restaged.png
+click_frac "Choose folders" 71 87
+sleep 2
+window_wait "Share folders" || fail "share question missing for the relative browse reuse"
+click_frac "Share folders" 78 89
+sleep 3
+if xdotool search --name "RooSync Pairing" >/dev/null 2>&1; then
+	keys "RooSync Pairing" Return
+	sleep 1
+fi
+dismiss_roster
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-after-rel-browse.json"
+python3 - "$BETA_ID" "$WORK/folders-after-rel-browse.json" <<'INNEREOF' || fail "relative browse reuse verification failed"
+import json, sys
+beta = sys.argv[1]
+folders = {f["id"]: f for f in json.load(open(sys.argv[2]))}
+target = folders.get("browse-rel")
+assert target is not None, f"browse-rel missing: {sorted(folders)}"
+assert target["path"] == "data-rel", f"the raw relative path was rewritten: {target['path']}"
+ids = [d["deviceID"] for d in target["devices"]]
+assert ids.count(beta) == 1, f"browse-rel must hold beta exactly once: {ids}"
+duplicates = [f for f in folders.values() if f["id"] != "browse-rel" and f["path"].endswith("data-rel")]
+assert not duplicates, f"a duplicate folder was created for the relative pick: {[f['id'] for f in duplicates]}"
+print("browse relative cwd reuses configured folder: green")
+INNEREOF
+
+say "TEST transactions: custom defaults never leak into existing shares, slash ID exact"
+GAMMA_HOME="$WORK/gamma"
+"$SYNCTHING_BIN" generate --home="$GAMMA_HOME" >/dev/null 2>&1
+GAMMA_ID="$(grep -oPm1 '(?<=<device id=")[^"]+' "$GAMMA_HOME/config.xml" | head -1)"
+curl --config "$WORK/alpha.curlrc" -X PUT -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/defaults/folder" \
+	-d '{"type":"sendreceive","filesystemType":"basic","devices":[{"deviceID":"'"$GAMMA_ID"'","encryptionPassword":"defaults-must-never-leak"}],"versioning":{"type":"simple","params":{"keep":"3"},"cleanupIntervalS":3600}}' >/dev/null || fail "could not poison the folder defaults fixture"
+mkdir -p "$WORK/data-notes-two"
+curl --config "$WORK/alpha.curlrc" -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices" \
+	-d '{"deviceID":"'"$GAMMA_ID"'","name":"gamma","untrusted":true,"addresses":["dynamic"]}' >/dev/null || fail "could not seed the gamma fixture device"
+curl --config "$WORK/alpha.curlrc" -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+	-d '{"id":"team/notes-two","label":"team/notes-two","path":"'"$WORK/data-notes-two"'","type":"sendreceive","versioning":{"type":"staggered","params":{"cleanoutDays":"14","versionsPath":".stversionsx"}},"devices":[{"deviceID":"'"$GAMMA_ID"'","encryptionPassword":"pre-existing-member-secret"}]}' >/dev/null || fail "could not seed the custom slash fixture folder"
+curl --config "$WORK/alpha.curlrc" -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/share" \
+	-d '{"deviceID":"'"$BETA_ID"'","folderID":"team/notes-two","expectedPath":"'"$WORK/data-notes-two"'","expectedUntrusted":false}' > "$WORK/share-slash.json" || fail "the slash folder share through the extension failed"
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-after-slash.json"
+python3 - "$BETA_ID" "$GAMMA_ID" "$WORK/folders-after-slash.json" <<'INNEREOF' || fail "slash transaction verification failed"
+import json, sys
+beta, gamma = sys.argv[1], sys.argv[2]
+folders = {f["id"]: f for f in json.load(open(sys.argv[3]))}
+target = folders.get("team/notes-two")
+assert target is not None, "team/notes-two missing"
+assert target.get("versioning", {}).get("type") == "staggered", f"versioning rewritten: {target.get('versioning')}"
+assert target["versioning"]["params"].get("cleanoutDays") == "14", f"versioning params rewritten: {target['versioning']}"
+entries = {d["deviceID"]: d for d in target["devices"]}
+assert beta in entries, f"beta membership missing: {sorted(entries)}"
+assert not entries[beta].get("encryptionPassword"), "trusted peer must carry no encryption password"
+assert entries.get(gamma, {}).get("encryptionPassword") == "pre-existing-member-secret", "the pre-existing member entry was rewritten"
+assert len(entries) == 3, f"unexpected membership set: {sorted(entries)}"
+print("slash custom-defaults transaction exact: green")
+INNEREOF
+
+say "TEST transactions: overlap edit orders keep both writes"
+curl --config "$WORK/alpha.curlrc" -X PATCH -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" \
+	-d '{"allowedNetworks": ["100.64.0.20/32"]}' >/dev/null || fail "could not open the beta restriction fixture"
+python3 - "$ALPHA_GUI_PORT" "$WORK/alpha.curlrc" "$BETA_ID" <<'INNEREOF' || fail "device overlap transaction verification failed"
+import http.client, json, re, sys, threading, time
+
+port, beta = int(sys.argv[1]), sys.argv[3]
+key = re.search(r'header = "X-API-Key: ([^"]+)"', open(sys.argv[2]).read()).group(1)
+
+def patch_slow(path, body, hold, done):
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    conn.putrequest("PATCH", path)
+    conn.putheader("X-API-Key", key)
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Content-Length", str(len(body)))
+    conn.endheaders()
+    half = len(body) // 2
+    conn.send(body[:half])
+    hold.wait(15)
+    conn.send(body[half:])
+    response = conn.getresponse()
+    response.read()
+    done["status"] = response.status
+    conn.close()
+
+def roosync_post(path, payload):
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    conn.request("POST", path, json.dumps(payload), {"X-API-Key": key, "Content-Type": "application/json"})
+    response = conn.getresponse()
+    data = response.read()
+    conn.close()
+    return response.status, data
+
+def get(path):
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    conn.request("GET", path, None, {"X-API-Key": key})
+    response = conn.getresponse()
+    data = json.loads(response.read())
+    conn.close()
+    return data
+
+invite = "roosync://pair/v1?id=%s&endpoint=100.64.0.20%%3A22000" % beta
+hold = threading.Event()
+done = {}
+body = json.dumps({"name": "overlap-name"}).encode()
+worker = threading.Thread(target=patch_slow, args=("/rest/config/devices/" + beta, body, hold, done))
+worker.start()
+time.sleep(1.5)
+status, data = roosync_post("/rest/roosync/v1/device", {"invite": invite, "allowIntroducer": False, "allowAutoAccept": False})
+assert status == 200, f"roosync device write during overlap failed: {status}"
+time.sleep(0.5)
+hold.set()
+worker.join(15)
+assert done.get("status") == 200, f"overlapping PATCH failed: {done}"
+device = get("/rest/config/devices/" + beta)
+assert device["name"] == "overlap-name", f"the external PATCH edit was lost: {device['name']}"
+assert device["addresses"] == ["tcp://100.64.0.20:22000"], f"the pairing pin was clobbered: {device['addresses']}"
+assert device["allowedNetworks"] == ["100.64.0.20/32"], f"the network pin was clobbered: {device['allowedNetworks']}"
+
+body = json.dumps({"name": "second-order"}).encode()
+conn = http.client.HTTPConnection("127.0.0.1", port)
+conn.request("PATCH", "/rest/config/devices/" + beta, body, {"X-API-Key": key, "Content-Type": "application/json"})
+response = conn.getresponse()
+response.read()
+conn.close()
+status, _ = roosync_post("/rest/roosync/v1/device", {"invite": invite, "allowIntroducer": False, "allowAutoAccept": False})
+assert status == 200
+device = get("/rest/config/devices/" + beta)
+assert device["name"] == "second-order", f"sequential order lost the PATCH edit: {device['name']}"
+assert device["addresses"] == ["tcp://100.64.0.20:22000"], "sequential order lost the pin"
+print("device overlap both-orders transaction: green")
+INNEREOF
+
+python3 - "$ALPHA_GUI_PORT" "$WORK/alpha.curlrc" "$BETA_ID" "$WORK/data-three" <<'INNEREOF' || fail "folder overlap transaction verification failed"
+import http.client, json, re, sys, threading, time
+
+port, beta, path3 = int(sys.argv[1]), sys.argv[3], sys.argv[4]
+key = re.search(r'header = "X-API-Key: ([^"]+)"', open(sys.argv[2]).read()).group(1)
+
+def patch_slow(path, body, hold, done):
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    conn.putrequest("PATCH", path)
+    conn.putheader("X-API-Key", key)
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Content-Length", str(len(body)))
+    conn.endheaders()
+    half = len(body) // 2
+    conn.send(body[:half])
+    hold.wait(15)
+    conn.send(body[half:])
+    response = conn.getresponse()
+    response.read()
+    done["status"] = response.status
+    conn.close()
+
+def roosync_post(path, payload):
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    conn.request("POST", path, json.dumps(payload), {"X-API-Key": key, "Content-Type": "application/json"})
+    response = conn.getresponse()
+    data = response.read()
+    conn.close()
+    return response.status, data
+
+def get_folders():
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    conn.request("GET", "/rest/config/folders", None, {"X-API-Key": key})
+    response = conn.getresponse()
+    data = json.loads(response.read())
+    conn.close()
+    return {f["id"]: f for f in data}
+
+hold = threading.Event()
+done = {}
+body = json.dumps({"label": "overlap-label", "versioning": {"type": "trashcan", "params": {"cleanoutDays": "30"}, "cleanupIntervalS": 3600}}).encode()
+worker = threading.Thread(target=patch_slow, args=("/rest/config/folders/folder-three", body, hold, done))
+worker.start()
+time.sleep(1.5)
+status, data = roosync_post("/rest/roosync/v1/share", {"deviceID": beta, "folderID": "folder-three", "expectedPath": path3, "expectedUntrusted": False})
+assert status == 200, f"roosync share during overlap failed: {status}"
+time.sleep(0.5)
+hold.set()
+worker.join(15)
+assert done.get("status") == 200, f"overlapping folder PATCH failed: {done}"
+folder = get_folders()["folder-three"]
+assert folder["label"] == "overlap-label", f"the external label PATCH was lost: {folder['label']}"
+assert folder.get("versioning", {}).get("type") == "trashcan", f"the versioning PATCH was lost: {folder.get('versioning')}"
+entries = [d["deviceID"] for d in folder["devices"]]
+assert entries.count(beta) == 1, f"the shared membership was clobbered: {entries}"
+print("folder overlap transaction: green")
+INNEREOF
+
+say "TEST transactions: restricted device rejects the pin without mutation"
+curl --config "$WORK/alpha.curlrc" -X PATCH -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" \
+	-d '{"allowedNetworks": ["!0.0.0.0/0", "!::/0"]}' >/dev/null || fail "could not restrict the beta fixture"
+INVITE_ESCAPED="roosync://pair/v1?id=$BETA_ID&endpoint=100.64.0.20%3A22000"
+CODE=$(curl --config "$WORK/alpha.curlrc" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/device" \
+	-d '{"invite":"'"$INVITE_ESCAPED"'","allowIntroducer":false,"allowAutoAccept":false}' 2>/dev/null | head -c 3 || true)
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" > "$WORK/device-after-reject.json"
+python3 - "$BETA_ID" "$WORK/device-after-reject.json" "$CODE" <<'INNEREOF' || fail "restricted device rejection verification failed"
+import json, sys
+code = sys.argv[3]
+device = json.load(open(sys.argv[2]))
+assert code == "409", f"expected a 409 rejection, got {code}"
+assert device["allowedNetworks"] == ["!0.0.0.0/0", "!::/0"], f"the rejection still mutated the device: {device['allowedNetworks']}"
+print("restricted device clean rejection: green")
+INNEREOF
+curl --config "$WORK/alpha.curlrc" -X PATCH -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" \
+	-d '{"allowedNetworks": ["100.64.0.20/32"]}' >/dev/null || fail "could not restore the beta restriction fixture"
+
+say "TEST transactions: defaults exclusion rejects a brand-new device without mutation"
+DELTA_HOME="$WORK/delta"
+"$SYNCTHING_BIN" generate --home="$DELTA_HOME" >/dev/null 2>&1
+DELTA_ID="$(grep -oPm1 '(?<=<device id=")[^"]+' "$DELTA_HOME/config.xml" | head -1)"
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/defaults/device" > "$WORK/defaults-device-backup.json"
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices" > "$WORK/devices-before-exclusion.json"
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-before-exclusion.json"
+python3 - "$WORK/defaults-device-backup.json" <<'INNEREOF' > "$WORK/defaults-device-excluding.json"
+import json, sys
+defaults = json.load(open(sys.argv[1]))
+defaults["allowedNetworks"] = ["!0.0.0.0/0", "!::/0"]
+json.dump(defaults, sys.stdout)
+INNEREOF
+curl --config "$WORK/alpha.curlrc" -X PUT -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/defaults/device" 	-d @"$WORK/defaults-device-excluding.json" >/dev/null || fail "could not exclude endpoints in the device defaults fixture"
+DELTA_INVITE="roosync://pair/v1?id=$DELTA_ID&endpoint=100.64.0.30%3A22000"
+CODE=$(curl --config "$WORK/alpha.curlrc" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/device" \
+	-d '{"invite":"'"$DELTA_INVITE"'","allowIntroducer":false,"allowAutoAccept":false}' 2>/dev/null | head -c 3 || true)
+curl --config "$WORK/alpha.curlrc" -X PUT -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/defaults/device" 	-d @"$WORK/defaults-device-backup.json" >/dev/null || fail "could not restore the device defaults fixture"
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices" > "$WORK/devices-after-exclusion.json"
+curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-after-exclusion.json"
+python3 - "$CODE" "$WORK/devices-before-exclusion.json" "$WORK/devices-after-exclusion.json" "$WORK/folders-before-exclusion.json" "$WORK/folders-after-exclusion.json" <<'INNEREOF' || fail "defaults exclusion verification failed"
+import json, sys
+code = sys.argv[1]
+assert code == "409", f"expected a 409 rejection for the excluded default, got {code}"
+assert open(sys.argv[2]).read() == open(sys.argv[3]).read(), "the devices list was mutated despite the rejection"
+assert open(sys.argv[4]).read() == open(sys.argv[5]).read(), "the folders list was mutated despite the rejection"
+print("defaults exclusion clean rejection: green")
+INNEREOF
+
+say "TEST stock daemon: unsupported engine fails before any consent or mutation"
+if [ -z "$STOCK_SYNCTHING_BIN" ]; then
+	fail "no stock syncthing binary available for the negative capability lane"
+fi
+STOCK_HOME="$WORK/stock-home"
+mkdir -p "$STOCK_HOME"
+"$STOCK_SYNCTHING_BIN" generate --home="$STOCK_HOME" >/dev/null 2>&1
+python3 - "$STOCK_HOME/config.xml" <<'INNEREOF'
+import re, sys
+xml = open(sys.argv[1]).read()
+xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', '<address>127.0.0.1:18498</address>', xml, count=1)
+open(sys.argv[1], 'w').write(xml)
+INNEREOF
+"$STOCK_SYNCTHING_BIN" serve --home="$STOCK_HOME" --no-browser >"$WORK/stock.log" 2>&1 &
+PIDS+=($!)
+STOCK_KEY="$(grep -oPm1 '(?<=<apikey>)[^<]+' "$STOCK_HOME/config.xml")"
+printf 'header = "X-API-Key: %s"\n-s\n-f\n' "$STOCK_KEY" > "$WORK/stock.curlrc"
+wait_gui 18498 "$WORK/stock.curlrc" || fail "stock daemon GUI never came up"
+curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/config/devices" | sha256sum > "$WORK/stock-before.sha"
+PAIR_STHOME="$STOCK_HOME" run_pair
+sleep 2
+window_wait "Choose devices" || fail "roster did not appear against the stock daemon"
+click_frac "Choose devices" 6 35
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 4
+window_wait "RooSync Pairing" || { cat "$WORK/pair-out.log"; fail "no unsupported-extension error appeared against the stock daemon"; }
+shot 17-stock-unsupported.png
+keys "RooSync Pairing" Return
+sleep 1
+dismiss_roster
+curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/config/devices" | sha256sum > "$WORK/stock-after.sha"
+diff "$WORK/stock-before.sha" "$WORK/stock-after.sha" >/dev/null || fail "the stock profile was mutated despite being unsupported"
+echo "stock daemon rejected without mutation: green"
+
 say "TEST daemon down: cloned config, unreachable GUI, retry and register stay reachable"
 OFFLINE_HOME="$WORK/offline-home"
 cp -r "$ALPHA_HOME" "$OFFLINE_HOME"
@@ -502,6 +816,17 @@ trap outer_cleanup EXIT
 ROOT_OUTER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.local/go/bin:$PATH"
 (cd "$ROOT_OUTER/Desktop" && CGO_ENABLED=0 go build -o "$OUTER_TMP/roosync-pair" .) || { echo "FAIL: desktop build failed" >&2; exit 1; }
-SYNCTHING_BIN="$(command -v syncthing)" || { echo "FAIL: syncthing binary not found" >&2; exit 1; }
+ENGINE_CACHE="$ROOT_OUTER/.build/desktop-engine-cache"
+ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
+mkdir -p "$ENGINE_CACHE"
+if [ ! -x "$ENGINE_CACHE/syncthing" ] || [ "$(cat "$ENGINE_CACHE/inputs.sha" 2>/dev/null)" != "$ENGINE_INPUTS" ]; then
+	FRESH="$ENGINE_CACHE/.build-$RANDOM-$RANDOM"
+	"$ROOT_OUTER/Scripts/build-desktop-engine.sh" "$FRESH" || { rm -f "$FRESH"; echo "FAIL: engine build failed" >&2; exit 1; }
+	mv -f "$FRESH" "$ENGINE_CACHE/syncthing.new" && mv -f "$ENGINE_CACHE/syncthing.new" "$ENGINE_CACHE/syncthing"
+	echo "$ENGINE_INPUTS" > "$ENGINE_CACHE/inputs.sha"
+fi
+cp "$ENGINE_CACHE/syncthing" "$OUTER_TMP/syncthing-engine"
+SYNCTHING_BIN="$OUTER_TMP/syncthing-engine"
+STOCK_SYNCTHING_BIN="$(command -v syncthing || true)"
 export -f e2e_inner
-unshare --user --map-root-user --net bash -c 'e2e_inner "$@"' _ "$OUTER_TMP" "$HOME" "$SYNCTHING_BIN" "$(readlink /proc/self/ns/net)"
+unshare --user --map-root-user --net bash -c 'e2e_inner "$@"' _ "$OUTER_TMP" "$HOME" "$SYNCTHING_BIN" "$(readlink /proc/self/ns/net)" "$STOCK_SYNCTHING_BIN"
