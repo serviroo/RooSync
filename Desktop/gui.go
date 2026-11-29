@@ -10,34 +10,6 @@ import (
 	"github.com/rooindustries/roosync/core/pairing"
 )
 
-func guiMenu() error {
-	choice, err := zenity.List(
-		"Pair this computer over Tailscale.\nSharing an invite never sends any password or key.",
-		[]string{"Share Tailscale invite", "Open Tailscale invite", "Open roosync:// links with this app"},
-		zenity.Title("RooSync Pairing"),
-		zenity.Width(420),
-	)
-	if err != nil {
-		if errors.Is(err, zenity.ErrCanceled) {
-			return nil
-		}
-		return err
-	}
-	switch choice {
-	case "Share Tailscale invite":
-		return guiShareInvite()
-	case "Open roosync:// links with this app":
-		if err := registerURLHandler(); err != nil {
-			zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
-			return err
-		}
-		zenity.Info("roosync:// invite links now open with this app for your user.", zenity.Title("RooSync Pairing"))
-		return nil
-	default:
-		return guiOpenInvite()
-	}
-}
-
 func guiShareInvite() error {
 	invite, err := generateInvite()
 	if err != nil {
@@ -97,6 +69,10 @@ func openInviteGUI(raw string) error {
 		zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
 		return err
 	}
+	return reviewAndApplyGUI(client, invite)
+}
+
+func reviewAndApplyGUI(client *restClient, invite pairing.Invite) error {
 	warning := ""
 	if data, err := client.do("GET", deviceConfigPath(invite.ID), nil); err == nil {
 		var existing struct {
@@ -123,7 +99,7 @@ func openInviteGUI(raw string) error {
 		invite.Endpoint.String(),
 		warning,
 	)
-	err = zenity.Question(question,
+	err := zenity.Question(question,
 		zenity.Title("Connect with this device?"),
 		zenity.OKLabel("Connect"),
 		zenity.Width(560),
@@ -138,10 +114,6 @@ func openInviteGUI(raw string) error {
 		zenity.Error(err.Error(), zenity.Title("RooSync Pairing"))
 		return err
 	}
-	zenity.Info(
-		"Device added. Approve it on the other device, then choose a folder to share.",
-		zenity.Title("RooSync Pairing"),
-	)
 	fmt.Printf("device %s added with endpoint %s\n", invite.Fingerprint(), invite.Endpoint.String())
-	return nil
+	return chooseFolders(client, invite.ID, invite.Fingerprint())
 }

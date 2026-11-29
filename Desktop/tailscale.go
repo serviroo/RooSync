@@ -46,11 +46,19 @@ func findBinary(candidates []string) (string, error) {
 	return "", fmt.Errorf("no executable found (tried %s)", strings.Join(tried, ", "))
 }
 
+type tailscalePeer struct {
+	HostName     string   `json:"HostName"`
+	DNSName      string   `json:"DNSName"`
+	TailscaleIPs []string `json:"TailscaleIPs"`
+	Online       bool     `json:"Online"`
+}
+
 type tailscaleStatus struct {
 	BackendState string `json:"BackendState"`
 	Self         struct {
 		TailscaleIPs []string `json:"TailscaleIPs"`
 	} `json:"Self"`
+	Peers map[string]tailscalePeer `json:"Peer"`
 }
 
 func tailscaleState() (tailscaleStatus, error) {

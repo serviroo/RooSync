@@ -36,4 +36,4 @@ func registerURLHandler() error {
 	return nil
 }
 
-func guiEntry() error { return guiMenu() }
+func guiEntry() error { return guiEntryRoot() }

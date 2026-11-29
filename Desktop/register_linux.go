@@ -65,4 +65,4 @@ MimeType=x-scheme-handler/roosync;
 	return nil
 }
 
-func guiEntry() error { return guiMenu() }
+func guiEntry() error { return guiEntryRoot() }
