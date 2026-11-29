@@ -1,0 +1,363 @@
+import SwiftUI
+import RooSyncCore
+import UniformTypeIdentifiers
+
+struct ConnectableDevice: Identifiable, Equatable, Sendable {
+    let id: String
+    let endpoint: String
+    let invite: PairingInvite
+}
+
+struct DeviceFolderPicker: View {
+    let deviceID: String
+    let name: String
+    var onFinished: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var store = SyncStore.shared
+    @State private var staged: [String: String] = [:]
+    @State private var pickedURLs: [URL] = []
+    @State private var showingFolderPicker = false
+    @State private var isSharing = false
+    @State private var shareError: String?
+
+    private var canonicalID: String { SyncStore.canonicalDeviceID(deviceID) }
+
+    private var sharingState: [(folder: SyncthingFolder, shared: Bool)] {
+        store.folders.map { folder in
+            (folder, folder.devices.contains { SyncStore.canonicalDeviceID($0.deviceID) == canonicalID })
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Choose which folders \(name) gets. Nothing is shared until you confirm.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            let rows = sharingState
+            let already = rows.filter(\.shared)
+            if !already.isEmpty {
+                Section("Already shared") {
+                    ForEach(already, id: \.folder.id) { row in
+                        Label(row.folder.displayName, systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            let available = rows.filter { !$0.shared }
+            if !available.isEmpty {
+                Section("Folders on this device") {
+                    ForEach(available, id: \.folder.id) { row in
+                        Button {
+                            if staged[row.folder.id] != nil {
+                                staged.removeValue(forKey: row.folder.id)
+                            } else {
+                                staged[row.folder.id] = row.folder.path
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(row.folder.displayName)
+                                        .foregroundStyle(.primary)
+                                    if row.folder.displayName != row.folder.id {
+                                        Text(row.folder.id)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: staged[row.folder.id] != nil ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(staged[row.folder.id] != nil ? Color.accentColor : Color.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("pick-folder-\(row.folder.id)")
+                        .accessibilityValue(staged[row.folder.id] != nil ? "Selected" : "Not selected")
+                    }
+                }
+            }
+            if !pickedURLs.isEmpty {
+                Section("Picked folders") {
+                    ForEach(pickedURLs, id: \.path) { url in
+                        Text(url.lastPathComponent)
+                    }
+                }
+            }
+            Section {
+                Button {
+                    showingFolderPicker = true
+                } label: {
+                    Label("Choose another folder", systemImage: "folder.badge.plus")
+                }
+                .accessibilityIdentifier("pick-external-folder")
+            }
+            if let shareError {
+                Section {
+                    Text(shareError)
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("folder-pick-error")
+                }
+            }
+            Section {
+                Button {
+                    Task { await share() }
+                } label: {
+                    Text(isSharing ? "Sharing…" : "Share")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("folder-pick-share")
+                .disabled(isSharing || (staged.isEmpty && pickedURLs.isEmpty))
+                Button("Not now") {
+                    finish()
+                }
+                .accessibilityIdentifier("folder-pick-not-now")
+                .disabled(isSharing)
+            }
+        }
+        .navigationTitle("Folders for \(name)")
+        .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(isSharing)
+        .sheet(isPresented: $showingFolderPicker) {
+            FolderURLPicker { url in
+                if !pickedURLs.contains(url) {
+                    pickedURLs.append(url)
+                }
+            }
+        }
+    }
+
+    private func share() async {
+        isSharing = true
+        shareError = nil
+        var expected: [String: String] = [:]
+        var failures: [String] = []
+        var primaryError: String?
+        let snapshotFolders = store.folders
+        for (folderID, path) in staged {
+            guard let folder = snapshotFolders.first(where: { $0.id == folderID }) else {
+                failures.append(folderID)
+                continue
+            }
+            do {
+                try await store.updateSharing(folder, deviceID: canonicalID, shared: true, expectedPath: path)
+                expected[folder.id] = path
+            } catch {
+                failures.append(folder.displayName)
+                if primaryError == nil { primaryError = error.localizedDescription }
+            }
+        }
+        for url in pickedURLs {
+            do {
+                let created = try await store.shareExternalFolder(url: url, name: url.lastPathComponent, deviceID: canonicalID)
+                expected[created.id] = created.path
+            } catch {
+                failures.append(url.lastPathComponent)
+                if primaryError == nil { primaryError = error.localizedDescription }
+            }
+        }
+        await store.refresh()
+        if !expected.isEmpty {
+            do {
+                let missing = try await store.verifySharedFolders(deviceID: canonicalID, expected: expected)
+                failures.append(contentsOf: missing)
+            } catch {
+                failures.append("verification")
+            }
+        }
+        isSharing = false
+        if failures.isEmpty {
+            finish()
+        } else {
+            var detail = "Could not share: \(failures.joined(separator: ", "))."
+            if let primaryError { detail += " \(primaryError)" }
+            detail += " Review the remaining folders before trying again."
+            shareError = detail
+        }
+    }
+
+    private func finish() {
+        if let onFinished {
+            onFinished()
+        } else {
+            dismiss()
+        }
+    }
+}
+
+private struct FolderURLPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+
+        init(onPick: @escaping (URL) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else { return }
+            onPick(url)
+        }
+    }
+}
+
+struct PendingDeviceReview: View {
+    let device: PendingDevice
+    @Environment(\.dismiss) private var dismiss
+    @State private var port = "22000"
+    @State private var isResolving = false
+    @State private var resolveError: String?
+    @State private var resolvedInvite: PairingInvite?
+
+    private var host: String { RoosyncmobilePairingRequestHost(device.address) }
+
+    var body: some View {
+        NavigationStack {
+            if let resolvedInvite {
+                PairingConnectView(invite: resolvedInvite) {
+                    dismiss()
+                }
+            } else {
+                Form {
+                    Section("Pending Syncthing request") {
+                        Text(device.displayName)
+                        Text(device.id)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Tailnet host: \(host)")
+                            .font(.caption.monospaced())
+                            .accessibilityIdentifier("pending-request-host")
+                    }
+                    Section {
+                        TextField("Sync port", text: $port)
+                            .keyboardType(.numberPad)
+                            .accessibilityIdentifier("pending-port-entry")
+                        Button {
+                            resolve()
+                        } label: {
+                            Text(isResolving ? "Reviewing…" : "Review device")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("pending-review-device")
+                        .disabled(isResolving || host.isEmpty)
+                    } footer: {
+                        Text("The identity is verified over the real Syncthing handshake before anything is written. Correct the port if the device uses a nonstandard one.")
+                            .font(.footnote)
+                    }
+                    if let resolveError {
+                        Section {
+                            Text(resolveError)
+                                .foregroundStyle(.red)
+                                .accessibilityIdentifier("pending-resolve-error")
+                        }
+                    }
+                }
+                .navigationTitle("Review request")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button { dismiss() } label: {
+                            Label("Cancel", systemImage: "xmark")
+                        }
+                        .accessibilityIdentifier("pending-review-cancel")
+                    }
+                }
+            }
+        }
+    }
+
+    private func resolve() {
+        guard let portNum = Int(port.trimmingCharacters(in: .whitespaces)) else {
+            resolveError = "The port must be a number."
+            return
+        }
+        isResolving = true
+        resolveError = nil
+        let deviceID = device.id
+        let address = device.address
+        Task.detached {
+            var error: NSError?
+            let raw = RoosyncmobilePairingResolvePending(deviceID, address, portNum, &error)
+            await MainActor.run {
+                isResolving = false
+                if let error {
+                    resolveError = error.localizedDescription
+                    return
+                }
+                guard !raw.isEmpty else {
+                    resolveError = error?.localizedDescription ?? "The device could not be verified at that address."
+                    return
+                }
+                do {
+                    resolvedInvite = try PairingInvite.parse(raw)
+                } catch {
+                    resolveError = "The verified endpoint did not produce a valid invite."
+                }
+            }
+        }
+    }
+}
+
+struct ConnectDevicesSection: View {
+    @StateObject private var store = SyncStore.shared
+    var onSelectInvite: (PairingInvite) -> Void
+    var onAddDevice: () -> Void
+
+    private var visibleConnectable: [ConnectableDevice] {
+        store.connectableDevices.filter { candidate in
+            !store.pendingDevices.contains { SyncStore.canonicalDeviceID($0.id) == candidate.id }
+        }
+    }
+
+    var body: some View {
+        Section {
+            Text("Which devices do you want to connect?")
+                .font(.subheadline.weight(.semibold))
+            ForEach(visibleConnectable) { device in
+                Button {
+                    onSelectInvite(device.invite)
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text("Connect \(String(device.id.prefix(7)))…")
+                        Text(device.endpoint)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("connect-discovered-\(device.id)")
+            }
+            if store.devices.isEmpty && visibleConnectable.isEmpty && store.pendingDevices.isEmpty {
+                Text("No devices are offering to connect yet. Enter an invite or device ID you received.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button {
+                    onAddDevice()
+                } label: {
+                    Label("Enter an invite or device ID", systemImage: "plus.viewfinder")
+                }
+                .accessibilityIdentifier("enter-invite-or-id")
+            }
+        } header: {
+            Text("Connect devices")
+        }
+    }
+}

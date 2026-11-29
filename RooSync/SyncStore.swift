@@ -28,6 +28,7 @@ final class SyncStore: ObservableObject {
     @Published private(set) var statuses: [String: FolderStatus] = [:]
     @Published private(set) var pendingDevices: [PendingDevice] = []
     @Published private(set) var pendingFolders: [PendingFolder] = []
+    @Published private(set) var connectableDevices: [ConnectableDevice] = []
     @Published private(set) var pendingFolderWarning: String?
     @Published private(set) var foldersNeedingReauthorization = Set<String>()
     @Published private(set) var errorMessage: String?
@@ -194,6 +195,17 @@ final class SyncStore: ObservableObject {
                     statusWarning = statusWarning ?? error.localizedDescription
                 }
             }
+            let refreshedConnectable: [ConnectableDevice]
+            do {
+                let discovery = try await api.discovery()
+                refreshedConnectable = Self.connectableFromDiscovery(
+                    discovery,
+                    selfID: refreshedDeviceID,
+                    paired: refreshedDevices
+                )
+            } catch {
+                refreshedConnectable = connectableDevices
+            }
             let optionValues = try await api.options()
             try await applyLANRestriction()
             let reauthorizationWarning = foldersNeedingReauthorization.isEmpty
@@ -208,6 +220,7 @@ final class SyncStore: ObservableObject {
             if pendingDevices != refreshedPendingDevices { pendingDevices = refreshedPendingDevices }
             if pendingFolders != refreshedPendingFolders { pendingFolders = refreshedPendingFolders }
             if pendingFolderWarning != refreshedPendingFolderWarning { pendingFolderWarning = refreshedPendingFolderWarning }
+            if connectableDevices != refreshedConnectable { connectableDevices = refreshedConnectable }
             if statuses != refreshedStatuses { statuses = refreshedStatuses }
             let refreshedPreferences = mergeNetworkPreferences(from: optionValues)
             if preferences != refreshedPreferences { preferences = refreshedPreferences }
@@ -450,33 +463,117 @@ final class SyncStore: ObservableObject {
     }
 
     func setSharing(_ folder: SyncthingFolder, deviceID: String, shared: Bool) async {
-        await Self.sharedFolderGate.acquire()
-        guard !isLocalDeviceID(deviceID) else {
-            Self.sharedFolderGate.release()
-            errorMessage = SyncStoreError.localDeviceCannotBeShared.localizedDescription
-            return
+        do {
+            try await updateSharing(folder, deviceID: deviceID, shared: shared)
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
         }
-        var gateHeld = true
-        func releaseGate() {
-            if gateHeld {
-                gateHeld = false
-                Self.sharedFolderGate.release()
+    }
+
+    static func connectableFromDiscovery(_ discovery: [String: [String]], selfID: String, paired: [SyncthingDevice]) -> [ConnectableDevice] {
+        let pairedIDs = Set(paired.map { canonicalDeviceID($0.deviceID) })
+        let selfCanonical = canonicalDeviceID(selfID)
+        var byID: [String: ConnectableDevice] = [:]
+        for (rawID, addresses) in discovery {
+            let canonical = canonicalDeviceID(rawID)
+            guard !canonical.hasPrefix("\u{0}"), canonical != selfCanonical, !pairedIDs.contains(canonical) else { continue }
+            var v4: String?
+            var v6: String?
+            for address in addresses {
+                guard address.hasPrefix("tcp://") else { continue }
+                let hostport = String(address.dropFirst("tcp://".count))
+                guard let invite = try? PairingInvite.parse("roosync://pair/v1?id=\(canonical)&endpoint=\(hostport)") else { continue }
+                if invite.endpointHost.hasPrefix("100.") {
+                    if v4 == nil { v4 = hostport }
+                } else if v6 == nil {
+                    v6 = hostport
+                }
+            }
+            guard let chosen = v4 ?? v6,
+                  let invite = try? PairingInvite.parse("roosync://pair/v1?id=\(canonical)&endpoint=\(chosen)") else { continue }
+            if byID[canonical] == nil {
+                byID[canonical] = ConnectableDevice(id: canonical, endpoint: chosen, invite: invite)
             }
         }
-        do {
-            let folderID = folder.id
+        return byID.values.sorted { $0.id < $1.id }
+    }
+
+    func updateSharing(_ folder: SyncthingFolder, deviceID: String, shared: Bool, expectedPath: String? = nil) async throws {
+        await Self.sharedFolderGate.acquire()
+        defer { Self.sharedFolderGate.release() }
+        guard !isLocalDeviceID(deviceID) else {
+            throw SyncStoreError.localDeviceCannotBeShared
+        }
+        let folderID = folder.id
+        let path = expectedPath ?? (shared ? folder.path : "")
+        try await Task.detached {
+            var error: NSError?
+            if !RoosyncmobileShareFolderWithPeer(folderID, deviceID, shared, path, &error) {
+                throw error ?? SyncStoreError.sharingUpdateFailed
+            }
+        }.value
+    }
+
+    func shareExternalFolder(url: URL, name: String, deviceID: String) async throws -> (id: String, path: String) {
+        await Self.sharedFolderGate.acquire()
+        defer { Self.sharedFolderGate.release() }
+        try await coreStartupTask.value
+        let canonical = Self.canonicalDeviceID(deviceID)
+        let configured = try await loadConfiguredFolders()
+        if let existing = configured.first(where: { $0.path == url.path }) {
+            let folderID = existing.id
+            let livePath = existing.path
             try await Task.detached {
                 var error: NSError?
-                if !RoosyncmobileShareFolderWithPeer(folderID, deviceID, shared, &error) {
+                if !RoosyncmobileShareFolderWithPeer(folderID, canonical, true, livePath, &error) {
                     throw error ?? SyncStoreError.sharingUpdateFailed
                 }
             }.value
-            releaseGate()
-            await refresh()
-        } catch {
-            releaseGate()
-            errorMessage = error.localizedDescription
+            return (folderID, livePath)
         }
+        let label = try normalizedFolderName(name)
+        let folderID = UUID().uuidString.lowercased()
+        try await ensureFolderIDAvailable(folderID)
+        guard url.startAccessingSecurityScopedResource() else {
+            throw SyncStoreError.folderAccessDenied
+        }
+        let previousBookmarks = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
+        var bookmarks = previousBookmarks
+        do {
+            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            bookmarks[folderID] = bookmark
+            UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
+            try await api.addFolder(id: folderID, name: label, path: url.path, sharedWith: [canonical])
+            activeScopes[folderID] = url
+            foldersNeedingReauthorization.remove(folderID)
+            return (folderID, url.path)
+        } catch {
+            url.stopAccessingSecurityScopedResource()
+            UserDefaults.standard.set(previousBookmarks, forKey: "folderBookmarks")
+            throw error
+        }
+    }
+
+    func verifySharedFolders(deviceID: String, expected: [String: String]) async throws -> [String] {
+        let canonical = Self.canonicalDeviceID(deviceID)
+        let folders = try await loadConfiguredFolders()
+        var missing: [String] = []
+        for (folderID, path) in expected {
+            guard let folder = folders.first(where: { $0.id == folderID }) else {
+                missing.append(folderID)
+                continue
+            }
+            if folder.path != path {
+                missing.append(folderID)
+                continue
+            }
+            let matches = folder.devices.filter { Self.canonicalDeviceID($0.deviceID) == canonical }
+            if matches.count != 1 {
+                missing.append(folderID)
+            }
+        }
+        return missing
     }
 
     func sharerName(for deviceID: String) -> String {
@@ -506,10 +603,11 @@ final class SyncStore: ObservableObject {
             let configuredFolders = try await loadConfiguredFolders()
             if let existing = configuredFolders.first(where: { folderIDsMatchExactly($0.id, folder.id) }) {
                 let folderID = existing.id
+                let livePath = existing.path
                 let offeringDevice = folder.deviceID
                 try await Task.detached {
                     var error: NSError?
-                    if !RoosyncmobileShareFolderWithPeer(folderID, offeringDevice, true, &error) {
+                    if !RoosyncmobileShareFolderWithPeer(folderID, offeringDevice, true, livePath, &error) {
                         throw error ?? SyncStoreError.sharingUpdateFailed
                     }
                 }.value

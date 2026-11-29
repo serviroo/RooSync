@@ -448,6 +448,10 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(pendingDevice.staticTexts[prefix].waitForExistence(timeout: 15))
         let accept = pendingDevice.buttons["Accept"]
         accept.tap()
+        let pickerNotNow = app.buttons["folder-pick-not-now"]
+        XCTAssertTrue(pickerNotNow.waitForExistence(timeout: 30), "Accepting a plain pending device must offer the folder picker.")
+        pickerNotNow.tap()
+        XCTAssertTrue(pickerNotNow.waitForNonExistence(timeout: 15))
         XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
         assertPairedDeviceVisible(prefix, in: app)
 
@@ -887,7 +891,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(app.buttons["invite-connect"].waitForNonExistence(timeout: 10))
 
         XCTAssertTrue(
-            app.staticTexts["Add a trusted Syncthing device to share folders."].waitForExistence(timeout: 20),
+            waitForEmptyDevicesState(in: app),
             "Cancelling the invite left a peer behind."
         )
     }
@@ -900,7 +904,13 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["invite-fingerprint"].waitForExistence(timeout: 20))
         attachScreenshot(named: "pairing-deeplink-before-connect")
         app.buttons["invite-connect"].tap()
-        XCTAssertTrue(app.buttons["invite-connect"].waitForNonExistence(timeout: 30))
+        XCTAssertTrue(
+            app.buttons["folder-pick-not-now"].waitForExistence(timeout: 30),
+            "A successful connect must transition to the folder picker inside the sheet."
+        )
+        attachScreenshot(named: "pairing-folder-picker")
+        app.buttons["folder-pick-not-now"].tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForNonExistence(timeout: 15))
 
         let emptyDevices = app.staticTexts["Add a trusted Syncthing device to share folders."]
         XCTAssertFalse(emptyDevices.exists, "The accepted invite did not add a peer.")
@@ -909,12 +919,88 @@ final class RooSyncUITests: XCTestCase {
         openInviteDeepLink(invite, in: app)
         XCTAssertTrue(app.staticTexts["invite-fingerprint"].waitForExistence(timeout: 20))
         app.buttons["invite-connect"].tap()
-        XCTAssertTrue(app.buttons["invite-connect"].waitForNonExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 30))
         XCTAssertFalse(
             app.staticTexts["invite-connect-error"].exists,
             "Reimporting the same invite surfaced an error."
         )
+        app.buttons["folder-pick-not-now"].tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForNonExistence(timeout: 15))
         attachScreenshot(named: "pairing-peer-reimported")
+    }
+
+    @MainActor
+    func testPairingFolderPickerSharesExactlyTheChosenFolder() {
+        let environment = ProcessInfo.processInfo.environment
+        guard let peerID = environment["ROOSYNC_PAIRING_PEER_ID"], !peerID.isEmpty else {
+            XCTFail("The pairing peer ID fixture was not provided.")
+            return
+        }
+        let app = pairingApp()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+
+        let addMenu = app.buttons["Add"]
+        XCTAssertTrue(addMenu.waitForExistence(timeout: 15))
+        addMenu.tap()
+        app.buttons["Add app folder"].tap()
+        let nameField = app.textFields["Name"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 10))
+        nameField.tap()
+        nameField.typeText("Picker Test Folder")
+        app.buttons["Create in RooSync Documents"].tap()
+        XCTAssertTrue(app.staticTexts["Picker Test Folder"].waitForExistence(timeout: 20))
+
+        addMenu.tap()
+        app.buttons["Add app folder"].tap()
+        let privateNameField = app.textFields["Name"]
+        XCTAssertTrue(privateNameField.waitForExistence(timeout: 10))
+        privateNameField.tap()
+        privateNameField.typeText("Picker Test Private")
+        app.buttons["Create in RooSync Documents"].tap()
+        XCTAssertTrue(app.staticTexts["Picker Test Private"].waitForExistence(timeout: 20))
+
+        let chooser = app.buttons["choose-folders-\(peerID)"]
+        XCTAssertTrue(scrollToReveal(chooser, in: app), "The paired peer must offer a choose-folders row.")
+        chooser.tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+
+        let row = app.buttons["pick-folder-picker-test-folder"]
+        let privateRow = app.buttons["pick-folder-picker-test-private"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "The new folder must be offered as an unselected row.")
+        XCTAssertTrue(privateRow.waitForExistence(timeout: 10), "The private folder must be offered as an unselected row.")
+        XCTAssertEqual(row.value as? String, "Not selected", "The first folder must start unshared.")
+        XCTAssertEqual(privateRow.value as? String, "Not selected", "The private folder must start unshared.")
+        row.tap()
+        XCTAssertEqual(row.value as? String, "Selected", "Tapping the row must stage the folder.")
+        XCTAssertTrue(app.buttons["folder-pick-share"].isEnabled, "Share must enable once a folder is staged.")
+        app.buttons["folder-pick-not-now"].tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForNonExistence(timeout: 10))
+
+        XCTAssertTrue(scrollToReveal(chooser, in: app), "The choose-folders row must be reachable after skipping.")
+        chooser.tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        let rowAgain = app.buttons["pick-folder-picker-test-folder"]
+        let privateAgain = app.buttons["pick-folder-picker-test-private"]
+        XCTAssertTrue(rowAgain.waitForExistence(timeout: 10), "A skipped folder must not already be shared or staged.")
+        XCTAssertEqual(rowAgain.value as? String, "Not selected", "A skipped share must leave the folder unstaged.")
+        XCTAssertEqual(privateAgain.value as? String, "Not selected", "The private folder must stay unstaged after skipping.")
+        rowAgain.tap()
+        XCTAssertEqual(rowAgain.value as? String, "Selected", "The row must stage on tap.")
+        XCTAssertTrue(app.buttons["folder-pick-share"].isEnabled, "Share must be enabled before pressing.")
+        attachScreenshot(named: "picker-one-folder-staged")
+        app.buttons["folder-pick-share"].tap()
+        XCTAssertTrue(app.buttons["folder-pick-share"].waitForNonExistence(timeout: 30), "The picker must finish after a successful share.")
+        attachScreenshot(named: "picker-after-share")
+
+        XCTAssertTrue(scrollToReveal(chooser, in: app), "The choose-folders row must be reachable after sharing.")
+        chooser.tap()
+        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["pick-folder-picker-test-folder"].exists, "An already shared folder must not be offered as a selectable row.")
+        let privateAfterShare = app.buttons["pick-folder-picker-test-private"]
+        XCTAssertTrue(privateAfterShare.waitForExistence(timeout: 10), "The unshared private folder must still be offered.")
+        XCTAssertEqual(privateAfterShare.value as? String, "Not selected", "The private folder must remain unstaged.")
+        app.buttons["folder-pick-not-now"].tap()
     }
 
     @MainActor
@@ -944,7 +1030,7 @@ final class RooSyncUITests: XCTestCase {
 
         app.launch()
         XCTAssertTrue(
-            app.staticTexts["Add a trusted Syncthing device to share folders."].waitForExistence(timeout: 20),
+            waitForEmptyDevicesState(in: app),
             "Rejected invites changed the peer list."
         )
     }
@@ -974,7 +1060,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(app.buttons["invite-connect"].exists, "The failure must stay on the form.")
         app.buttons["invite-cancel"].tap()
         XCTAssertTrue(
-            app.staticTexts["Add a trusted Syncthing device to share folders."].waitForExistence(timeout: 20),
+            waitForEmptyDevicesState(in: app),
             "The rejected self invite added a peer."
         )
     }
@@ -1021,7 +1107,7 @@ final class RooSyncUITests: XCTestCase {
         let otherAccept = app.buttons.matching(
             NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", prefix, firstIdentifier)
         ).firstMatch
-        guard firstAccept.waitForExistence(timeout: 60), otherAccept.waitForExistence(timeout: 30) else {
+        guard scrollToReveal(firstAccept, in: app, timeout: 60), scrollToReveal(otherAccept, in: app) else {
             XCTFail("Both peers' offers for the one folder must be pending before accepting.")
             return
         }
@@ -1151,6 +1237,18 @@ final class RooSyncUITests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(poll))
         } while Date() < deadline
         return condition()
+    }
+
+
+    @MainActor
+    private func waitForEmptyDevicesState(in app: XCUIApplication, timeout: TimeInterval = 6) -> Bool {
+        let text = app.staticTexts["Add a trusted Syncthing device to share folders."]
+        if text.waitForExistence(timeout: timeout) { return true }
+        for _ in 0..<4 {
+            app.swipeUp()
+            if text.waitForExistence(timeout: 2) { return true }
+        }
+        return text.exists
     }
 
     @MainActor
@@ -1304,7 +1402,10 @@ final class RooSyncUITests: XCTestCase {
         }
         let addButton = app.buttons["add-device-confirmation"]
         addButton.tap()
-        XCTAssertTrue(addButton.waitForNonExistence(timeout: 30))
+        let notNow = app.buttons["folder-pick-not-now"]
+        XCTAssertTrue(notNow.waitForExistence(timeout: 30), "A successful manual add must transition to the folder picker inside the same sheet.")
+        notNow.tap()
+        XCTAssertTrue(notNow.waitForNonExistence(timeout: 15))
     }
 
     @MainActor
@@ -1337,6 +1438,18 @@ final class RooSyncUITests: XCTestCase {
     @MainActor
     private func pendingFolderRow(_ folderID: String, in app: XCUIApplication) -> XCUIElement {
         app.cells.containing(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-\(folderID)-")).firstMatch
+    }
+
+    @MainActor
+    private func scrollToReveal(_ element: XCUIElement, in app: XCUIApplication, timeout: TimeInterval = 30) -> Bool {
+        let list = app.collectionViews.firstMatch
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if element.exists && element.isHittable { return true }
+            if list.exists { list.swipeUp() } else { app.swipeUp() }
+            usleep(400_000)
+        }
+        return element.exists && element.isHittable
     }
 
     @MainActor

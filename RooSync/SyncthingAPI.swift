@@ -69,6 +69,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
 struct PendingDevice: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
+    let address: String
 
     var displayName: String { nonBlank(name, or: String(id.prefix(7))) }
 }
@@ -147,7 +148,20 @@ final class SyncthingAPI {
         value["name"] = nonBlank(name, or: "")
         if let address, !address.isEmpty { value["addresses"] = [address] }
         if let allowedNetworks { value["allowedNetworks"] = allowedNetworks }
+        value["autoAcceptFolders"] = false
+        value["introducer"] = false
         try await send("/rest/config/devices", method: "POST", json: value)
+    }
+
+    func discovery() async throws -> [String: [String]] {
+        let value = try await json("/rest/system/discovery") as? [String: Any] ?? [:]
+        var out: [String: [String]] = [:]
+        for (key, entry) in value {
+            guard let record = entry as? [String: Any],
+                  let addresses = record["addresses"] as? [String] else { continue }
+            out[key] = addresses
+        }
+        return out
     }
 
     func deviceDefaultNetworks() async throws -> [String] {
@@ -208,7 +222,7 @@ final class SyncthingAPI {
     func pendingDevices() async throws -> [PendingDevice] {
         let value = try await json("/rest/cluster/pending/devices") as? [String: [String: Any]] ?? [:]
         return value.map { key, info in
-            PendingDevice(id: key, name: info["name"] as? String ?? info["deviceName"] as? String ?? key)
+            PendingDevice(id: key, name: info["name"] as? String ?? info["deviceName"] as? String ?? key, address: info["address"] as? String ?? "")
         }.sorted {
             let order = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending

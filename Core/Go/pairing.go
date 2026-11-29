@@ -4,10 +4,14 @@
 package roosyncmobile
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
+	"time"
 
 	"slices"
 
@@ -228,7 +232,81 @@ func PairingApplyDevice(rawInvite string, lanOnly bool, originalRulesJSON string
 	return active.cfg.Save()
 }
 
-func ShareFolderWithPeer(folderID, deviceID string, shared bool) error {
+func PairingRequestHost(source string) string {
+	host := strings.TrimPrefix(source, "tcp://")
+	host = strings.TrimPrefix(host, "quic://")
+	var addr netip.Addr
+	if ap, err := netip.ParseAddrPort(host); err == nil {
+		addr = ap.Addr()
+	} else if parsed, err := netip.ParseAddr(host); err == nil {
+		addr = parsed
+	} else {
+		return ""
+	}
+	addr = addr.Unmap()
+	if !roospairing.ValidNodeAddr(addr) {
+		return ""
+	}
+	return addr.String()
+}
+
+func PairingResolvePending(id, source string, port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("the port %d is outside 1-65535", port)
+	}
+	peer, err := protocol.DeviceIDFromString(id)
+	if err != nil {
+		return "", fmt.Errorf("the device ID is invalid: %w", err)
+	}
+	mu.Lock()
+	active := current
+	mu.Unlock()
+	if active == nil {
+		return "", fmt.Errorf("Syncthing is not running")
+	}
+	if local := protocol.NewDeviceID(active.cert.Certificate[0]); peer == local {
+		return "", fmt.Errorf("the pending request is this device itself")
+	}
+	host := PairingRequestHost(source)
+	if host == "" {
+		return "", fmt.Errorf("the request source %q is not a numeric tailnet address", source)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return "", err
+	}
+	endpoint := netip.AddrPortFrom(addr, uint16(port))
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", endpoint.String())
+	if err != nil {
+		return "", fmt.Errorf("no Syncthing listener answered at %s: %w", endpoint, err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(8 * time.Second))
+	tlsConn := tls.Client(conn, &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"bep/1.0"},
+		MinVersion:         tls.VersionTLS13,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return "", fmt.Errorf("the listener at %s did not complete the Syncthing TLS handshake: %w", endpoint, err)
+	}
+	state := tlsConn.ConnectionState()
+	if state.NegotiatedProtocol != "bep/1.0" {
+		return "", fmt.Errorf("the listener at %s is not a Syncthing BEP endpoint", endpoint)
+	}
+	if len(state.PeerCertificates) != 1 {
+		return "", fmt.Errorf("the listener at %s presented %d certificates instead of one", endpoint, len(state.PeerCertificates))
+	}
+	if protocol.NewDeviceID(state.PeerCertificates[0].Raw) != peer {
+		return "", fmt.Errorf("the listener at %s is a different device than the pending request", endpoint)
+	}
+	invite := roospairing.Invite{ID: peer.String(), Endpoint: endpoint}
+	return invite.URL(), nil
+}
+
+func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath string) error {
 	mu.Lock()
 	active := current
 	mu.Unlock()
@@ -244,10 +322,27 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool) error {
 		return fmt.Errorf("the local device cannot be a share target")
 	}
 	found := false
+	pathMismatch := false
+	peerConfigured := false
 	waiter, err := active.cfg.Modify(func(c *config.Configuration) {
+		if shared {
+			for i := range c.Devices {
+				if c.Devices[i].DeviceID == peer {
+					peerConfigured = true
+					break
+				}
+			}
+			if !peerConfigured {
+				return
+			}
+		}
 		for i := range c.Folders {
 			if c.Folders[i].ID != folderID {
 				continue
+			}
+			if shared && expectedPath != "" && c.Folders[i].Path != expectedPath {
+				pathMismatch = true
+				return
 			}
 			found = true
 			devices := c.Folders[i].Devices
@@ -272,6 +367,12 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool) error {
 		return err
 	}
 	waiter.Wait()
+	if shared && !peerConfigured {
+		return fmt.Errorf("the device %s is not configured anymore", deviceID)
+	}
+	if pathMismatch {
+		return fmt.Errorf("the folder %q no longer has the expected path; refusing to share a changed item", folderID)
+	}
 	if !found {
 		return fmt.Errorf("no folder with ID %q is configured", folderID)
 	}

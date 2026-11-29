@@ -171,6 +171,16 @@ The flow on either platform:
    is (not a physical LAN), so tailnet peers stay unreachable while LAN only
    is on.
 
+On iPhone and iPad the Folders tab asks which devices you want to connect:
+pending Syncthing requests and advertised tailnet endpoints, deduplicated by
+canonical device ID. A pending request that arrived from a tailnet address is
+never accepted as a dynamic-entry device: RooSync verifies the listener identity
+over the real Syncthing handshake at the numeric host (default port 22000 or
+the one you correct) and only then shows the same explicit Connect review as an
+invite link. If no device is offering yet, the same section offers entering an
+invite or device ID directly. RooSync never enrolls a node in Tailscale and
+never scans the network for one.
+
 Prerequisites on both devices: Tailscale installed and connected (the official
 app, already signed in) and Syncthing already running. On iPhone and iPad that
 means RooSync itself; on macOS, Windows, and Linux the small `roosync-pair`
@@ -197,11 +207,30 @@ and Windows cross-build anywhere; the signed macOS app builds only on a Mac,
 where `osacompile` and `codesign` exist:
 
 ```text
-roosync-pair                   choose Share or Open in a native dialog
+roosync-pair                   choose devices to connect, then their folders
 roosync-pair invite            print this device's invite link
 roosync-pair open <url>        review an invite, then connect on approval
 roosync-pair register          open roosync:// links with roosync-pair (per user)
 ```
+
+Opening the companion with no arguments shows a **Choose devices** roster:
+online tailnet peers from the signed-in Tailscale client plus already paired
+Syncthing devices, with the invite share/open and link-registration actions
+in the same list. The paired rows stay usable even when Tailscale is not
+reachable. Picking a tailnet peer identifies it over the real Syncthing TLS
+handshake (BEP ALPN, one certificate, read-only) using only its numeric
+tailnet address, never a network scan, then shows the same explicit review as
+an invite link. After any successful connect, and for already paired devices,
+the companion immediately asks which folders that device gets: configured
+folders are checked in a multi-select list, plus a **Choose another folder**
+row for any local directory, and nothing is written until the final explicit
+**Share** question; already shared folders are shown read-only, and canceling
+writes nothing. New folders get a random unique ID (never derived from the
+label, so same-named folders on different machines never merge) and their
+label is only the folder's base name, not the full local path. Folder writes
+re-read the live folder entry under the companion's per-user lock and patch
+only its device list, so no other setting is overwritten; a partial failure
+is reported as partial and can be retried.
 
 Installing and using the companion is the one manual step; after it, approving
 an invite is exactly one click on **Connect**. Nothing installs Tailscale,
@@ -221,7 +250,7 @@ folders are shared explicitly.
   the bundle is exactly what `Scripts/package-desktop.sh` produces on a Mac,
   and you can build it from source yourself. Menu option **Open roosync:// links
   with this app** asks LaunchServices to register the app; it never overwrites
-  another handler you chose. Normal launches open the action menu; incoming
+  another handler you chose. Normal launches open the device roster; incoming
   `roosync://` links go straight to the invite review dialog.
 - **Windows**: unpack the zip anywhere and run `roosync-pair.exe`. The builds
   are unsigned, so SmartScreen may warn about an unrecognized app; the binary

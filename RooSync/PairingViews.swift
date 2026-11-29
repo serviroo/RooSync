@@ -9,12 +9,25 @@ struct PairingConnectView: View {
     @State private var warningPreflightDone = false
     @State private var preflightError: String?
     @State private var isLoadingPreflight = false
+    @State private var connected = false
     let invite: PairingInvite
     var onConnected: (() -> Void)?
 
     var body: some View {
         NavigationStack {
-            Form {
+            if connected {
+                DeviceFolderPicker(deviceID: invite.id, name: invite.fingerprint) {
+                    dismiss()
+                    onConnected?()
+                }
+            } else {
+                reviewForm
+            }
+        }
+    }
+
+    private var reviewForm: some View {
+        Form {
                 Section("Device") {
                     LabeledContent("Fingerprint", value: invite.fingerprint)
                         .accessibilityIdentifier("invite-fingerprint")
@@ -85,7 +98,6 @@ struct PairingConnectView: View {
                     .disabled(isConnecting || !warningPreflightDone)
                 }
             }
-        }
     }
 
     private func loadExistingDeviceWarning() async {
@@ -129,8 +141,8 @@ struct PairingConnectView: View {
         Task {
             do {
                 try await store.connectInvite(invite)
-                dismiss()
-                onConnected?()
+                connected = true
+                isConnecting = false
             } catch {
                 connectError = error.localizedDescription
                 isConnecting = false

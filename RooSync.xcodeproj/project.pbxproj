@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		B31FFCCC2985EE06B1561241 /* DeviceEnrollment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */; };
 		06E196220B0F03E250FB8F50 /* PairingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 636E8E9BB650842343693719 /* PairingViews.swift */; };
 		2228C939D03ADE5E28EACAE1 /* Shortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = C163A1FBB913DB26CADE4C14 /* Shortcuts.swift */; };
 		2AD769B9006977CE804AFB1B /* RooSyncApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AB6F817E92ABDE26D95EA70 /* RooSyncApp.swift */; };
@@ -50,6 +51,7 @@
 		27ED246C3EE591EE23583ECF /* RooSyncUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = RooSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		28D90F5DD73EDD5F22347EB1 /* RooSync.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = RooSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		376D4966FFC3D5E3D840C238 /* RooSyncUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RooSyncUITests.swift; sourceTree = "<group>"; };
+		68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceEnrollment.swift; sourceTree = "<group>"; };
 		636E8E9BB650842343693719 /* PairingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingViews.swift; sourceTree = "<group>"; };
 		66D51981D6686D8878A65F25 /* SyncthingAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncthingAPI.swift; sourceTree = "<group>"; };
 		8F390A8EC634007CEBAACEA6 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
@@ -92,6 +94,7 @@
 				F1BC27169961CBAD1E76B4A0 /* ContentView.swift */,
 				EA3CA2EAA4CA1D2E071A33A5 /* Info.plist */,
 				AFCF3E4B68376C79B20B44B0 /* PairingStore.swift */,
+				68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */,
 				636E8E9BB650842343693719 /* PairingViews.swift */,
 				AA068B466EBBAADFAE752E33 /* RooSync.entitlements */,
 				9AB6F817E92ABDE26D95EA70 /* RooSyncApp.swift */,
@@ -234,6 +237,7 @@
 			files = (
 				E6B4E0C2EDBF023C06F16B03 /* ContentView.swift in Sources */,
 				A6BD3488D944F65052BFE195 /* PairingStore.swift in Sources */,
+				B31FFCCC2985EE06B1561241 /* DeviceEnrollment.swift in Sources */,
 				06E196220B0F03E250FB8F50 /* PairingViews.swift in Sources */,
 				2AD769B9006977CE804AFB1B /* RooSyncApp.swift in Sources */,
 				2228C939D03ADE5E28EACAE1 /* Shortcuts.swift in Sources */,

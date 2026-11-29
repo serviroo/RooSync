@@ -1,4 +1,5 @@
 import SwiftUI
+import RooSyncCore
 import UniformTypeIdentifiers
 import VisionKit
 import CoreImage
@@ -59,11 +60,20 @@ private struct FolderSelection: Hashable {
     let folderID: String
 }
 
+struct FolderTarget: Identifiable {
+    let deviceID: String
+    let name: String
+    var id: String { deviceID + "\u{1F}" + name }
+}
+
 private struct FolderListView: View {
     @StateObject private var store = SyncStore.shared
     @State private var showingAddDevice = false
     @State private var showingAddFolder = false
     @State private var selectedFolder: FolderSelection?
+    @State private var reviewInvite: PairingInvite?
+    @State private var pendingReview: PendingDevice?
+    @State private var folderTarget: FolderTarget?
 
     var body: some View {
         NavigationSplitView {
@@ -89,9 +99,32 @@ private struct FolderListView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer()
-                                Button("Accept") { Task { await store.accept(device) } }
+                                Button("Accept") {
+                                    let canonical = SyncStore.canonicalDeviceID(device.id)
+                                    let host = RoosyncmobilePairingRequestHost(device.address)
+                                    let cached = store.connectableDevices.first(where: { $0.id == canonical })?.invite
+                                    if !host.isEmpty {
+                                        if let invite = cached, invite.endpointHost == host {
+                                            reviewInvite = invite
+                                        } else {
+                                            pendingReview = device
+                                        }
+                                    } else if let invite = cached {
+                                        reviewInvite = invite
+                                    } else {
+                                        Task {
+                                            do {
+                                                try await store.addDevice(id: device.id, name: device.name)
+                                                folderTarget = FolderTarget(deviceID: device.id, name: device.displayName)
+                                            } catch {
+                                                store.report(error)
+                                            }
+                                        }
+                                    }
+                                }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
+                                    .accessibilityIdentifier("accept-device-\(device.id)")
                             }
                         }
                         ForEach(store.pendingFolders, id: \.rowID) { folder in
@@ -110,6 +143,10 @@ private struct FolderListView: View {
                         }
                     }
                 }
+                ConnectDevicesSection(
+                    onSelectInvite: { invite in reviewInvite = invite },
+                    onAddDevice: { showingAddDevice = true }
+                )
                 Section("Folders") {
                     if store.folders.isEmpty {
                         ContentUnavailableView("No folders yet", systemImage: "folder.badge.plus", description: Text("Add a folder to start syncing."))
@@ -127,14 +164,25 @@ private struct FolderListView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(store.devices) { device in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(device.displayName)
-                                .accessibilityIdentifier("paired-device-name-\(device.displayName)")
-                            Text(device.deviceID)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(device.displayName)
+                                    .accessibilityIdentifier("paired-device-name-\(device.displayName)")
+                                Text(device.deviceID)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Button {
+                                folderTarget = FolderTarget(deviceID: device.deviceID, name: device.displayName)
+                            } label: {
+                                Label("Choose folders", systemImage: "folder")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("choose-folders-\(device.deviceID)")
                         }
                     }
                 }
@@ -167,8 +215,21 @@ private struct FolderListView: View {
             }
             .id(selectedFolder)
         }
-        .sheet(isPresented: $showingAddDevice) { AddDeviceView() }
+        .sheet(isPresented: $showingAddDevice) {
+            AddDeviceView()
+        }
         .sheet(isPresented: $showingAddFolder) { AddFolderView() }
+        .sheet(item: $reviewInvite) { invite in
+            PairingConnectView(invite: invite)
+        }
+        .sheet(item: $pendingReview) { device in
+            PendingDeviceReview(device: device)
+        }
+        .sheet(item: $folderTarget) { target in
+            NavigationStack {
+                DeviceFolderPicker(deviceID: target.deviceID, name: target.name)
+            }
+        }
     }
 }
 
@@ -293,9 +354,14 @@ private struct AddDeviceView: View {
     @State private var address = ""
     @State private var showingScanner = false
     @State private var scannedInvite: PairingInvite?
+    @State private var added: FolderTarget?
 
     var body: some View {
         NavigationStack {
+            Group {
+            if let added {
+                DeviceFolderPicker(deviceID: added.deviceID, name: added.name, onFinished: { dismiss() })
+            } else {
             Form {
                 Section("Device") {
                     TextField("Device ID or QR code", text: $deviceID, axis: .vertical)
@@ -319,7 +385,9 @@ private struct AddDeviceView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Add device")
+            }
+            }
+            .navigationTitle(added == nil ? "Add device" : "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -340,7 +408,7 @@ private struct AddDeviceView: View {
                         Task {
                             do {
                                 try await store.addDevice(id: deviceID, name: name, address: address.isEmpty ? nil : address)
-                                dismiss()
+                                added = FolderTarget(deviceID: deviceID, name: nonBlank(name, or: String(deviceID.prefix(7))))
                             } catch {
                                 store.report(error)
                             }

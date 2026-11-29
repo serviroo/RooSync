@@ -319,6 +319,39 @@ done
 [[ "$returned" == 1 ]] || fail "the app sentinel never arrived on the peer"
 RESULTS+=("transfer-app-to-peer:green")
 
+run_test picker testPairingFolderPickerSharesExactlyTheChosenFolder || failures=$((failures+1))
+relaunch_app
+KEY="$(wait_for_app_key || true)"
+[[ -n "$KEY" ]] || fail "app REST unavailable for picker verification"
+app_api GET /rest/config/folders "$KEY" > "$E2E_DIR/app-folders-after-picker.json" || fail "could not read app folders for picker verification"
+python3 - "$PEER_ID" "$E2E_DIR/app-folders-after-picker.json" "$FOLDER_ID" <<'PY' && RESULTS+=("picker-verify:green") || { RESULTS+=("picker-verify:red"); failures=$((failures+1)); }
+import json, sys
+peer_id, path, vault = sys.argv[1], sys.argv[2], sys.argv[3]
+folders = json.load(open(path))
+shared_with_peer = []
+for folder in folders:
+    devices = [d.get("deviceID") for d in folder.get("devices", [])]
+    if peer_id in devices:
+        shared_with_peer.append(folder["id"])
+print(f"folders shared with peer: {shared_with_peer}")
+ids = [f["id"] for f in folders]
+assert "picker-test-folder" in ids, f"picker-test-folder missing from config: {ids}"
+assert "picker-test-private" in ids, f"picker-test-private missing from config: {ids}"
+if "picker-test-folder" not in shared_with_peer:
+    print("picker-test-folder missing peer share", file=sys.stderr)
+    raise SystemExit(1)
+for folder in folders:
+    devices = [d.get("deviceID") for d in folder.get("devices", [])]
+    if folder["id"] == "picker-test-folder":
+        assert devices.count(peer_id) == 1, f"picker-test-folder must contain the peer exactly once: {devices}"
+    if folder["id"] == "picker-test-private":
+        assert peer_id not in devices, f"picker-test-private must never gain the peer: {devices}"
+unexpected = [f for f in shared_with_peer if f not in ("picker-test-folder", vault)]
+if unexpected:
+    print(f"peer unexpectedly also in: {unexpected}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+
 run_test lan testPairingLANPolicyDisconnectAndRestore || failures=$((failures+1))
 APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
 lan_marker="$(find "$APP_DATA" -name "$LAN_MARKER_PREFIX-*.txt" 2>/dev/null | head -1 || true)"
