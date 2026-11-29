@@ -274,7 +274,7 @@ func processRosterEntry(client *restClient, entry rosterEntry) error {
 	if _, tsErr := ownTailscaleAddrs(tailscale); tsErr != nil {
 		return fmt.Errorf("this device has no active tailnet address: %w", tsErr)
 	}
-	invite, err := resolveTailnetIdentity(client, entry.addrs, 22000)
+	invite, err := resolveTailnetIdentity(client, entry.addrs, 22000, true)
 	if err != nil {
 		raw, pickErr := zenity.Entry(
 			fmt.Sprintf("Could not reach Syncthing at %s on the default port.\nIf that device uses a different sync port, enter it here.", entry.addrs[0]),
@@ -290,7 +290,7 @@ func processRosterEntry(client *restClient, entry rosterEntry) error {
 		if scanErr != nil || portNum == 0 {
 			return fmt.Errorf("%q is not a valid port", strings.TrimSpace(raw))
 		}
-		invite, err = resolveTailnetIdentity(client, entry.addrs, uint16(portNum))
+		invite, err = resolveTailnetIdentity(client, entry.addrs, uint16(portNum), false)
 		if err != nil {
 			return err
 		}
@@ -328,22 +328,35 @@ func discoveryEndpoint(client *restClient, addr netip.Addr) (netip.AddrPort, boo
 	return netip.AddrPort{}, false
 }
 
-func resolveTailnetIdentity(client *restClient, addrs []netip.Addr, port uint16) (pairing.Invite, error) {
+func tailnetCandidates(addrs []netip.Addr, discovered map[netip.Addr]netip.AddrPort, port uint16, useDiscovery bool) []netip.AddrPort {
 	var candidates []netip.AddrPort
 	seen := map[netip.AddrPort]bool{}
 	for _, addr := range addrs {
-		if discovered, ok := discoveryEndpoint(client, addr); ok && !seen[discovered] {
-			seen[discovered] = true
-			candidates = append(candidates, discovered)
+		if useDiscovery {
+			if ep, ok := discovered[addr]; ok && !seen[ep] {
+				seen[ep] = true
+				candidates = append(candidates, ep)
+			}
 		}
-	}
-	for _, addr := range addrs {
 		ep := netip.AddrPortFrom(addr, port)
 		if !seen[ep] {
 			seen[ep] = true
 			candidates = append(candidates, ep)
 		}
 	}
+	return candidates
+}
+
+func resolveTailnetIdentity(client *restClient, addrs []netip.Addr, port uint16, discovery bool) (pairing.Invite, error) {
+	discovered := map[netip.Addr]netip.AddrPort{}
+	if discovery {
+		for _, addr := range addrs {
+			if ep, ok := discoveryEndpoint(client, addr); ok {
+				discovered[addr] = ep
+			}
+		}
+	}
+	candidates := tailnetCandidates(addrs, discovered, port, discovery)
 	var lastErr error
 	for _, endpoint := range candidates {
 		invite, err := resolveTailnetPeer(client, endpoint)
