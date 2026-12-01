@@ -721,6 +721,10 @@ final class RooSyncUITests: XCTestCase {
             syncedList.swipeUp()
         }
         attachScreenshot(named: "folder-list-synced-caption")
+        let deviceIDText = app.staticTexts["device-id"]
+        for _ in 0..<10 where !deviceIDText.exists {
+            syncedList.swipeDown()
+        }
         openE2EFolder(in: app)
         app.buttons["Pause syncing"].tap()
         XCTAssertTrue(app.buttons["Resume syncing"].waitForExistence(timeout: 15))
