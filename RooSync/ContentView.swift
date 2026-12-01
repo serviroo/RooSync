@@ -684,34 +684,62 @@ private struct FolderSharingView: View {
 }
 
 private struct IgnorePatternsView: View {
+    enum LoadState {
+        case loading
+        case loaded
+        case failed(String)
+    }
     @StateObject private var store = SyncStore.shared
     @State private var patterns = ""
     @State private var isSaving = false
+    @State private var loadState: LoadState = .loading
     let folder: SyncthingFolder
-
+    private var isLoaded: Bool {
+        if case .loaded = loadState { return true }
+        return false
+    }
     var body: some View {
         Form {
+            if case let .failed(message) = loadState {
+                Section {
+                    Text(message)
+                        .foregroundStyle(.red)
+                    Button("Try again") { load() }
+                        .accessibilityIdentifier("ignore-patterns-retry")
+                }
+            }
             Section("Presets") {
                 Button("Obsidian workspace files") { addPreset(".obsidian/workspace*.json") }
+                    .disabled(!isLoaded)
                 Button("Trash folder") { addPreset(".trash") }
+                    .disabled(!isLoaded)
             }
             Section("One pattern per line") {
                 TextEditor(text: $patterns)
                     .font(.body.monospaced())
                     .frame(minHeight: 240)
                     .accessibilityLabel("Ignore patterns")
+                    .disabled(!isLoaded)
             }
             Section {
-                Button(isSaving ? "Saving…" : "Save patterns") { save() }
-                    .disabled(isSaving)
+                Button(isSaving ? "Saving\u{2026}" : "Save patterns") { save() }
+                    .disabled(isSaving || !isLoaded)
             }
         }
         .navigationTitle("Ignore patterns")
-        .task {
-            patterns = (try? await store.ignorePatterns(for: folder.id)) ?? ""
+        .task { load() }
+    }
+    private func load() {
+        Task {
+            loadState = .loading
+            do {
+                patterns = try await store.ignorePatterns(for: folder.id)
+                loadState = .loaded
+            } catch {
+                loadState = .failed(error.localizedDescription)
+            }
         }
     }
-
     private func addPreset(_ value: String) {
         var lines = patterns.components(separatedBy: .newlines).filter { !$0.isEmpty }
         if !lines.contains(value) { lines.append(value) }
@@ -734,11 +762,15 @@ private struct IgnorePatternsView: View {
 private struct ConflictListView: View {
     @StateObject private var store = SyncStore.shared
     @State private var conflicts: [ConflictFile] = []
+    @State private var scanning = true
     let folder: SyncthingFolder
-
     var body: some View {
         List {
-            if conflicts.isEmpty {
+            if scanning {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+            } else if conflicts.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "checkmark.circle")
                         .font(.largeTitle)
@@ -772,11 +804,13 @@ private struct ConflictListView: View {
         .navigationTitle("Conflicts")
         .onAppear(perform: reload)
     }
-
     private func reload() {
-        conflicts = store.conflicts(in: folder)
+        Task {
+            scanning = true
+            conflicts = await store.scanConflicts(in: folder)
+            scanning = false
+        }
     }
-
     private func resolve(_ conflict: ConflictFile, keep: Bool) {
         Task {
             do {

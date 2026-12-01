@@ -38,6 +38,9 @@ final class SyncStore: ObservableObject {
 #endif
     @Published private(set) var isCellular = false
     @Published private(set) var isOnBattery = false
+    @Published private(set) var conflictCounts: [String: Int] = [:]
+    @Published private(set) var connectedDeviceIDs = Set<String>()
+    @Published private(set) var deviceLastSeen: [String: Date] = [:]
     @Published var preferences = NetworkPreferences()
     @Published var sceneIsActive = false
 
@@ -57,6 +60,9 @@ final class SyncStore: ObservableObject {
     private var policyPausedFolders = Set<String>()
     private var bookmarksRestored = false
     private var foldersLoaded = false
+    private var lastConflictScan: Date?
+    private var conflictScanning = false
+    private var wasPolicyRestricted = false
 
     nonisolated static func resolvedGUIAddress() -> String {
 #if DEBUG
@@ -222,6 +228,9 @@ final class SyncStore: ObservableObject {
             if pendingFolderWarning != refreshedPendingFolderWarning { pendingFolderWarning = refreshedPendingFolderWarning }
             if connectableDevices != refreshedConnectable { connectableDevices = refreshedConnectable }
             if statuses != refreshedStatuses { statuses = refreshedStatuses }
+            if let refreshedConnected, connectedDeviceIDs != refreshedConnected { connectedDeviceIDs = refreshedConnected }
+            if let refreshedLastSeen, deviceLastSeen != refreshedLastSeen { deviceLastSeen = refreshedLastSeen }
+            scheduleConflictScanIfNeeded(force: false)
             let refreshedPreferences = mergeNetworkPreferences(from: optionValues)
             if preferences != refreshedPreferences { preferences = refreshedPreferences }
             if isPassive {
@@ -641,21 +650,86 @@ final class SyncStore: ObservableObject {
         try await api.setIgnores(patterns, folderID: folderID)
     }
 
-    func conflicts(in folder: SyncthingFolder) -> [ConflictFile] {
-        guard let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: folder.path), includingPropertiesForKeys: nil) else {
+    nonisolated static func conflictFiles(in folderPath: String) -> [ConflictFile] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: folderPath), includingPropertiesForKeys: Array(keys)) else {
             return []
         }
         return enumerator.compactMap { $0 as? URL }
-            .filter { $0.lastPathComponent.contains(".sync-conflict-") }
+            .filter { url in
+                guard conflictNameParts(url.lastPathComponent) != nil else { return false }
+                guard let values = try? url.resourceValues(forKeys: keys) else { return false }
+                return values.isRegularFile == true && values.isSymbolicLink != true
+            }
             .map(ConflictFile.init(url:))
             .sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
     }
 
+    func scanConflicts(in folder: SyncthingFolder) async -> [ConflictFile] {
+        let path = folder.path
+        return await Task.detached { Self.conflictFiles(in: path) }.value
+    }
+
+    private var conflictScanFolderIDs = Set<String>()
+
+    private var pendingForcedConflictScan = false
+
+    private func scheduleConflictScanIfNeeded(force: Bool) {
+        guard foldersLoaded else { return }
+        if conflictScanning {
+            if force { pendingForcedConflictScan = true }
+            return
+        }
+        let currentIDs = Set(folders.map(\.id))
+        let folderSetChanged = currentIDs != conflictScanFolderIDs
+        if !force && !folderSetChanged, let lastConflictScan, Date().timeIntervalSince(lastConflictScan) < 60 { return }
+        conflictScanning = true
+        conflictScanFolderIDs = currentIDs
+        let paths = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) })
+        Task { [weak self] in
+            let counts = await Task.detached { () -> [String: Int] in
+                var result: [String: Int] = [:]
+                for (id, path) in paths {
+                    result[id] = SyncStore.conflictFiles(in: path).count
+                }
+                return result
+            }.value
+            guard let self else { return }
+            self.conflictScanning = false
+            self.lastConflictScan = Date()
+            if self.conflictCounts != counts { self.conflictCounts = counts }
+            if self.pendingForcedConflictScan {
+                self.pendingForcedConflictScan = false
+                self.scheduleConflictScanIfNeeded(force: true)
+            }
+        }
+    }
+
+    private static func validateConflict(_ url: URL, folderID: String, folders: [SyncthingFolder]) throws {
+        guard conflictNameParts(url.lastPathComponent) != nil else {
+            throw SyncStoreError.invalidConflictName
+        }
+        guard let folder = folders.first(where: { $0.id == folderID }) else {
+            throw SyncStoreError.invalidConflictName
+        }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let values = try? url.resourceValues(forKeys: keys),
+              values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw SyncStoreError.invalidConflictName
+        }
+        let root = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let candidate = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard candidate.hasPrefix(root + "/") else {
+            throw SyncStoreError.invalidConflictName
+        }
+    }
+
     func resolve(_ conflict: ConflictFile, keep: Bool, folderID: String) async throws {
         let fileManager = FileManager.default
+        try Self.validateConflict(conflict.url, folderID: folderID, folders: folders)
         if keep {
             let name = conflict.url.lastPathComponent
-            guard let (originalName, extensionSuffix) = conflictNameParts(name) else {
+            guard let (originalName, extensionSuffix) = Self.conflictNameParts(name) else {
                 throw SyncStoreError.invalidConflictName
             }
             let parent = conflict.url.deletingLastPathComponent()
@@ -670,9 +744,10 @@ final class SyncStore: ObservableObject {
             try fileManager.removeItem(at: conflict.url)
         }
         try await api.scan(folderID)
+        scheduleConflictScanIfNeeded(force: true)
     }
 
-    private func conflictNameParts(_ name: String) -> (String, String)? {
+    nonisolated private static func conflictNameParts(_ name: String) -> (String, String)? {
         guard let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
         let suffix = String(name[marker.upperBound...])
         let extensionStart = suffix.firstIndex(of: ".")
