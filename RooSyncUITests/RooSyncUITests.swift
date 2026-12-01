@@ -1278,7 +1278,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["x.sync-conflict-garbage.md"].exists,
             "A file with an unparseable conflict name was listed.")
 
-        while app.buttons["Delete"].firstMatch.exists {
+        for _ in 0..<5 where app.buttons["Delete"].firstMatch.exists {
             app.buttons["Delete"].firstMatch.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(2))
         }
@@ -1307,8 +1307,15 @@ final class RooSyncUITests: XCTestCase {
 
         let now = Date()
         let calendar = Calendar.current
-        guard let start = calendar.date(byAdding: .hour, value: 2, to: now),
-              let end = calendar.date(byAdding: .hour, value: 3, to: now) else {
+        var start = calendar.date(byAdding: .hour, value: 2, to: now)
+        var end = calendar.date(byAdding: .hour, value: 3, to: now)
+        if let startDay = start, let endDay = end,
+           calendar.component(.day, from: now) != calendar.component(.day, from: startDay)
+            || calendar.component(.day, from: now) != calendar.component(.day, from: endDay) {
+            start = calendar.date(byAdding: .hour, value: -3, to: now)
+            end = calendar.date(byAdding: .hour, value: -2, to: now)
+        }
+        guard let start, let end else {
             XCTFail("Could not compute the schedule window.")
             return
         }
@@ -1363,7 +1370,10 @@ final class RooSyncUITests: XCTestCase {
 
     @MainActor
     private func setCompactDatePicker(_ identifier: String, to date: Date, in app: XCUIApplication) {
-        let picker = app.buttons[identifier]
+        var picker = app.datePickers[identifier]
+        if !picker.exists {
+            picker = app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+        }
         guard picker.waitForExistence(timeout: 10) else {
             XCTFail("Date picker \(identifier) did not appear.")
             return
@@ -1380,10 +1390,13 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("Date picker \(identifier) did not expose picker wheels.")
             return
         }
-        wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour12)")
-        wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
         if wheels.count >= 3 {
+            wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour12)")
+            wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
             wheels.element(boundBy: 2).adjust(toPickerWheelValue: isPM ? "PM" : "AM")
+        } else {
+            wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour24)")
+            wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
         }
         app.collectionViews.firstMatch.tap()
     }
@@ -1394,11 +1407,16 @@ final class RooSyncUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
 
-        let row = app.cells.containing(.button, identifier: "choose-folders-").firstMatch
         let anyChooser = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "choose-folders-")).firstMatch
+        let folderList = app.collectionViews.firstMatch
+        XCTAssertTrue(folderList.waitForExistence(timeout: 15))
+        for _ in 0..<12 where !anyChooser.isHittable {
+            folderList.swipeUp()
+        }
         XCTAssertTrue(anyChooser.waitForExistence(timeout: 30), "No paired device row appeared.")
+        XCTAssertTrue(anyChooser.isHittable, "The paired device row never scrolled into view.")
         let cell = app.cells.containing(.any, identifier: anyChooser.identifier).firstMatch
-        let target = cell.exists ? cell : row
+        let target = cell.exists ? cell : anyChooser
         target.swipeLeft()
         let rename = app.buttons["Rename"]
         XCTAssertTrue(rename.waitForExistence(timeout: 10), "The swipe Rename action did not appear.")
@@ -1407,6 +1425,9 @@ final class RooSyncUITests: XCTestCase {
         let field = app.textFields["rename-device-field"]
         XCTAssertTrue(field.waitForExistence(timeout: 10))
         field.tap()
+        if let current = field.value as? String, !current.isEmpty {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+        }
         field.typeText("Studio Mac")
         attachScreenshot(named: "rename-device-alert")
         app.buttons["rename-device-save"].tap()
@@ -1431,7 +1452,12 @@ final class RooSyncUITests: XCTestCase {
         settingsTab.tap()
 
         let upload = app.buttons["settings-upload-speed"]
+        let form = app.collectionViews.firstMatch
+        for _ in 0..<10 where !upload.isHittable {
+            form.swipeUp()
+        }
         XCTAssertTrue(upload.waitForExistence(timeout: 15))
+        XCTAssertTrue(upload.isHittable, "The Upload picker never scrolled into view.")
         upload.tap()
         let gentle = app.buttons["Gentle, 1 MB/s"]
         XCTAssertTrue(gentle.waitForExistence(timeout: 10))
@@ -1459,6 +1485,10 @@ final class RooSyncUITests: XCTestCase {
         app.tabBars.buttons["Folders"].tap()
         settingsTab.tap()
         let uploadAgain = app.buttons["settings-upload-speed"]
+        let reopenedForm = app.collectionViews.firstMatch
+        for _ in 0..<10 where !uploadAgain.isHittable {
+            reopenedForm.swipeUp()
+        }
         XCTAssertTrue(uploadAgain.waitForExistence(timeout: 15))
         XCTAssertTrue(
             waitUntil(timeout: 15) {
