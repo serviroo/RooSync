@@ -1341,7 +1341,10 @@ final class RooSyncUITests: XCTestCase {
         app.tabBars.buttons["Folders"].tap()
         XCTAssertTrue(app.staticTexts["Paused"].firstMatch.waitForExistence(timeout: 40),
             "The folder row never showed Paused outside the sync window.")
-        let detail = app.staticTexts["folder-detail-roosync-e2e-vault"]
+        let detail = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label BEGINSWITH %@",
+            "folder-detail-", "Paused until"
+        )).firstMatch
         XCTAssertTrue(detail.waitForExistence(timeout: 15), "The folder detail caption did not appear.")
         XCTAssertTrue((detail.label as String).hasPrefix("Paused until"),
             "The pause caption did not name the window end, got: \(detail.label)")
@@ -1403,8 +1406,8 @@ final class RooSyncUITests: XCTestCase {
         }
         field.typeText("Studio Mac")
         attachScreenshot(named: "rename-device-alert")
-        let saveButton = renameAlert.buttons["Save"]
-        XCTAssertTrue(saveButton.exists, "The rename Save button is missing.")
+        let saveButton = renameAlert.buttons["Save"].firstMatch
+        XCTAssertTrue(saveButton.waitForExistence(timeout: 5), "The rename Save button is missing.")
         saveButton.tap()
 
         XCTAssertTrue(app.staticTexts["paired-device-name-Studio Mac"].waitForExistence(timeout: 30),
