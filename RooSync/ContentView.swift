@@ -982,7 +982,7 @@ private struct NetworkSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("When to sync") {
+                Section {
                     Picker("Sync", selection: $draft.syncHours) {
                         Text("Anytime").tag(SyncHours.anytime)
                         Text("During set hours").tag(SyncHours.scheduled)
@@ -997,16 +997,20 @@ private struct NetworkSettingsView: View {
                     Toggle("Wait for Wi-Fi", isOn: $draft.pauseOnCellular)
                     Toggle("Wait until plugged in", isOn: $draft.pauseOnBattery)
                     Toggle("Keep screen on while charging", isOn: $draft.keepAliveWhileCharging)
+                } header: {
+                    Text("When to sync")
                 } footer: {
                     if draft.syncHours == .scheduled {
                         Text("RooSync pauses your folders outside these times and picks up where it left off.")
                     }
                 }
-                Section("Finding your devices") {
+                Section {
                     Toggle("Find devices on this Wi-Fi", isOn: $draft.discoveryEnabled)
                     Toggle("Use relays when a direct link fails", isOn: $draft.relaysEnabled)
                     Toggle("Only sync on this network", isOn: $draft.lanOnly)
                         .accessibilityIdentifier("settings-lan-only")
+                } header: {
+                    Text("Finding your devices")
                 } footer: {
                     Text("When Only sync on this network is on, devices outside your local network can't sync, even over Tailscale.")
                 }
