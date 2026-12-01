@@ -646,6 +646,8 @@ wait_for_file() {
 	fail "Timed out waiting for $description at $path."
 }
 
+set_folder_paused "$APP_REST" "$APP_API_KEY" true
+set_folder_paused "$PEER_REST" "$PEER_API_KEY" true
 printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
 mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
 printf 'inner content\n' > "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md"
@@ -667,6 +669,8 @@ grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDE
 grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
 [[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
 rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
+set_folder_paused "$APP_REST" "$APP_API_KEY" false
+set_folder_paused "$PEER_REST" "$PEER_API_KEY" false
 printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and Delete left them intact.'
 
 run_pending_folder_collision_test() {
