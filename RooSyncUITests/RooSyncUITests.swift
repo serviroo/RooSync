@@ -1288,7 +1288,23 @@ final class RooSyncUITests: XCTestCase {
 
     @MainActor
     func testScheduledHoursPauseFoldersWithReason() {
+        let calendar = Calendar.current
+        let now = Date()
+        var start = calendar.date(byAdding: .hour, value: 2, to: now) ?? now
+        var end = calendar.date(byAdding: .hour, value: 3, to: now) ?? now
+        if calendar.component(.day, from: now) != calendar.component(.day, from: start)
+            || calendar.component(.day, from: now) != calendar.component(.day, from: end) {
+            start = calendar.date(byAdding: .hour, value: -3, to: now) ?? now
+            end = calendar.date(byAdding: .hour, value: -2, to: now) ?? now
+        }
+        let startMinutes = calendar.component(.hour, from: start) * 60 + calendar.component(.minute, from: start)
+        let endMinutes = calendar.component(.hour, from: end) * 60 + calendar.component(.minute, from: end)
+
         let app = XCUIApplication()
+        app.launchArguments += [
+            "-windowStartMinutes", "\(startMinutes)",
+            "-windowEndMinutes", "\(endMinutes)",
+        ]
         app.launch()
         XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
 
@@ -1308,23 +1324,6 @@ final class RooSyncUITests: XCTestCase {
         }
         XCTAssertTrue(windowStart.waitForExistence(timeout: 10), "The window pickers did not appear after choosing set hours.")
         attachScreenshot(named: "settings-scheduled-hours")
-
-        let now = Date()
-        let calendar = Calendar.current
-        var start = calendar.date(byAdding: .hour, value: 2, to: now)
-        var end = calendar.date(byAdding: .hour, value: 3, to: now)
-        if let startDay = start, let endDay = end,
-           calendar.component(.day, from: now) != calendar.component(.day, from: startDay)
-            || calendar.component(.day, from: now) != calendar.component(.day, from: endDay) {
-            start = calendar.date(byAdding: .hour, value: -3, to: now)
-            end = calendar.date(byAdding: .hour, value: -2, to: now)
-        }
-        guard let start, let end else {
-            XCTFail("Could not compute the schedule window.")
-            return
-        }
-        setCompactDatePicker("settings-window-start", to: start, in: app)
-        setCompactDatePicker("settings-window-end", to: end, in: app)
 
         let save = app.buttons["settings-save"]
         let list = app.collectionViews.firstMatch
@@ -1372,44 +1371,6 @@ final class RooSyncUITests: XCTestCase {
         )
     }
 
-    @MainActor
-    private func setCompactDatePicker(_ identifier: String, to date: Date, in app: XCUIApplication) {
-        var picker = app.datePickers[identifier]
-        if !picker.exists {
-            picker = app.descendants(matching: .any).matching(identifier: identifier).firstMatch
-        }
-        guard picker.waitForExistence(timeout: 10) else {
-            XCTFail("Date picker \(identifier) did not appear.")
-            return
-        }
-        for _ in 0..<5 where !picker.isHittable {
-            app.collectionViews.firstMatch.swipeUp()
-        }
-        XCTAssertTrue(picker.isHittable, "Date picker \(identifier) never scrolled into view.")
-        picker.tap()
-        let calendar = Calendar.current
-        let hour24 = calendar.component(.hour, from: date)
-        let minute = calendar.component(.minute, from: date)
-        let isPM = hour24 >= 12
-        var hour12 = hour24 % 12
-        if hour12 == 0 { hour12 = 12 }
-        let wheels = app.pickerWheels
-        guard wheels.count >= 2 else {
-            XCTFail("Date picker \(identifier) did not expose picker wheels.")
-            return
-        }
-        if wheels.count >= 3 {
-            wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour12)")
-            wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
-            wheels.element(boundBy: 2).adjust(toPickerWheelValue: isPM ? "PM" : "AM")
-        } else {
-            wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour24)")
-            wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
-        }
-        if picker.isHittable {
-            picker.tap()
-        }
-    }
 
     @MainActor
     func testRenamePairedDevice() {
@@ -1427,9 +1388,9 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(anyChooser.isHittable, "The paired device row never scrolled into view.")
         let cell = app.cells.containing(.any, identifier: anyChooser.identifier).firstMatch
         let target = cell.exists ? cell : anyChooser
-        target.swipeLeft()
+        target.press(forDuration: 1.2)
         let rename = app.buttons["Rename"]
-        XCTAssertTrue(rename.waitForExistence(timeout: 10), "The swipe Rename action did not appear.")
+        XCTAssertTrue(rename.waitForExistence(timeout: 10), "The context menu Rename action did not appear.")
         rename.tap()
 
         let renameAlert = app.alerts.firstMatch
