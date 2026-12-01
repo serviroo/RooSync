@@ -572,7 +572,9 @@ final class RooSyncUITests: XCTestCase {
         app.buttons["Choose an existing folder…"].tap()
 
         let documentManager = XCUIApplication(bundleIdentifier: "com.apple.DocumentManagerUICore.Service")
-        guard documentManager.wait(for: .runningForeground, timeout: 10) else {
+        let pickerForeground = documentManager.wait(for: .runningForeground, timeout: 10)
+        let pickerVisible = pickerForeground || documentManager.buttons["Browse"].waitForExistence(timeout: 10)
+        guard pickerVisible else {
             let serviceState = XCTAttachment(string: "Document manager service state: \(documentManager.state.rawValue)")
             serviceState.name = "Document manager service state"
             serviceState.lifetime = .keepAlways
@@ -709,6 +711,15 @@ final class RooSyncUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+        let syncedDetail = app.staticTexts.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label BEGINSWITH %@",
+            "folder-detail-", "Synced"
+        )).firstMatch
+        let syncedList = app.collectionViews.firstMatch
+        _ = syncedDetail.waitForExistence(timeout: 10)
+        for _ in 0..<10 where !(syncedDetail.exists && syncedDetail.isHittable) {
+            syncedList.swipeUp()
+        }
         attachScreenshot(named: "folder-list-synced-caption")
         openE2EFolder(in: app)
         app.buttons["Pause syncing"].tap()
@@ -1348,10 +1359,19 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(detail.waitForExistence(timeout: 15), "The folder detail caption did not appear.")
         XCTAssertTrue((detail.label as String).hasPrefix("Paused until"),
             "The pause caption did not name the window end, got: \(detail.label)")
+        let folderRows = app.collectionViews.firstMatch
+        for _ in 0..<10 where !detail.isHittable {
+            folderRows.swipeUp()
+        }
+        XCTAssertTrue(detail.isHittable, "The paused folder caption never scrolled into view.")
         attachScreenshot(named: "folder-list-paused-caption")
 
         settingsTab.tap()
+        let settingsForm = app.collectionViews.firstMatch
         let syncPickerAgain = app.buttons["settings-sync-hours"]
+        for _ in 0..<10 where !(syncPickerAgain.exists && syncPickerAgain.isHittable) {
+            settingsForm.swipeDown()
+        }
         XCTAssertTrue(syncPickerAgain.waitForExistence(timeout: 15))
         syncPickerAgain.tap()
         let anytime = app.buttons["Anytime"]
@@ -1400,11 +1420,13 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(renameAlert.waitForExistence(timeout: 10), "The rename alert did not appear.")
         let field = renameAlert.textFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 10), "The rename field did not appear in the alert.")
-        field.tap()
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
         if let current = field.value as? String, !current.isEmpty {
-            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count + 5))
         }
         field.typeText("Studio Mac")
+        XCTAssertEqual(field.value as? String, "Studio Mac",
+            "The rename field did not end up with exactly the new name, got: \(String(describing: field.value))")
         attachScreenshot(named: "rename-device-alert")
         let saveButton = renameAlert.buttons["Save"].firstMatch
         XCTAssertTrue(saveButton.waitForExistence(timeout: 5), "The rename Save button is missing.")
@@ -1414,6 +1436,10 @@ final class RooSyncUITests: XCTestCase {
             "The renamed device never showed its new name.")
         let presence = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "device-presence-")).firstMatch
         XCTAssertTrue(presence.waitForExistence(timeout: 15), "The device presence caption is missing.")
+        for _ in 0..<10 where !presence.isHittable {
+            folderList.swipeUp()
+        }
+        XCTAssertTrue(presence.isHittable, "The device presence caption never scrolled into view.")
         attachScreenshot(named: "device-row-renamed-presence")
         XCTAssertTrue(
             waitUntil(timeout: 15) { app.staticTexts["paired-device-name-Studio Mac"].exists },
