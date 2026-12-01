@@ -1470,6 +1470,7 @@ final class RooSyncUITests: XCTestCase {
         )
     }
 
+    @MainActor
     private func setLANOnly(_ enabled: Bool, in app: XCUIApplication) {
         let settingsTab = app.tabBars.buttons["Settings"]
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 20))
