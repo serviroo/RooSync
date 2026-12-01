@@ -646,32 +646,6 @@ wait_for_file() {
 	fail "Timed out waiting for $description at $path."
 }
 
-set_folder_paused "$APP_REST" "$APP_API_KEY" true
-set_folder_paused "$PEER_REST" "$PEER_API_KEY" true
-printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
-mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
-printf 'inner content\n' > "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md"
-printf 'garbage content\n' > "$APP_FOLDER/x.sync-conflict-garbage.md"
-xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-APP_INSTALLED=1
-xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
-	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
-	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
-	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
-	-only-testing:RooSyncUITests/RooSyncUITests/testConflictListIgnoresFoldersAndUnparseableNames \
-	-resultBundlePath "$E2E_DIR/FilterConflicts-E2E.xcresult" >"$E2E_DIR/filter-conflicts-test.log" 2>&1 || {
-	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/filter-conflicts-test.log" | tail -80 >&2 || true
-	fail "Conflict filtering UI test failed; see $E2E_DIR/filter-conflicts-test.log."
-}
-[[ -d "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" ]] || fail "The conflict-named directory was removed during conflict resolution."
-grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md" || fail "A file inside the conflict-named directory was lost during conflict resolution."
-grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
-[[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
-rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
-set_folder_paused "$APP_REST" "$APP_API_KEY" false
-set_folder_paused "$PEER_REST" "$PEER_API_KEY" false
-printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and Delete left them intact.'
 
 run_pending_folder_collision_test() {
 	set_folder_paused "$APP_REST" "$APP_API_KEY" true
@@ -1312,6 +1286,33 @@ DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Delete
 [[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] || fail "A Delete fixture conflict reappeared on one or both peers."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the Docker peer."
+
+set_folder_paused "$APP_REST" "$APP_API_KEY" true
+set_folder_paused "$PEER_REST" "$PEER_API_KEY" true
+printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
+mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
+printf 'inner content\n' > "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md"
+printf 'garbage content\n' > "$APP_FOLDER/x.sync-conflict-garbage.md"
+xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+APP_INSTALLED=1
+xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
+	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
+	-maximum-concurrent-test-simulator-destinations 1 \
+	CODE_SIGNING_ALLOWED=NO test-without-building \
+	-only-testing:RooSyncUITests/RooSyncUITests/testConflictListIgnoresFoldersAndUnparseableNames \
+	-resultBundlePath "$E2E_DIR/FilterConflicts-E2E.xcresult" >"$E2E_DIR/filter-conflicts-test.log" 2>&1 || {
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/filter-conflicts-test.log" | tail -80 >&2 || true
+	fail "Conflict filtering UI test failed; see $E2E_DIR/filter-conflicts-test.log."
+}
+[[ -d "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" ]] || fail "The conflict-named directory was removed during conflict resolution."
+grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md" || fail "A file inside the conflict-named directory was lost during conflict resolution."
+grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
+[[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
+rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
+set_folder_paused "$APP_REST" "$APP_API_KEY" false
+set_folder_paused "$PEER_REST" "$PEER_API_KEY" false
+printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and Delete left them intact.'
 
 run_pending_folder_collision_test
 
