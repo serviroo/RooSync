@@ -5,6 +5,55 @@ import VisionKit
 import CoreImage
 import UIKit
 
+
+enum HumanStatus {
+    static func folderDetail(folder: SyncthingFolder, status: FolderStatus?, devices: [SyncthingDevice], connected: Set<String>, pauseReason: String?, now: Date = Date()) -> String? {
+        if let status, status.isSyncing {
+            if status.state == "scanning" { return "Checking for changes" }
+            if status.needFiles > 0 {
+                return status.needFiles == 1 ? "1 file left" : "\(status.needFiles) files left"
+            }
+        }
+        if let status, status.pullErrors > 0 {
+            return status.pullErrors == 1 ? "Couldn't sync 1 file" : "Couldn't sync \(status.pullErrors) files"
+        }
+        if folder.paused, let pauseReason { return pauseReason }
+        if let status, status.state == "idle" {
+            let remoteIDs = Set(devices.map { $0.deviceID.uppercased() })
+            let shared = folder.devices.map { $0.deviceID.uppercased() }.filter { remoteIDs.contains($0) }
+            if !shared.isEmpty && shared.allSatisfy({ !connected.contains($0) }) {
+                if shared.count == 1, let device = devices.first(where: { $0.deviceID.uppercased() == shared[0] }) {
+                    return "Waiting for \(device.displayName) to come online"
+                }
+                return "Waiting for \(shared.count) devices to come online"
+            }
+            if let changed = status.stateChanged {
+                if now.timeIntervalSince(changed) < 60 { return "Synced just now" }
+                let formatter = RelativeDateTimeFormatter()
+                formatter.unitsStyle = .full
+                return "Synced \(formatter.localizedString(for: changed, relativeTo: now))"
+            }
+        }
+        return nil
+    }
+
+    static func devicePresence(deviceID: String, connected: Set<String>, lastSeen: [String: Date], now: Date = Date()) -> String {
+        let key = deviceID.uppercased()
+        if connected.contains(key) { return "Connected" }
+        if let seen = lastSeen[key] ?? lastSeen[deviceID] {
+            let formatter = RelativeDateTimeFormatter()
+            formatter.unitsStyle = .full
+            return "Last seen \(formatter.localizedString(for: seen, relativeTo: now))"
+        }
+        if let entry = lastSeen.first(where: { $0.key.uppercased() == key }) {
+            let formatter = RelativeDateTimeFormatter()
+            formatter.unitsStyle = .full
+            return "Last seen \(formatter.localizedString(for: entry.value, relativeTo: now))"
+        }
+        return "Never connected"
+    }
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = SyncStore.shared
@@ -74,6 +123,8 @@ private struct FolderListView: View {
     @State private var reviewInvite: PairingInvite?
     @State private var pendingReview: PendingDevice?
     @State private var folderTarget: FolderTarget?
+    @State private var renamingDevice: SyncthingDevice?
+    @State private var renameDraft = ""
 
     var body: some View {
         NavigationSplitView {
@@ -153,7 +204,18 @@ private struct FolderListView: View {
                     }
                     ForEach(store.folders) { folder in
                         NavigationLink(value: FolderSelection(folderID: folder.id)) {
-                            FolderRow(folder: folder, status: store.statuses[folder.id], conflicts: store.conflicts(in: folder).count)
+                            FolderRow(
+                                folder: folder,
+                                status: store.statuses[folder.id],
+                                conflicts: store.conflictCounts[folder.id] ?? 0,
+                                detail: HumanStatus.folderDetail(
+                                    folder: folder,
+                                    status: store.statuses[folder.id],
+                                    devices: store.devices,
+                                    connected: store.connectedDeviceIDs,
+                                    pauseReason: store.isPausedByPolicy(folder.id) ? store.pauseReason : nil
+                                )
+                            )
                         }
                         .accessibilityIdentifier("folder-row-\(folder.id)")
                     }
@@ -173,6 +235,10 @@ private struct FolderListView: View {
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
+                                Text(HumanStatus.devicePresence(deviceID: device.deviceID, connected: store.connectedDeviceIDs, lastSeen: store.deviceLastSeen))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("device-presence-\(device.deviceID)")
                             }
                             Spacer()
                             Button {
@@ -183,6 +249,20 @@ private struct FolderListView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .accessibilityIdentifier("choose-folders-\(device.deviceID)")
+                        }
+                        .contextMenu {
+                            Button("Rename") {
+                                renameDraft = device.name
+                                renamingDevice = device
+                            }
+                            .accessibilityIdentifier("rename-device-\(device.deviceID)")
+                        }
+                        .swipeActions {
+                            Button("Rename") {
+                                renameDraft = device.name
+                                renamingDevice = device
+                            }
+                            .tint(.indigo)
                         }
                     }
                 }
@@ -224,6 +304,29 @@ private struct FolderListView: View {
         }
         .sheet(item: $pendingReview) { device in
             PendingDeviceReview(device: device)
+        }
+        .alert("Rename device", isPresented: Binding(
+            get: { renamingDevice != nil },
+            set: { if !$0 { renamingDevice = nil } }
+        )) {
+            TextField("Device name", text: $renameDraft)
+                .accessibilityIdentifier("rename-device-field")
+            Button("Cancel", role: .cancel) { renamingDevice = nil }
+            Button("Save") {
+                guard let device = renamingDevice else { return }
+                let name = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                renamingDevice = nil
+                Task {
+                    do {
+                        try await store.renameDevice(device.deviceID, name: name)
+                    } catch {
+                        store.report(error)
+                    }
+                }
+            }
+            .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || renameDraft.trimmingCharacters(in: .whitespacesAndNewlines) == (renamingDevice?.name ?? ""))
+            .accessibilityIdentifier("rename-device-save")
         }
         .sheet(item: $folderTarget) { target in
             NavigationStack {
@@ -318,6 +421,7 @@ private struct FolderRow: View {
     let folder: SyncthingFolder
     let status: FolderStatus?
     let conflicts: Int
+    let detail: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -334,6 +438,12 @@ private struct FolderRow: View {
             Text(folder.paused ? "Paused" : status?.summary ?? "Starting")
                 .font(.subheadline)
                 .foregroundStyle(!folder.paused && (status?.pullErrors ?? 0) > 0 ? .red : .secondary)
+            if let detail {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("folder-detail-\(folder.id)")
+            }
             if let status, !folder.paused, status.isSyncing {
                 ProgressView(value: status.fractionComplete)
                     .accessibilityLabel("Sync progress")
@@ -633,7 +743,7 @@ private struct FolderDetailView: View {
                             HStack {
                                 Text("Conflicts")
                                 Spacer()
-                                Text("\(store.conflicts(in: folder).count)").foregroundStyle(.secondary)
+                                Text("\(store.conflictCounts[folder.id] ?? 0)").foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -827,49 +937,144 @@ private struct NetworkSettingsView: View {
     @StateObject private var store = SyncStore.shared
     @State private var draft = NetworkPreferences()
     @State private var isSaving = false
-
+    @State private var deviceName = ""
+    @State private var originalDeviceName = ""
+    @State private var uploadCustom = false
+    @State private var downloadCustom = false
+    private static let speedPresets: [(String, Int)] = [
+        ("No limit", 0),
+        ("Gentle, 1 MB/s", 1024),
+        ("Balanced, 5 MB/s", 5120)
+    ]
+    private func speedSelection(_ value: Int, custom: Bool) -> String {
+        if custom { return "Custom" }
+        if let preset = Self.speedPresets.first(where: { $0.1 == value }) { return preset.0 }
+        return "Custom"
+    }
+    private func speedBinding(_ keyPath: WritableKeyPath<NetworkPreferences, Int>, custom: Binding<Bool>) -> Binding<String> {
+        Binding(
+            get: { speedSelection(draft[keyPath: keyPath], custom: custom.wrappedValue) },
+            set: { choice in
+                if choice == "Custom" {
+                    custom.wrappedValue = true
+                } else if let preset = Self.speedPresets.first(where: { $0.0 == choice }) {
+                    custom.wrappedValue = false
+                    draft[keyPath: keyPath] = preset.1
+                }
+            }
+        )
+    }
+    private func minuteBinding(_ keyPath: WritableKeyPath<NetworkPreferences, Int>) -> Binding<Date> {
+        Binding(
+            get: {
+                let minutes = draft[keyPath: keyPath]
+                var components = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+                components.hour = minutes / 60
+                components.minute = minutes % 60
+                return Calendar.current.date(from: components) ?? Date()
+            },
+            set: { date in
+                let components = Calendar.current.dateComponents([.hour, .minute], from: date)
+                draft[keyPath: keyPath] = (components.hour ?? 0) * 60 + (components.minute ?? 0)
+            }
+        )
+    }
     var body: some View {
         NavigationStack {
             Form {
-                Section("Connectivity") {
-                    Toggle("Local discovery", isOn: $draft.discoveryEnabled)
-                    Toggle("Relays", isOn: $draft.relaysEnabled)
-                    Toggle("LAN only", isOn: $draft.lanOnly)
+                Section("When to sync") {
+                    Picker("Sync", selection: $draft.syncHours) {
+                        Text("Anytime").tag(SyncHours.anytime)
+                        Text("During set hours").tag(SyncHours.scheduled)
+                    }
+                    .accessibilityIdentifier("settings-sync-hours")
+                    if draft.syncHours == .scheduled {
+                        DatePicker("From", selection: minuteBinding(\.windowStartMinutes), displayedComponents: .hourAndMinute)
+                            .accessibilityIdentifier("settings-window-start")
+                        DatePicker("Until", selection: minuteBinding(\.windowEndMinutes), displayedComponents: .hourAndMinute)
+                            .accessibilityIdentifier("settings-window-end")
+                    }
+                    Toggle("Wait for Wi-Fi", isOn: $draft.pauseOnCellular)
+                    Toggle("Wait until plugged in", isOn: $draft.pauseOnBattery)
+                    Toggle("Keep screen on while charging", isOn: $draft.keepAliveWhileCharging)
+                } footer: {
+                    if draft.syncHours == .scheduled {
+                        Text("RooSync pauses your folders outside these times and picks up where it left off.")
+                    }
+                }
+                Section("Finding your devices") {
+                    Toggle("Find devices on this Wi-Fi", isOn: $draft.discoveryEnabled)
+                    Toggle("Use relays when a direct link fails", isOn: $draft.relaysEnabled)
+                    Toggle("Only sync on this network", isOn: $draft.lanOnly)
                         .accessibilityIdentifier("settings-lan-only")
+                } footer: {
+                    Text("When Only sync on this network is on, devices outside your local network can't sync, even over Tailscale.")
                 }
-                Section("Bandwidth limits (KB/s, 0 = unlimited)") {
-                    Stepper("Send: \(draft.maxSendKbps)", value: $draft.maxSendKbps, in: 0...100_000, step: 64)
-                    Stepper("Receive: \(draft.maxReceiveKbps)", value: $draft.maxReceiveKbps, in: 0...100_000, step: 64)
+                Section("Speed") {
+                    Picker("Upload", selection: speedBinding(\.maxSendKbps, custom: $uploadCustom)) {
+                        ForEach(Self.speedPresets.map(\.0) + ["Custom"], id: \.self) { Text($0).tag($0) }
+                    }
+                    .accessibilityIdentifier("settings-upload-speed")
+                    if uploadCustom {
+                        Stepper("\(draft.maxSendKbps) KB/s", value: $draft.maxSendKbps, in: 0...100_000, step: 64)
+                    }
+                    Picker("Download", selection: speedBinding(\.maxReceiveKbps, custom: $downloadCustom)) {
+                        ForEach(Self.speedPresets.map(\.0) + ["Custom"], id: \.self) { Text($0).tag($0) }
+                    }
+                    .accessibilityIdentifier("settings-download-speed")
+                    if downloadCustom {
+                        Stepper("\(draft.maxReceiveKbps) KB/s", value: $draft.maxReceiveKbps, in: 0...100_000, step: 64)
+                    }
                 }
-                Section("Power and data") {
-                    Toggle("Pause on cellular", isOn: $draft.pauseOnCellular)
-                    Toggle("Pause on battery", isOn: $draft.pauseOnBattery)
-                    Toggle("Keep awake while charging", isOn: $draft.keepAliveWhileCharging)
-                    Text("Keep-awake only applies while RooSync is open and the device is charging. Background tasks are scheduled opportunistically; processing requests require external power.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                Section("This device") {
+                    TextField("Device name", text: $deviceName)
+                        .accessibilityIdentifier("settings-device-name")
                 }
                 Section("Diagnostics") {
                     NavigationLink("Syncthing logs") { LogsView() }
                         .accessibilityIdentifier("settings-syncthing-logs-link")
                     LabeledContent("Current network", value: store.isCellular ? "Cellular" : "Wi-Fi or other")
-                    LabeledContent("Power", value: store.isOnBattery ? "Battery" : "External power")
+                    LabeledContent("Power", value: store.isOnBattery ? "On battery" : "Plugged in")
                 }
                 Section {
-                    Button(isSaving ? "Saving…" : "Save settings") { save() }
+                    Button(isSaving ? "Saving\u{2026}" : "Save settings") { save() }
                         .disabled(isSaving)
                         .accessibilityIdentifier("settings-save")
                 }
             }
             .navigationTitle("Settings")
-            .onAppear { draft = store.preferences }
+            .onAppear {
+                draft = store.preferences
+                uploadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxSendKbps }
+                downloadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxReceiveKbps }
+            }
+            .task {
+                if let configurations = try? await store.existingDeviceConfigurations() {
+                    let mine = configurations.first { configuration in
+                        guard let id = configuration["deviceID"] as? String else { return false }
+                        return !store.deviceID.isEmpty && id.uppercased() == store.deviceID.uppercased()
+                    }
+                    let name = mine?["name"] as? String ?? ""
+                    deviceName = name
+                    originalDeviceName = name
+                }
+            }
         }
     }
-
     private func save() {
         Task {
             isSaving = true
             defer { isSaving = false }
             await store.savePreferences(draft)
+            let trimmed = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != originalDeviceName {
+                do {
+                    try await store.renameDevice(store.deviceID, name: trimmed)
+                    originalDeviceName = trimmed
+                } catch {
+                    store.report(error)
+                }
+            }
         }
     }
 }

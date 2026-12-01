@@ -708,6 +708,8 @@ final class RooSyncUITests: XCTestCase {
     func testPauseE2ESyncFolder() {
         let app = XCUIApplication()
         app.launch()
+        XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+        attachScreenshot(named: "folder-list-synced-caption")
         openE2EFolder(in: app)
         app.buttons["Pause syncing"].tap()
         XCTAssertTrue(app.buttons["Resume syncing"].waitForExistence(timeout: 15))
@@ -1255,6 +1257,219 @@ final class RooSyncUITests: XCTestCase {
     }
 
     @MainActor
+    func testConflictListIgnoresFoldersAndUnparseableNames() {
+        let app = XCUIApplication()
+        app.launch()
+        openE2EFolder(in: app)
+
+        let conflicts = app.staticTexts["Conflicts"]
+        let folderDetails = app.collectionViews.firstMatch
+        for _ in 0..<8 where !conflicts.isHittable {
+            folderDetails.swipeUp()
+        }
+        XCTAssertTrue(conflicts.waitForExistence(timeout: 15))
+        guard conflicts.isHittable else { return }
+        conflicts.tap()
+
+        let realConflict = app.staticTexts["Filter note.sync-conflict-20260101-120000-ABCDEFG.md"]
+        XCTAssertTrue(realConflict.waitForExistence(timeout: 30), "The parseable conflict copy was not listed.")
+        XCTAssertFalse(app.staticTexts["notes.sync-conflict-20260101-120000-ABCDEFG"].exists,
+            "A directory whose name merely contains the conflict marker was listed.")
+        XCTAssertFalse(app.staticTexts["x.sync-conflict-garbage.md"].exists,
+            "A file with an unparseable conflict name was listed.")
+
+        while app.buttons["Delete"].firstMatch.exists {
+            app.buttons["Delete"].firstMatch.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(2))
+        }
+        XCTAssertTrue(app.staticTexts["No conflicts"].waitForExistence(timeout: 30),
+            "Deleting the listed conflicts did not reach the empty state.")
+    }
+
+    @MainActor
+    func testScheduledHoursPauseFoldersWithReason() {
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+
+        let settingsTab = app.tabBars.buttons["Settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 20))
+        settingsTab.tap()
+
+        let syncPicker = app.buttons["settings-sync-hours"]
+        XCTAssertTrue(syncPicker.waitForExistence(timeout: 15))
+        syncPicker.tap()
+        let scheduled = app.buttons["During set hours"]
+        XCTAssertTrue(scheduled.waitForExistence(timeout: 10))
+        scheduled.tap()
+        XCTAssertTrue(app.buttons["settings-window-start"].waitForExistence(timeout: 10))
+        attachScreenshot(named: "settings-scheduled-hours")
+
+        let now = Date()
+        let calendar = Calendar.current
+        guard let start = calendar.date(byAdding: .hour, value: 2, to: now),
+              let end = calendar.date(byAdding: .hour, value: 3, to: now) else {
+            XCTFail("Could not compute the schedule window.")
+            return
+        }
+        setCompactDatePicker("settings-window-start", to: start, in: app)
+        setCompactDatePicker("settings-window-end", to: end, in: app)
+
+        let save = app.buttons["settings-save"]
+        let list = app.collectionViews.firstMatch
+        for _ in 0..<8 where !(save.exists && save.isHittable) {
+            list.swipeUp()
+        }
+        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        save.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { save.label == "Save settings" && save.isEnabled },
+            "Saving settings never finished."
+        )
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Saving the schedule surfaced an error.")
+
+        app.tabBars.buttons["Folders"].tap()
+        XCTAssertTrue(app.staticTexts["Paused"].firstMatch.waitForExistence(timeout: 40),
+            "The folder row never showed Paused outside the sync window.")
+        let detail = app.staticTexts["folder-detail-roosync-e2e-vault"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 15), "The folder detail caption did not appear.")
+        XCTAssertTrue((detail.label as String).hasPrefix("Paused until"),
+            "The pause caption did not name the window end, got: \(detail.label)")
+        attachScreenshot(named: "folder-list-paused-caption")
+
+        settingsTab.tap()
+        let syncPickerAgain = app.buttons["settings-sync-hours"]
+        XCTAssertTrue(syncPickerAgain.waitForExistence(timeout: 15))
+        syncPickerAgain.tap()
+        let anytime = app.buttons["Anytime"]
+        XCTAssertTrue(anytime.waitForExistence(timeout: 10))
+        anytime.tap()
+        let saveAgain = app.buttons["settings-save"]
+        for _ in 0..<8 where !(saveAgain.exists && saveAgain.isHittable) {
+            list.swipeUp()
+        }
+        XCTAssertTrue(saveAgain.waitForExistence(timeout: 10))
+        saveAgain.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { saveAgain.label == "Save settings" && saveAgain.isEnabled },
+            "Saving Anytime never finished."
+        )
+        app.tabBars.buttons["Folders"].tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 40) { !app.staticTexts["Paused"].firstMatch.exists },
+            "The folder stayed Paused after switching back to Anytime."
+        )
+    }
+
+    @MainActor
+    private func setCompactDatePicker(_ identifier: String, to date: Date, in app: XCUIApplication) {
+        let picker = app.buttons[identifier]
+        guard picker.waitForExistence(timeout: 10) else {
+            XCTFail("Date picker \(identifier) did not appear.")
+            return
+        }
+        picker.tap()
+        let calendar = Calendar.current
+        let hour24 = calendar.component(.hour, from: date)
+        let minute = calendar.component(.minute, from: date)
+        let isPM = hour24 >= 12
+        var hour12 = hour24 % 12
+        if hour12 == 0 { hour12 = 12 }
+        let wheels = app.pickerWheels
+        guard wheels.count >= 2 else {
+            XCTFail("Date picker \(identifier) did not expose picker wheels.")
+            return
+        }
+        wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour12)")
+        wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
+        if wheels.count >= 3 {
+            wheels.element(boundBy: 2).adjust(toPickerWheelValue: isPM ? "PM" : "AM")
+        }
+        app.collectionViews.firstMatch.tap()
+    }
+
+    @MainActor
+    func testRenamePairedDevice() {
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["device-id"].waitForExistence(timeout: 30))
+
+        let row = app.cells.containing(.button, identifier: "choose-folders-").firstMatch
+        let anyChooser = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "choose-folders-")).firstMatch
+        XCTAssertTrue(anyChooser.waitForExistence(timeout: 30), "No paired device row appeared.")
+        let cell = app.cells.containing(.any, identifier: anyChooser.identifier).firstMatch
+        let target = cell.exists ? cell : row
+        target.swipeLeft()
+        let rename = app.buttons["Rename"]
+        XCTAssertTrue(rename.waitForExistence(timeout: 10), "The swipe Rename action did not appear.")
+        rename.tap()
+
+        let field = app.textFields["rename-device-field"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        field.typeText("Studio Mac")
+        attachScreenshot(named: "rename-device-alert")
+        app.buttons["rename-device-save"].tap()
+
+        XCTAssertTrue(app.staticTexts["paired-device-name-Studio Mac"].waitForExistence(timeout: 30),
+            "The renamed device never showed its new name.")
+        let presence = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "device-presence-")).firstMatch
+        XCTAssertTrue(presence.waitForExistence(timeout: 15), "The device presence caption is missing.")
+        attachScreenshot(named: "device-row-renamed-presence")
+        XCTAssertTrue(
+            waitUntil(timeout: 15) { app.staticTexts["paired-device-name-Studio Mac"].exists },
+            "The renamed device name did not survive a refresh."
+        )
+    }
+
+    @MainActor
+    func testSpeedPresetPersists() {
+        let app = XCUIApplication()
+        app.launch()
+        let settingsTab = app.tabBars.buttons["Settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 20))
+        settingsTab.tap()
+
+        let upload = app.buttons["settings-upload-speed"]
+        XCTAssertTrue(upload.waitForExistence(timeout: 15))
+        upload.tap()
+        let gentle = app.buttons["Gentle, 1 MB/s"]
+        XCTAssertTrue(gentle.waitForExistence(timeout: 10))
+        gentle.tap()
+        let speedSection = app.staticTexts["Speed"]
+        let settingsList = app.collectionViews.firstMatch
+        for _ in 0..<8 where !speedSection.isHittable {
+            settingsList.swipeUp()
+        }
+        attachScreenshot(named: "settings-speed-section")
+
+        let save = app.buttons["settings-save"]
+        let list = app.collectionViews.firstMatch
+        for _ in 0..<8 where !(save.exists && save.isHittable) {
+            list.swipeUp()
+        }
+        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        save.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { save.label == "Save settings" && save.isEnabled },
+            "Saving settings never finished."
+        )
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Saving the speed preset surfaced an error.")
+
+        app.tabBars.buttons["Folders"].tap()
+        settingsTab.tap()
+        let uploadAgain = app.buttons["settings-upload-speed"]
+        XCTAssertTrue(uploadAgain.waitForExistence(timeout: 15))
+        XCTAssertTrue(
+            waitUntil(timeout: 15) {
+                (uploadAgain.value as? String)?.contains("Gentle") == true
+                    || (uploadAgain.label as String).contains("Gentle")
+                    || app.staticTexts["Gentle, 1 MB/s"].exists
+            },
+            "The Upload picker did not keep the Gentle preset."
+        )
+    }
+
     private func setLANOnly(_ enabled: Bool, in app: XCUIApplication) {
         let settingsTab = app.tabBars.buttons["Settings"]
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 20))

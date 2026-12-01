@@ -5,6 +5,11 @@ import Security
 import UIKit
 import RooSyncCore
 
+enum SyncHours: String, Equatable {
+    case anytime
+    case scheduled
+}
+
 struct NetworkPreferences: Equatable {
     var discoveryEnabled = true
     var relaysEnabled = true
@@ -14,6 +19,9 @@ struct NetworkPreferences: Equatable {
     var pauseOnCellular = false
     var pauseOnBattery = false
     var keepAliveWhileCharging = false
+    var syncHours: SyncHours = .anytime
+    var windowStartMinutes = 23 * 60
+    var windowEndMinutes = 7 * 60
 }
 
 @MainActor
@@ -123,6 +131,15 @@ final class SyncStore: ObservableObject {
         preferences.pauseOnCellular = UserDefaults.standard.bool(forKey: "pauseOnCellular")
         preferences.pauseOnBattery = UserDefaults.standard.bool(forKey: "pauseOnBattery")
         preferences.keepAliveWhileCharging = UserDefaults.standard.bool(forKey: "keepAliveWhileCharging")
+        if let raw = UserDefaults.standard.string(forKey: "syncHours"), let hours = SyncHours(rawValue: raw) {
+            preferences.syncHours = hours
+        }
+        if UserDefaults.standard.object(forKey: "windowStartMinutes") != nil {
+            preferences.windowStartMinutes = UserDefaults.standard.integer(forKey: "windowStartMinutes")
+        }
+        if UserDefaults.standard.object(forKey: "windowEndMinutes") != nil {
+            preferences.windowEndMinutes = UserDefaults.standard.integer(forKey: "windowEndMinutes")
+        }
         policyPausedFolders = Set(UserDefaults.standard.stringArray(forKey: "policyPausedFolders") ?? [])
         UIDevice.current.isBatteryMonitoringEnabled = true
         isOnBattery = UIDevice.current.batteryState == .unplugged
@@ -155,6 +172,9 @@ final class SyncStore: ObservableObject {
             while !Task.isCancelled {
                 await self?.refresh(isPassive: true)
                 try? await Task.sleep(for: .seconds(5))
+                if let self, self.isPolicyRestricted != self.wasPolicyRestricted {
+                    await self.applyPowerPolicy(isPassive: true)
+                }
             }
         }
     }
@@ -211,6 +231,18 @@ final class SyncStore: ObservableObject {
                 )
             } catch {
                 refreshedConnectable = connectableDevices
+            }
+            let refreshedConnected: Set<String>?
+            do {
+                refreshedConnected = try await api.connections()
+            } catch {
+                refreshedConnected = nil
+            }
+            let refreshedLastSeen: [String: Date]?
+            do {
+                refreshedLastSeen = try await api.deviceStats()
+            } catch {
+                refreshedLastSeen = nil
             }
             let optionValues = try await api.options()
             try await applyLANRestriction()
@@ -304,7 +336,7 @@ final class SyncStore: ObservableObject {
             }
 
             let activeFolders = folders.filter { !$0.paused }
-            guard !activeFolders.isEmpty else { return folders.isEmpty }
+            guard !activeFolders.isEmpty else { return folders.isEmpty || isPolicyRestricted }
             let minimumWindowEnd = clock.now.advanced(by: .seconds(2))
             while true {
                 try Task.checkCancellation()
@@ -786,6 +818,9 @@ final class SyncStore: ObservableObject {
             UserDefaults.standard.set(value.pauseOnCellular, forKey: "pauseOnCellular")
             UserDefaults.standard.set(value.pauseOnBattery, forKey: "pauseOnBattery")
             UserDefaults.standard.set(value.keepAliveWhileCharging, forKey: "keepAliveWhileCharging")
+            UserDefaults.standard.set(value.syncHours.rawValue, forKey: "syncHours")
+            UserDefaults.standard.set(value.windowStartMinutes, forKey: "windowStartMinutes")
+            UserDefaults.standard.set(value.windowEndMinutes, forKey: "windowEndMinutes")
             await applyPowerPolicy()
             updateKeepAwake()
         } catch {
@@ -799,7 +834,55 @@ final class SyncStore: ObservableObject {
     }
 
     var isPolicyRestricted: Bool {
-        (preferences.pauseOnCellular && isCellular) || (preferences.pauseOnBattery && isOnBattery)
+        if preferences.pauseOnCellular && isCellular { return true }
+        if preferences.pauseOnBattery && isOnBattery { return true }
+        return isOutsideSyncWindow
+    }
+
+    var isOutsideSyncWindow: Bool {
+        guard preferences.syncHours == .scheduled else { return false }
+        let start = preferences.windowStartMinutes
+        let end = preferences.windowEndMinutes
+        if start == end { return false }
+        let now = Calendar.current.dateComponents([.hour, .minute], from: Date())
+        let minutes = (now.hour ?? 0) * 60 + (now.minute ?? 0)
+        if start < end {
+            return minutes < start || minutes >= end
+        }
+        return minutes >= end && minutes < start
+    }
+
+    var pauseReason: String? {
+        if isOutsideSyncWindow {
+            return "Paused until \(Self.windowStartFormatter.string(from: nextWindowStart()))"
+        }
+        if preferences.pauseOnCellular && isCellular { return "Waiting for Wi-Fi" }
+        if preferences.pauseOnBattery && isOnBattery { return "Waiting to be plugged in" }
+        return nil
+    }
+
+    func isPausedByPolicy(_ folderID: String) -> Bool {
+        policyPausedFolders.contains(folderID)
+    }
+
+    private static let windowStartFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        return formatter
+    }()
+
+    private func nextWindowStart() -> Date {
+        let calendar = Calendar.current
+        let now = Date()
+        let start = preferences.windowStartMinutes
+        var components = calendar.dateComponents([.year, .month, .day], from: now)
+        components.hour = start / 60
+        components.minute = start % 60
+        components.second = 0
+        let todayStart = calendar.date(from: components) ?? now
+        if todayStart > now { return todayStart }
+        return calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart
     }
 
     func clearError() {
@@ -808,6 +891,12 @@ final class SyncStore: ObservableObject {
 
     func report(_ error: Error) {
         errorMessage = error.localizedDescription
+    }
+
+    func renameDevice(_ id: String, name: String) async throws {
+        try await coreStartupTask.value
+        try await api.renameDevice(id, name: name)
+        await refresh()
     }
 
     private func reportRefreshError(_ error: Error, isPassive: Bool) {
@@ -820,6 +909,7 @@ final class SyncStore: ObservableObject {
 
     private func applyPowerPolicy(isPassive: Bool = false) async {
         guard foldersLoaded else { return }
+        wasPolicyRestricted = isPolicyRestricted
         var changed = false
         if isPolicyRestricted {
             for folder in folders where !folder.paused {

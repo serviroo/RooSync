@@ -59,6 +59,27 @@ struct FolderStatus: Decodable, Equatable, Sendable {
     let inSyncBytes: Int64
     let needBytes: Int64
     let pullErrors: Int
+    let needFiles: Int
+    let stateChanged: Date?
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        state = try values.decode(String.self, forKey: .state)
+        globalBytes = try values.decodeIfPresent(Int64.self, forKey: .globalBytes) ?? 0
+        inSyncBytes = try values.decodeIfPresent(Int64.self, forKey: .inSyncBytes) ?? 0
+        needBytes = try values.decodeIfPresent(Int64.self, forKey: .needBytes) ?? 0
+        pullErrors = try values.decodeIfPresent(Int.self, forKey: .pullErrors) ?? 0
+        needFiles = try values.decodeIfPresent(Int.self, forKey: .needFiles) ?? 0
+        if let raw = try values.decodeIfPresent(String.self, forKey: .stateChanged) {
+            stateChanged = parseSyncthingDate(raw)
+        } else {
+            stateChanged = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, globalBytes, inSyncBytes, needBytes, pullErrors, needFiles, stateChanged
+    }
 
     var fractionComplete: Double {
         guard globalBytes > 0 else { return 1 }
@@ -97,6 +118,17 @@ struct PendingFolder: Identifiable, Equatable, Sendable {
 
     var rowID: String { id + "\u{1F}" + deviceID }
     var displayName: String { nonBlank(name, or: id) }
+}
+
+func parseSyncthingDate(_ raw: String) -> Date? {
+    var value = raw
+    if let match = value.range(of: #"\.(\d{3})\d+"#, options: .regularExpression) {
+        let fraction = value[match]
+        value.replaceSubrange(match, with: String(fraction.prefix(4)))
+    }
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
 }
 
 func nonBlank(_ name: String, or fallback: String) -> String {
@@ -148,6 +180,35 @@ final class SyncthingAPI {
 
     func devices() async throws -> [SyncthingDevice] {
         try await decoded("/rest/config/devices")
+    }
+
+    func connections() async throws -> Set<String> {
+        let value = try await json("/rest/system/connections") as? [String: Any] ?? [:]
+        let connections = value["connections"] as? [String: Any] ?? [:]
+        var connected = Set<String>()
+        for (id, entry) in connections {
+            if let record = entry as? [String: Any], record["connected"] as? Bool == true {
+                connected.insert(id)
+            }
+        }
+        return connected
+    }
+
+    func deviceStats() async throws -> [String: Date] {
+        let value = try await json("/rest/stats/device") as? [String: Any] ?? [:]
+        var seen: [String: Date] = [:]
+        for (id, entry) in value {
+            guard let record = entry as? [String: Any],
+                  let raw = record["lastSeen"] as? String,
+                  let date = parseSyncthingDate(raw),
+                  date.timeIntervalSince1970 > 0 else { continue }
+            seen[id] = date
+        }
+        return seen
+    }
+
+    func renameDevice(_ id: String, name: String) async throws {
+        try await send(try deviceConfigPath(id), method: "PATCH", json: ["name": name])
     }
 
     func folders() async throws -> [SyncthingFolder] {

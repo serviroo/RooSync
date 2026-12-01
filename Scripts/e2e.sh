@@ -947,6 +947,9 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-only-testing:RooSyncUITests/RooSyncUITests/testPauseE2ESyncFolder \
 	-only-testing:RooSyncUITests/RooSyncUITests/testResumeE2ESyncFolder \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictCopyCanBeKept \
+	-only-testing:RooSyncUITests/RooSyncUITests/testScheduledHoursPauseFoldersWithReason \
+	-only-testing:RooSyncUITests/RooSyncUITests/testRenamePairedDevice \
+	-only-testing:RooSyncUITests/RooSyncUITests/testSpeedPresetPersists \
 	-only-testing:RooSyncUITests/RooSyncUITests/testLogsExportRendersCopyActionOnOrdinarySimulator \
 	-only-testing:RooSyncUITests/RooSyncUITests/testFolderStatusHandlesPlusInFolderID \
 	-only-testing:RooSyncUITests/RooSyncUITests/testFolderSubScreensReturnToFolder \
