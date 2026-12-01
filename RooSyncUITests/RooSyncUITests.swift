@@ -1382,6 +1382,10 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("Date picker \(identifier) did not appear.")
             return
         }
+        for _ in 0..<5 where !picker.isHittable {
+            app.collectionViews.firstMatch.swipeUp()
+        }
+        XCTAssertTrue(picker.isHittable, "Date picker \(identifier) never scrolled into view.")
         picker.tap()
         let calendar = Calendar.current
         let hour24 = calendar.component(.hour, from: date)
@@ -1401,6 +1405,9 @@ final class RooSyncUITests: XCTestCase {
         } else {
             wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour24)")
             wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
+        }
+        if picker.isHittable {
+            picker.tap()
         }
     }
 
@@ -1427,10 +1434,7 @@ final class RooSyncUITests: XCTestCase {
 
         let renameAlert = app.alerts.firstMatch
         XCTAssertTrue(renameAlert.waitForExistence(timeout: 10), "The rename alert did not appear.")
-        var field = renameAlert.textFields["rename-device-field"]
-        if !field.exists {
-            field = renameAlert.textFields.firstMatch
-        }
+        let field = renameAlert.textFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 10), "The rename field did not appear in the alert.")
         field.tap()
         if let current = field.value as? String, !current.isEmpty {
@@ -1438,10 +1442,7 @@ final class RooSyncUITests: XCTestCase {
         }
         field.typeText("Studio Mac")
         attachScreenshot(named: "rename-device-alert")
-        var saveButton = renameAlert.buttons["rename-device-save"]
-        if !saveButton.exists {
-            saveButton = renameAlert.buttons["Save"]
-        }
+        let saveButton = renameAlert.buttons["Save"]
         XCTAssertTrue(saveButton.exists, "The rename Save button is missing.")
         saveButton.tap()
 
