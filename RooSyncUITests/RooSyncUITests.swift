@@ -1302,7 +1302,11 @@ final class RooSyncUITests: XCTestCase {
         let scheduled = app.buttons["During set hours"]
         XCTAssertTrue(scheduled.waitForExistence(timeout: 10))
         scheduled.tap()
-        XCTAssertTrue(app.buttons["settings-window-start"].waitForExistence(timeout: 10))
+        var windowStart = app.datePickers["settings-window-start"]
+        if !windowStart.exists {
+            windowStart = app.descendants(matching: .any).matching(identifier: "settings-window-start").firstMatch
+        }
+        XCTAssertTrue(windowStart.waitForExistence(timeout: 10), "The window pickers did not appear after choosing set hours.")
         attachScreenshot(named: "settings-scheduled-hours")
 
         let now = Date()
@@ -1398,7 +1402,6 @@ final class RooSyncUITests: XCTestCase {
             wheels.element(boundBy: 0).adjust(toPickerWheelValue: "\(hour24)")
             wheels.element(boundBy: 1).adjust(toPickerWheelValue: String(format: "%02d", minute))
         }
-        app.collectionViews.firstMatch.tap()
     }
 
     @MainActor
@@ -1422,15 +1425,25 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(rename.waitForExistence(timeout: 10), "The swipe Rename action did not appear.")
         rename.tap()
 
-        let field = app.textFields["rename-device-field"]
-        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        let renameAlert = app.alerts.firstMatch
+        XCTAssertTrue(renameAlert.waitForExistence(timeout: 10), "The rename alert did not appear.")
+        var field = renameAlert.textFields["rename-device-field"]
+        if !field.exists {
+            field = renameAlert.textFields.firstMatch
+        }
+        XCTAssertTrue(field.waitForExistence(timeout: 10), "The rename field did not appear in the alert.")
         field.tap()
         if let current = field.value as? String, !current.isEmpty {
             field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
         }
         field.typeText("Studio Mac")
         attachScreenshot(named: "rename-device-alert")
-        app.buttons["rename-device-save"].tap()
+        var saveButton = renameAlert.buttons["rename-device-save"]
+        if !saveButton.exists {
+            saveButton = renameAlert.buttons["Save"]
+        }
+        XCTAssertTrue(saveButton.exists, "The rename Save button is missing.")
+        saveButton.tap()
 
         XCTAssertTrue(app.staticTexts["paired-device-name-Studio Mac"].waitForExistence(timeout: 30),
             "The renamed device never showed its new name.")
