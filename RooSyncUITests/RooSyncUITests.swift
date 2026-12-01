@@ -450,6 +450,11 @@ final class RooSyncUITests: XCTestCase {
         accept.tap()
         let pickerNotNow = app.buttons["folder-pick-not-now"]
         XCTAssertTrue(pickerNotNow.waitForExistence(timeout: 30), "Accepting a plain pending device must offer the folder picker.")
+        let pickerForm = app.collectionViews.firstMatch
+        for _ in 0..<8 where !pickerNotNow.isHittable {
+            pickerForm.swipeUp()
+        }
+        XCTAssertTrue(pickerNotNow.isHittable, "The folder picker Not now button never scrolled into view.")
         pickerNotNow.tap()
         XCTAssertTrue(pickerNotNow.waitForNonExistence(timeout: 15))
         XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
@@ -1425,8 +1430,9 @@ final class RooSyncUITests: XCTestCase {
         let field = renameAlert.textFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 10), "The rename field did not appear in the alert.")
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
-        if let current = field.value as? String, !current.isEmpty {
-            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count + 5))
+        let originalName = (field.value as? String) ?? ""
+        if !originalName.isEmpty {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: originalName.count + 5))
         }
         field.typeText("Studio Mac")
         XCTAssertEqual(field.value as? String, "Studio Mac",
@@ -1449,6 +1455,31 @@ final class RooSyncUITests: XCTestCase {
             waitUntil(timeout: 15) { app.staticTexts["paired-device-name-Studio Mac"].exists },
             "The renamed device name did not survive a refresh."
         )
+
+        guard !originalName.isEmpty else { return }
+        let restoreChooser = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "choose-folders-")).firstMatch
+        for _ in 0..<12 where !restoreChooser.isHittable {
+            folderList.swipeUp()
+        }
+        let restoreCell = app.cells.containing(.any, identifier: restoreChooser.identifier).firstMatch
+        let restoreTarget = restoreCell.exists ? restoreCell : restoreChooser
+        restoreTarget.press(forDuration: 1.2)
+        let renameAgain = app.buttons["Rename"]
+        XCTAssertTrue(renameAgain.waitForExistence(timeout: 10), "The context menu Rename action did not appear for the restore.")
+        renameAgain.tap()
+        let restoreAlert = app.alerts.firstMatch
+        XCTAssertTrue(restoreAlert.waitForExistence(timeout: 10), "The restore rename alert did not appear.")
+        let restoreField = restoreAlert.textFields.firstMatch
+        restoreField.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+        if let current = restoreField.value as? String, !current.isEmpty {
+            restoreField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count + 5))
+        }
+        restoreField.typeText(originalName)
+        XCTAssertEqual(restoreField.value as? String, originalName,
+            "The restore field did not end up with the original name, got: \(String(describing: restoreField.value))")
+        restoreAlert.buttons["Save"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["paired-device-name-\(originalName)"].waitForExistence(timeout: 30),
+            "The device name never restored to \(originalName).")
     }
 
     @MainActor
