@@ -644,6 +644,9 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("The selected vault did not expose Open.")
             return
         }
+        XCTAssertTrue(waitUntil(timeout: 10) { open.isEnabled },
+            "The picker Open button never enabled for the vault selection.")
+        Thread.sleep(forTimeInterval: 2)
         open.tap()
 
         XCTAssertTrue(app.alerts.staticTexts["A folder with this Syncthing ID already exists."].waitForExistence(timeout: 30))
