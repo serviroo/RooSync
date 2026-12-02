@@ -1287,8 +1287,6 @@ DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Delete
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the Docker peer."
 
-set_folder_paused "$APP_REST" "$APP_API_KEY" true
-set_folder_paused "$PEER_REST" "$PEER_API_KEY" true
 printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
 mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
 printf 'inner content\n' > "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md"
@@ -1314,14 +1312,14 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/filter-conflicts-test.log" | tail -80 >&2 || true
 	fail "Conflict filtering UI test failed; see $E2E_DIR/filter-conflicts-test.log."
 }
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+APP_FOLDER="$APP_DATA/Documents/Vaults/$(basename "$APP_FOLDER")"
 filter_fixture_snapshot "after the UI test"
 [[ -d "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" ]] || fail "The conflict-named directory was removed during conflict resolution."
 grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md" || fail "A file inside the conflict-named directory was lost during conflict resolution."
 grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
 [[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
 rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
-set_folder_paused "$APP_REST" "$APP_API_KEY" false
-set_folder_paused "$PEER_REST" "$PEER_API_KEY" false
 printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and Delete left them intact.'
 
 run_pending_folder_collision_test

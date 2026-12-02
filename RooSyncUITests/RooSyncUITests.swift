@@ -1826,7 +1826,10 @@ final class RooSyncUITests: XCTestCase {
                    folderFrame.maxY.isFinite,
                    folderFrame.minY >= listFrame.minY,
                    folderFrame.maxY <= listFrame.maxY,
-                   folder.isHittable {
+                   XCTWaiter.wait(
+                       for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: folder)],
+                       timeout: 2
+                   ) == .completed {
                     break
                 }
             }
