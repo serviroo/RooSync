@@ -218,7 +218,7 @@ impl RestClient {
             eprintln!("routing plain: {}", self.base);
         }
         let url = format!("{}{}", self.base, path);
-        let agent = ureq::agent();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
         let result = match (method, body) {
             ("GET", None) => agent.get(&url).header("X-API-Key", &self.api_key).call(),
             ("DELETE", None) => agent.delete(&url).header("X-API-Key", &self.api_key).call(),
@@ -241,17 +241,23 @@ impl RestClient {
         };
         match result {
             Ok(mut response) => {
+                let code = response.status().as_u16();
                 let mut data = Vec::new();
                 match response.body_mut().as_reader().take(8 << 20).read_to_end(&mut data) {
-                    Ok(_) => RestOutcome::Ok(data),
+                    Ok(_) => {
+                        if (200..300).contains(&code) {
+                            RestOutcome::Ok(data)
+                        } else {
+                            RestOutcome::Status(RestStatusError {
+                                status_code: code,
+                                status: code.to_string(),
+                                body: String::from_utf8_lossy(&data).trim().to_string(),
+                            })
+                        }
+                    }
                     Err(e) => RestOutcome::Failed(format!("could not read the Syncthing GUI response: {}", e)),
                 }
             }
-            Err(ureq::Error::StatusCode(code)) => RestOutcome::Status(RestStatusError {
-                status_code: code,
-                status: code.to_string(),
-                body: String::new(),
-            }),
             Err(e) => RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
         }
     }

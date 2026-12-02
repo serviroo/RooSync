@@ -773,11 +773,55 @@ print("device pinned exactly: addresses, network, autoAccept and introducer all 
 PAIRASSERTEOF
 [ $? = 0 ] || fail "device config assertions failed"
 DRV wait_text "e2e-beta" 10 || fail "roster did not rebuild after pairing"
+echo "encryption flow first: marking beta untrusted before any sharing"
+mkdir -p "$WORK/data-recv"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" -d '{"untrusted":true}' >/dev/null || true
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+	-d '{"id":"recv-enc","label":"recv-enc","path":"'"$WORK"'/data-recv","type":"receiveencrypted","devices":[]}' >/dev/null || fail "could not seed the receiveencrypted fixture folder"
+sleep 2
 DRV click "Choose folders" || fail "could not open the folder list from the roster"
 DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen"
+DRV click "folder-three — $WORK/data-three [folder-three]" || DRV check_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
+DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
+DRV click "Share" || fail "could not click Share for the negative probe"
+sleep 2
+DRV assert_text "encrypted" || { DRV dump; fail "sharing without a password was not refused for the untrusted peer"; }
+DRV click "Choose folders" || fail "could not reopen the folder list after the refusal"
+DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen after the refusal"
+DRV click "folder-three — $WORK/data-three [folder-three]" || DRV check_row "folder-three — $WORK/data-three [folder-three]" || fail "could not recheck folder-three"
+DRV wait_text "Folder password" 8 || fail "password field missing after rechecking folder-three"
+DRV type_into "Folder password" "correct horse battery staple" || fail "could not type the folder password"
+DRV click "recv-enc — $WORK/data-recv [recv-enc]" || DRV check_row "recv-enc — $WORK/data-recv [recv-enc]" || fail "could not check the receiveencrypted row"
+DRV click "Share" || fail "could not share with the password"
+sleep 3
+python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'CRYPTASSERTEOF'
+import json, subprocess, sys
+home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
+key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
+def get(path):
+    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
+    return json.loads(out.stdout)
+folders = {f["id"]: f for f in get("/rest/config/folders")}
+entry = [d for d in folders["folder-three"]["devices"] if d["deviceID"] == beta]
+assert len(entry) == 1, f"folder-three missing beta after encrypted share: {folders['folder-three']['devices']}"
+assert entry[0].get("encryptionPassword"), "folder-three beta entry has no encryption password"
+recv = [d for d in folders["recv-enc"]["devices"] if d["deviceID"] == beta]
+assert len(recv) == 1, f"receiveencrypted folder missing beta: {folders['recv-enc']['devices']}"
+assert not recv[0].get("encryptionPassword"), "receiveencrypted share must not carry a password"
+print("encryption password required and stored; receiveencrypted shares without one")
+CRYPTASSERTEOF
+[ $? = 0 ] || fail "encryption assertions failed"
+echo "restoring beta trust for the plaintext membership flow"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" -d '{"untrusted":false}' >/dev/null || fail "could not restore beta trust"
+sleep 1
+DRV click "Choose folders" || fail "could not reopen the folder list for the plaintext share"
+DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen for plaintext"
 DRV click "team/notes-one — $WORK/data-one [team/notes-one]" || DRV check_row "team/notes-one — $WORK/data-one [team/notes-one]" || { DRV dump; fail "could not check the slash folder row"; }
 DRV click "folder-two — $WORK/data-two [folder-two]" || DRV check_row "folder-two — $WORK/data-two [folder-two]" || fail "could not check folder-two"
-DRV click "Share" || fail "could not click Share"
+DRV click "Share" || fail "could not click Share for the plaintext share"
 sleep 3
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'SHAREASSERTEOF'
 import json, subprocess, sys
@@ -791,37 +835,12 @@ assert "team/notes-one" in folders, f"slash folder missing: {sorted(folders)}"
 ids1 = [d["deviceID"] for d in folders["team/notes-one"]["devices"]]
 assert beta in ids1, f"team/notes-one missing beta: {ids1}"
 assert len([x for x in ids1 if x == beta]) == 1, f"team/notes-one duplicates beta: {ids1}"
+for entry in folders["team/notes-one"]["devices"] + folders["folder-two"]["devices"]:
+    assert not entry.get("encryptionPassword"), f"plaintext share must not carry a password: {entry}"
 ids2 = [d["deviceID"] for d in folders["folder-two"]["devices"]]
 assert beta in ids2, f"folder-two missing beta: {ids2}"
-ids3 = [d["deviceID"] for d in folders["folder-three"]["devices"]]
-assert beta not in ids3, f"folder-three should not have beta: {ids3}"
-print("exact folder membership: slash folder and folder-two shared, folder-three untouched")
+print("exact folder membership: slash folder and folder-two shared plaintext")
 SHAREASSERTEOF
-[ $? = 0 ] || fail "folder membership assertions failed"
-echo "now the encryption password flow: marking beta untrusted"
-curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" -d '{"untrusted":true}' >/dev/null
-DRV click "Choose folders" || fail "could not reopen the folder list for the encryption step"
-DRV wait_text "Which folders should" 15 || fail "folder list did not reopen for encryption"
-DRV click "folder-three — $WORK/data-three [folder-three]" || DRV check_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
-DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
-DRV type_into "Folder password" "correct horse battery staple" || fail "could not type the folder password"
-DRV click "Share" || fail "could not share with the password"
-sleep 3
-python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'CRYPTASSERTEOF'
-import json, subprocess, sys
-home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
-key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
-def get(path):
-    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
-    return json.loads(out.stdout)
-folders = {f["id"]: f for f in get("/rest/config/folders")}
-entry = [d for d in folders["folder-three"]["devices"] if d["deviceID"] == beta]
-assert len(entry) == 1, "folder-three missing beta after encrypted share"
-assert entry[0].get("encryptionPassword"), "folder-three beta entry has no encryption password"
-other = [d for d in folders["folder-two"]["devices"] if d["deviceID"] == beta]
-assert other and not other[0].get("encryptionPassword"), "folder-two must stay unencrypted"
-print("encryption password stored only on the newly shared folder")
-CRYPTASSERTEOF
 [ $? = 0 ] || fail "encryption assertions failed"
 kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
