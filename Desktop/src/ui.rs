@@ -12,12 +12,7 @@ fn watch_portal_theme(ctx: egui::Context) {
         };
         let connection = match zbus::blocking::Connection::session() {
             Ok(c) => c,
-            Err(e) => {
-                if std::env::var("ROOSYNC_DEBUG_PORTAL").is_ok() {
-                    eprintln!("portal-watch: session bus connect failed: {}", e);
-                }
-                return;
-            }
+            Err(_) => return,
         };
         let proxy = match zbus::blocking::Proxy::new(
             &connection,
@@ -38,9 +33,6 @@ fn watch_portal_theme(ctx: egui::Context) {
             let scheme: u32 = reply.try_into().ok()?;
             scheme_theme(scheme)
         };
-        if std::env::var("ROOSYNC_DEBUG_PORTAL").is_ok() {
-            eprintln!("portal-watch: initial read: {:?}", read_scheme());
-        }
         if let Some(theme) = read_scheme() {
             ctx.set_theme(theme);
             ctx.request_repaint();
