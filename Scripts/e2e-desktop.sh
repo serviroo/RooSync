@@ -29,6 +29,12 @@ BETA_IP=100.64.0.20
 SELF_TS_IP6=fd7a:115c:a1e0::10
 BETA_IP6=fd7a:115c:a1e0::99
 
+for hostts in /usr/bin/tailscale /usr/sbin/tailscale /usr/local/bin/tailscale; do
+	if [ -e "$hostts" ]; then
+		mount --bind /dev/null "$hostts" 2>/dev/null || { echo "FAIL: cannot mask the host tailscale at $hostts" >&2; exit 1; }
+	fi
+done
+
 ip link set lo up || { echo "FAIL: cannot bring up namespace loopback" >&2; exit 1; }
 ip addr add "$SELF_TS_IP/32" dev lo || { echo "FAIL: cannot add fixture address $SELF_TS_IP" >&2; exit 1; }
 ip addr add "$BETA_IP/32" dev lo || { echo "FAIL: cannot add fixture address $BETA_IP" >&2; exit 1; }
@@ -855,7 +861,7 @@ echo "tailscale sign-in flow: green"
 
 say "TEST tailscale missing: Install Tailscale opens the official download page"
 : > "$WORK/opened-urls"
-PAIR_PATH="$TSLESSBIN" run_pair
+PAIR_PATH="$TSLESSBIN:$HOST_HOME/.local/bin:/usr/bin:/bin" run_pair
 sleep 2
 window_wait "Choose devices" || fail "roster did not appear for the install lane"
 shot 24-install-roster.png
@@ -931,4 +937,4 @@ cp "$ENGINE_CACHE/syncthing" "$OUTER_TMP/syncthing-engine"
 SYNCTHING_BIN="$OUTER_TMP/syncthing-engine"
 STOCK_SYNCTHING_BIN="$(command -v syncthing || true)"
 export -f e2e_inner
-unshare --user --map-root-user --net bash -c 'e2e_inner "$@"' _ "$OUTER_TMP" "$HOME" "$SYNCTHING_BIN" "$(readlink /proc/self/ns/net)" "$STOCK_SYNCTHING_BIN"
+unshare --user --map-root-user --net --mount --propagation private bash -c 'e2e_inner "$@"' _ "$OUTER_TMP" "$HOME" "$SYNCTHING_BIN" "$(readlink /proc/self/ns/net)" "$STOCK_SYNCTHING_BIN"
