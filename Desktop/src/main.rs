@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 use roosync::agent;
 use roosync::pair;
 use roosync::register;

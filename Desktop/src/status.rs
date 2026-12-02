@@ -110,6 +110,7 @@ pub fn folder_detail(
     connected: &HashMap<String, bool>,
     pause_reason: &str,
     now: i64,
+    my_id: &str,
 ) -> String {
     if status.syncing() {
         if status.state == "scanning" {
@@ -140,9 +141,10 @@ pub fn folder_detail(
             }
         }
         let mut shared: Vec<String> = Vec::new();
+        let self_canonical = crate::pair::canonical_of(my_id);
         for entry in &folder.devices {
             let canonical = crate::pair::canonical_of(entry);
-            if canonical.is_empty() {
+            if canonical.is_empty() || canonical == self_canonical {
                 continue;
             }
             if name_by_id.contains_key(&canonical) {

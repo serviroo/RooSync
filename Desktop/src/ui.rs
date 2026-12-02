@@ -255,6 +255,12 @@ fn build_folder_status_lines() -> Vec<(String, String, String)> {
             }
         }
     }
+    let my_id = client
+        .do_request("GET", "/rest/system/status", None)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+        .and_then(|v| v.get("myID").and_then(|x| x.as_str()).map(String::from))
+        .unwrap_or_default();
     let settings = roosync::settings::load_settings().unwrap_or_default();
     let pause_reason = roosync::settings::policy_pause_reason(&settings);
     let now = roosync::status::now_seconds();
@@ -262,7 +268,7 @@ fn build_folder_status_lines() -> Vec<(String, String, String)> {
         let label = if folder.label.is_empty() { folder.id.clone() } else { folder.label.clone() };
         let status = roosync::status::fetch_folder_status(&client, &folder.id).unwrap_or_default();
         let paused = status.state == "paused";
-        let detail = roosync::status::folder_detail(paused, folder, &status, &devices, &connections, &pause_reason, now);
+        let detail = roosync::status::folder_detail(paused, folder, &status, &devices, &connections, &pause_reason, now, &my_id);
         lines.push((label, status.summary(), detail));
     }
     lines
