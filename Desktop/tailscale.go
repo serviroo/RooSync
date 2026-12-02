@@ -147,29 +147,30 @@ func pollTailscaleReady(text string) error {
 		zenity.Pulsate(),
 		zenity.Width(480),
 	)
-	if err != nil {
-		deadline := time.Now().Add(10 * time.Minute)
-		for time.Now().Before(deadline) {
-			if tailscaleReady() {
-				return nil
-			}
-			time.Sleep(2 * time.Second)
-		}
-		return fmt.Errorf("Tailscale was not connected after 10 minutes")
+	if err == nil {
+		dialog.Text(text)
 	}
-	defer dialog.Close()
-	dialog.Text(text)
+	closeDialog := func() {
+		if err == nil {
+			dialog.Complete()
+		}
+	}
 	deadline := time.Now().Add(10 * time.Minute)
 	for {
-		select {
-		case <-dialog.Done():
-			return fmt.Errorf("cancelled")
-		default:
+		if err == nil {
+			select {
+			case <-dialog.Done():
+				closeDialog()
+				return fmt.Errorf("cancelled")
+			default:
+			}
 		}
 		if tailscaleReady() {
+			closeDialog()
 			return nil
 		}
 		if time.Now().After(deadline) {
+			closeDialog()
 			return fmt.Errorf("Tailscale was not connected after 10 minutes")
 		}
 		time.Sleep(2 * time.Second)
