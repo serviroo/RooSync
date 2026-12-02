@@ -183,7 +183,7 @@ PAIR_PID=""
 run_pair() {
 	env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="${PAIR_FIXBIN:-$FIXBIN}:$HOST_HOME/.local/bin:/usr/bin:/bin" DISPLAY="$DISPLAY" \
 		DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
-		STHOMEDIR="${PAIR_STHOME:-$ALPHA_HOME}" XDG_CONFIG_HOME="$WORK/home/.config" "$WORK/roosync-pair" "$@" >"$WORK/pair-out.log" 2>&1 &
+		STHOMEDIR="${PAIR_STHOME:-$ALPHA_HOME}" XDG_CONFIG_HOME="${PAIR_XDG:-$WORK/home/.config}" "$WORK/roosync-pair" "$@" >"$WORK/pair-out.log" 2>&1 &
 	PAIR_PID=$!
 	PIDS+=($!)
 }
@@ -814,7 +814,8 @@ INNEREOF
 if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:18499/rest/system/status"; then
 	fail "port 18499 is already serving before the down lane"
 fi
-PAIR_STHOME="$OFFLINE_HOME" run_pair
+mkdir -p "$WORK/down-config"
+PAIR_XDG="$WORK/down-config" PAIR_STHOME="$OFFLINE_HOME" run_pair
 sleep 3
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster with the engine down"; }
 shot 20-engine-down-roster.png
