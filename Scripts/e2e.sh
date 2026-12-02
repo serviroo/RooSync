@@ -1233,16 +1233,15 @@ python3 -c 'import sys,xml.etree.ElementTree as ET; labels={f.get("id"): f.get("
 	fail "Accepted folder offers without a label were not saved with their folder ID as the label."
 printf '%s\n' 'PASS: unnamed devices were saved with an empty name and unlabeled folders with their folder ID.'
 
-APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
-EXISTING_OFFER_PATH="$APP_DATA/Documents/Vaults/Existing E2E Offer"
-UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
-APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
-APP_API_KEY=""
-APP_FOLDER=""
-xcrun simctl launch "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null
-for _ in $(seq 1 30); do
-	if [[ -f "$APP_CONFIG" ]]; then
-		APP_API_KEY="$(python3 - "$APP_CONFIG" <<'PY'
+relaunch_app_and_rebase_vault() {
+	APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+	APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
+	APP_API_KEY=""
+	APP_FOLDER=""
+	xcrun simctl launch "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null
+	for _ in $(seq 1 30); do
+		if [[ -f "$APP_CONFIG" ]]; then
+			APP_API_KEY="$(python3 - "$APP_CONFIG" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
@@ -1250,16 +1249,22 @@ node = ET.parse(sys.argv[1]).getroot().find("./gui/apikey")
 print(node.text if node is not None and node.text else "")
 PY
 )"
-		if [[ -n "$APP_API_KEY" ]] && curl --noproxy '*' --max-time 2 -fsS \
-			-H "X-API-Key: $APP_API_KEY" "$APP_REST/rest/system/status" >/dev/null 2>&1; then
-			APP_FOLDER="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders | python3 -c 'import json,sys; folder_id=sys.argv[1]; folders=json.load(sys.stdin); folder=next((item for item in folders if item.get("id")==folder_id), None); print(folder.get("path", "") if folder else "")' "$APP_FOLDER_ID" || true)"
-			if [[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]]; then break; fi
+			if [[ -n "$APP_API_KEY" ]] && curl --noproxy '*' --max-time 2 -fsS \
+				-H "X-API-Key: $APP_API_KEY" "$APP_REST/rest/system/status" >/dev/null 2>&1; then
+				APP_FOLDER="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders | python3 -c 'import json,sys; folder_id=sys.argv[1]; folders=json.load(sys.stdin); folder=next((item for item in folders if item.get("id")==folder_id), None); print(folder.get("path", "") if folder else "")' "$APP_FOLDER_ID" || true)"
+				if [[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]]; then break; fi
+			fi
 		fi
-	fi
-	sleep 1
-done
-[[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]] || \
-	fail "The simulator did not rebase its E2E vault after the Delete UI-test app container changed."
+		sleep 1
+	done
+	[[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]] || \
+		fail "The simulator did not rebase its E2E vault after the $1 app container changed."
+}
+
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+EXISTING_OFFER_PATH="$APP_DATA/Documents/Vaults/Existing E2E Offer"
+UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
+relaunch_app_and_rebase_vault "Delete UI-test"
 [[ -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" ]] || fail "The Delete action removed the original file on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The simulator's original Delete fixture bytes changed during resolution."
 DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
@@ -1320,6 +1325,7 @@ grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDE
 grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
 [[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
 rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
+relaunch_app_and_rebase_vault "conflict-filter UI-test"
 printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and Delete left them intact.'
 
 run_pending_folder_collision_test
