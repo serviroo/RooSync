@@ -562,10 +562,7 @@ for i in $(seq 1 40); do
 	sleep 0.5
 done
 [ -f "$TLS_HOME/https-cert.pem" ] || { tail -5 "$WORK/tls.log"; fail "tls engine never wrote https-cert.pem"; }
-rm -rf "$SYNCHOME"
-mkdir -p "$SYNCHOME"
-cp "$TLS_HOME/config.xml" "$TLS_HOME/cert.pem" "$TLS_HOME/key.pem" "$TLS_HOME/https-cert.pem" "$TLS_HOME/https-key.pem" "$SYNCHOME/"
-TLS_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite over pinned tls failed: $TLS_OUT"
+TLS_OUT="$(STHOMEDIR="$TLS_HOME" "$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite over pinned tls failed: $TLS_OUT"
 case "$TLS_OUT" in
 	roosync://pair/v1?id=*) ;;
 	*) fail "tls invite output is not an invite url: $TLS_OUT" ;;
@@ -594,7 +591,7 @@ cp "$SWAP_HOME/https-cert.pem" "$SWAP_HOME/https-key.pem" "$TLS_HOME/"
 TLSENGINE2=$!
 PIDS+=($!)
 sleep 2
-SWAP_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
+SWAP_OUT="$(STHOMEDIR="$TLS_HOME" "$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
 echo "$SWAP_OUT" | grep -qi "different certificate" || fail "refusal did not name the certificate mismatch: $SWAP_OUT"
 echo "swapped certificate refused: $SWAP_OUT"
 kill "$TLSENGINE2" 2>/dev/null
