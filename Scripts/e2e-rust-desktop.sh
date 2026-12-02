@@ -323,13 +323,28 @@ def main():
     if cmd == "key":
         xdotool("key", sys.argv[2])
         sys.exit(0)
-    if cmd == "check_row":
+    if cmd == "check_row" or cmd == "toggle_row":
         rowname = sys.argv[2]
         acc = find_widget(win, rowname, roles=["check"])
-        if acc is not None and click_acc(acc):
-            sys.exit(0)
-        print("DRIVER: no checkbox row", repr(rowname))
-        sys.exit(1)
+        if acc is None:
+            print("DRIVER: no checkbox row", repr(rowname))
+            sys.exit(1)
+        def checked(node):
+            try:
+                return node.get_state_set().contains(Atspi.StateType.CHECKED)
+            except Exception:
+                return None
+        before = checked(acc)
+        if not click_acc(acc):
+            print("DRIVER: checkbox row", repr(rowname), "has no click action")
+            sys.exit(1)
+        time.sleep(0.5)
+        after = checked(acc)
+        print("DRIVER: row", repr(rowname), "checked", before, "->", after)
+        if before is None or after is None or before == after:
+            print("DRIVER: toggle did not flip the checked state")
+            sys.exit(1)
+        sys.exit(0)
     if cmd == "dump":
         for role, name, _ in widgets(win):
             print("DUMP:", role, repr(name))
@@ -783,17 +798,15 @@ curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Con
 sleep 2
 DRV click "Choose folders" || fail "could not open the folder list from the roster"
 DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen"
-DRV click "folder-three — $WORK/data-three [folder-three]" || DRV check_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
+DRV toggle_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
 DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
 DRV click "Share" || fail "could not click Share for the negative probe"
 sleep 2
 DRV assert_text "encrypted" || { DRV dump; fail "sharing without a password was not refused for the untrusted peer"; }
-DRV click "Choose folders" || fail "could not reopen the folder list after the refusal"
-DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen after the refusal"
-DRV click "folder-three — $WORK/data-three [folder-three]" || DRV check_row "folder-three — $WORK/data-three [folder-three]" || fail "could not recheck folder-three"
+DRV toggle_row "folder-three — $WORK/data-three [folder-three]" || fail "could not recheck folder-three"
 DRV wait_text "Folder password" 8 || fail "password field missing after rechecking folder-three"
 DRV type_into "Folder password" "correct horse battery staple" || fail "could not type the folder password"
-DRV click "recv-enc — $WORK/data-recv [recv-enc]" || DRV check_row "recv-enc — $WORK/data-recv [recv-enc]" || fail "could not check the receiveencrypted row"
+DRV toggle_row "recv-enc — $WORK/data-recv [recv-enc]" || fail "could not check the receiveencrypted row"
 DRV click "Share" || fail "could not share with the password"
 sleep 3
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'CRYPTASSERTEOF'
@@ -819,8 +832,8 @@ curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Co
 sleep 1
 DRV click "Choose folders" || fail "could not reopen the folder list for the plaintext share"
 DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen for plaintext"
-DRV click "team/notes-one — $WORK/data-one [team/notes-one]" || DRV check_row "team/notes-one — $WORK/data-one [team/notes-one]" || { DRV dump; fail "could not check the slash folder row"; }
-DRV click "folder-two — $WORK/data-two [folder-two]" || DRV check_row "folder-two — $WORK/data-two [folder-two]" || fail "could not check folder-two"
+DRV toggle_row "team/notes-one — $WORK/data-one [team/notes-one]" || fail "could not check the slash folder row"
+DRV toggle_row "folder-two — $WORK/data-two [folder-two]" || fail "could not check folder-two"
 DRV click "Share" || fail "could not click Share for the plaintext share"
 sleep 3
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'SHAREASSERTEOF'
@@ -858,8 +871,17 @@ outer_cleanup() {
 trap outer_cleanup EXIT
 ROOT_OUTER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/go/bin:$PATH"
+BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"
+[ -n "$CARGO_BUILD_BUILD_DIR" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
 (cd "$ROOT_OUTER/Desktop" && cargo build 2>&1 | tail -2) || { echo "FAIL: rust build failed" >&2; exit 1; }
-cp "$ROOT_OUTER/Desktop/target/debug/roosync" "$OUTER_TMP/roosync"
+if [ -n "$CARGO_BUILD_BUILD_DIR" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && [ "$CARGO_BUILD_BUILD_DIR/debug/roosync" -nt "$ROOT_OUTER/Desktop/target/debug/roosync" ]; then
+	BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
+else
+	BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"
+fi
+[ -x "$BIN_OUT" ] || { echo "FAIL: build did not produce a roosync binary" >&2; exit 1; }
+echo "testing binary: $BIN_OUT ($(stat -c %y "$BIN_OUT" | cut -d. -f1))"
+cp "$BIN_OUT" "$OUTER_TMP/roosync"
 ENGINE_CACHE="$ROOT_OUTER/.build/desktop-engine-cache"
 ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
 mkdir -p "$ENGINE_CACHE"

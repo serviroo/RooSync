@@ -785,7 +785,7 @@ impl RoosyncApp {
             }
             _ => {}
         }
-        if !self.state.status_line.is_empty() && self.state.setup != "ready" {
+        if !self.state.status_line.is_empty() {
             ui.add_space(4.0);
             ui.small(&self.state.status_line);
         }
@@ -1028,6 +1028,10 @@ impl RoosyncApp {
     }
 
     fn modal_screen(&mut self, ui: &mut egui::Ui) {
+        if !self.state.status_line.is_empty() {
+            ui.small(&self.state.status_line);
+            ui.add_space(6.0);
+        }
         let mut outcome: Option<String> = None;
         match &mut self.modal {
             Modal::Review { invite, warning } => {
