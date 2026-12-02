@@ -26,6 +26,7 @@ func agentLoop() error {
 	defer os.Remove(pidPath)
 	var engine *exec.Cmd
 	engineExited := make(chan struct{}, 1)
+	lastPolicy := time.Time{}
 	for {
 		if engine != nil {
 			select {
@@ -49,6 +50,17 @@ func agentLoop() error {
 						c.Wait()
 						engineExited <- struct{}{}
 					}(started)
+				}
+			}
+		}
+		if time.Since(lastPolicy) >= 15*time.Second {
+			lastPolicy = time.Now()
+			if client, clientErr := openLocalSyncthing(); clientErr == nil && restReachableNow(client) {
+				if err := applyPowerPolicy(client, time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "roosync-pair agent: %v\n", err)
+				}
+				if err := restrictNewDevices(client); err != nil {
+					fmt.Fprintf(os.Stderr, "roosync-pair agent: %v\n", err)
 				}
 			}
 		}

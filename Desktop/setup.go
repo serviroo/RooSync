@@ -128,6 +128,7 @@ const (
 	actionSeeStatus    = "See folder status"
 	actionRenameDevice = "Rename a device"
 	actionNameComputer = "Name this computer"
+	actionSettings     = "Settings"
 	actionLoginItemActive = "RooSync starts when you sign in"
 	actionInstallTS    = "Install Tailscale"
 	actionSigninTS     = "Sign in to Tailscale"
@@ -186,6 +187,7 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 		rosterEntry{row: actionSeeStatus, action: actionSeeStatus},
 		rosterEntry{row: actionRenameDevice, action: actionRenameDevice},
 		rosterEntry{row: actionNameComputer, action: actionNameComputer},
+		rosterEntry{row: actionSettings, action: actionSettings},
 		rosterEntry{row: actionShare, action: actionShare},
 		rosterEntry{row: actionOpen, action: actionOpen},
 		rosterEntry{row: actionRegister, action: actionRegister},
@@ -380,6 +382,8 @@ func dispatchRosterRow(client *restClient, entry rosterEntry) error {
 		return renameDeviceGUI(client)
 	case actionNameComputer:
 		return nameThisComputerGUI(client)
+	case actionSettings:
+		return settingsGUI(client)
 	case actionOpen:
 		return guiOpenInvite()
 	case actionRegister:
