@@ -1110,37 +1110,36 @@ mkdir -p "$POWER_FIXTURE/BAT0" "$POWER_FIXTURE/AC"
 echo Battery > "$POWER_FIXTURE/BAT0/type"
 echo Mains > "$POWER_FIXTURE/AC/type"
 echo 1 > "$POWER_FIXTURE/AC/online"
+pick_row() {
+	local title=$1 text=$2
+	click_frac "$title" 30 40
+	sleep 1
+	xdotool type --delay 40 "$text"
+	sleep 1
+	click_frac "$title" 71 87
+	sleep 1
+}
 PAIR_POWER_ROOT="$POWER_FIXTURE" run_pair
 sleep 3
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the settings lane"; }
-click_frac "Choose devices" 6 71
-sleep 1
-click_frac "Choose devices" 71 87
+pick_row "Choose devices" "Settings"
 sleep 2
 window_wait "Settings" || { shot 40-no-settings.png; fail "settings dialog never appeared"; }
 shot 40-settings.png
-click_frac "Settings" 6 71
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "Upload speed"
 sleep 2
 window_wait "Upload speed" || { shot 41-no-upload.png; fail "upload speed picker never appeared"; }
 shot 41-upload-speeds.png
-click_frac "Upload speed" 6 42
-sleep 1
-click_frac "Upload speed" 71 87
+pick_row "Upload speed" "Gentle"
 sleep 3
 SENDKBPS="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
 [ "$SENDKBPS" = "1024" ] || fail "upload Gentle did not set maxSendKbps=1024 (got $SENDKBPS)"
 window_wait "Settings" || fail "settings list did not return after the speed change"
 shot 42-settings-gentle.png
-click_frac "Settings" 6 71
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "Upload speed"
 sleep 2
 window_wait "Upload speed" || fail "upload picker did not reopen"
-click_frac "Upload speed" 6 57
-sleep 1
-click_frac "Upload speed" 71 87
+pick_row "Upload speed" "Custom"
 sleep 2
 window_wait "Custom speed" || fail "custom entry never appeared"
 keys "Custom speed" ctrl+a
@@ -1157,9 +1156,7 @@ echo "speed settings: green"
 say "TEST LAN only restricts and restores"
 ORIG_NETS="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
 window_wait "Settings" || fail "settings list missing before LAN-only"
-click_frac "Settings" 6 64
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "Only sync"
 sleep 4
 curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" > "$WORK/options-lan.json"
 python3 - "$WORK/options-lan.json" <<'INNEREOF' || fail "LAN-only did not turn off global discovery, relays and NAT"
@@ -1173,9 +1170,7 @@ INNEREOF
 BETA_NETS="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["allowedNetworks"])')"
 echo "$BETA_NETS" | grep -q "$BETA_IP6" || fail "beta networks lost the LAN range under LAN-only: $BETA_NETS"
 window_wait "Settings" || fail "settings list did not return after LAN-only on"
-click_frac "Settings" 6 64
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "Only sync"
 sleep 4
 BETA_NETS="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
 [ "$BETA_NETS" = "$ORIG_NETS" ] || fail "beta networks were not restored exactly after LAN-only off (was $ORIG_NETS, now $BETA_NETS)"
@@ -1189,23 +1184,19 @@ assert options["natEnabled"] is True, "nat not restored"
 echo "LAN only on/off: green"
 
 say "TEST schedule pauses policy folders and resume spares manual pauses"
-curl --config "$WORK/alpha.curlrc" -X PATCH -H 'Content-Type: application/json' \
-	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-two" \
-	-d '{"paused":true}' >/dev/null || fail "could not pause folder-two by hand"
+curl --config "$WORK/alpha.curlrc" -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/pause" \
+	-d '{"folder":"folder-two","paused":true}' >/dev/null || fail "could not pause folder-two by hand"
 window_wait "Settings" || fail "settings list missing before the schedule change"
-click_frac "Settings" 6 35
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "When to sync"
 sleep 2
 window_wait "When to sync" || { shot 43-no-when.png; fail "when-to-sync picker never appeared"; }
-click_frac "When to sync" 6 42
-sleep 1
-click_frac "When to sync" 71 87
+pick_row "When to sync" "During"
 sleep 2
 window_wait "Start time" || fail "from-entry never appeared"
 STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=2)).strftime("%H:%M"))')"
 ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=3)).strftime("%H:%M"))')"
-CROSS="$(python3 -c 'import datetime; n=datetime.datetime.now(); print("yes" if (n+datetime.timedelta(hours=3)).day != n.day or (n+datetime.timedelta(hours=2)).hour > n.hour and (n+datetime.timedelta(hours=2)).day == n.day and n.hour >= 21 else "no")')"
+CROSS="$(python3 -c 'import datetime; n=datetime.datetime.now(); print("yes" if (n+datetime.timedelta(hours=2)).day != n.day else "no")')"
 if [ "$CROSS" = "yes" ]; then
 	STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=3)).strftime("%H:%M"))')"
 	ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=2)).strftime("%H:%M"))')"
@@ -1235,28 +1226,20 @@ INNEREOF
 click_frac "Settings" 26 89
 sleep 2
 window_wait "Choose devices" || fail "roster did not return after settings"
-click_frac "Choose devices" 6 50
-sleep 1
-click_frac "Choose devices" 71 87
+pick_row "Choose devices" "See folder"
 sleep 3
 window_wait "Folder status" || fail "folder status did not open while paused"
 shot 44-folder-status-paused.png
 click_frac "Folder status" 26 89
 sleep 2
 window_wait "Choose devices" || fail "roster did not return"
-click_frac "Choose devices" 6 71
-sleep 1
-click_frac "Choose devices" 71 87
+pick_row "Choose devices" "Settings"
 sleep 2
 window_wait "Settings" || fail "settings did not reopen"
-click_frac "Settings" 6 35
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "When to sync"
 sleep 2
 window_wait "When to sync" || fail "when picker missing for anytime"
-click_frac "When to sync" 6 35
-sleep 1
-click_frac "When to sync" 71 87
+pick_row "When to sync" "Anytime"
 sleep 5
 curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-resumed.json"
 python3 - "$WORK/folders-resumed.json" <<'INNEREOF' || fail "resume did not spare the manual pause"
@@ -1271,9 +1254,7 @@ INNEREOF
 say "TEST wait until plugged in pauses on battery"
 echo 0 > "$POWER_FIXTURE/AC/online"
 window_wait "Settings" || fail "settings list missing for the power lane"
-click_frac "Settings" 6 42
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "Wait until"
 sleep 4
 curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | python3 -c '
 import json,sys
@@ -1284,9 +1265,7 @@ assert folders["folder-three"]["paused"] is True, "on-battery did not pause fold
 shot 45-power-paused.png
 echo 1 > "$POWER_FIXTURE/AC/online"
 window_wait "Settings" || fail "settings list did not return after power on"
-click_frac "Settings" 6 42
-sleep 1
-click_frac "Settings" 71 87
+pick_row "Settings" "Wait until"
 sleep 4
 curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | python3 -c '
 import json,sys
