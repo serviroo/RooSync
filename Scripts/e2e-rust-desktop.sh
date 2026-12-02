@@ -348,6 +348,180 @@ mkdir -p "$SYNCHOME"
 cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/"
 green "tls pinning"
 
+
+say "lane: window stays responsive while the engine stalls"
+STALL_PORT=18497
+cat > "$WORK/stallproxy.py" <<'PROXYEOF'
+import socket, sys, threading, os
+listen_port = int(sys.argv[1])
+target_port = int(sys.argv[2])
+flag = sys.argv[3]
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", listen_port))
+server.listen(16)
+def pipe(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try: a.close()
+        except OSError: pass
+        try: b.close()
+        except OSError: pass
+def handle(conn):
+    if os.path.exists(flag):
+        try:
+            conn.settimeout(60)
+            while os.path.exists(flag):
+                try:
+                    conn.recv(65536)
+                except socket.timeout:
+                    pass
+                except OSError:
+                    break
+        except OSError:
+            pass
+        finally_close = conn
+        try:
+            finally_close.close()
+        except OSError:
+            pass
+        return
+    try:
+        upstream = socket.create_connection(("127.0.0.1", target_port), timeout=5)
+    except OSError:
+        conn.close()
+        return
+    threading.Thread(target=pipe, args=(conn, upstream), daemon=True).start()
+    threading.Thread(target=pipe, args=(upstream, conn), daemon=True).start()
+while True:
+    conn, _ = server.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+PROXYEOF
+python3 "$WORK/stallproxy.py" "$STALL_PORT" "$ALPHA_GUI_PORT" "$WORK/stall-flag" >"$WORK/proxy.log" 2>&1 &
+PIDS+=($!)
+rm -rf "$SYNCHOME"
+mkdir -p "$SYNCHOME"
+cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/"
+sed -i "s/127\.0\.0\.1:$ALPHA_GUI_PORT/127.0.0.1:$STALL_PORT/" "$SYNCHOME/config.xml"
+
+DBUS_OUT="$(dbus-daemon --session --print-address=1 --print-pid=1 --fork 2>/dev/null || true)"
+DBUS_ADDR="$(printf '%s\n' "$DBUS_OUT" | head -1)"
+DBUS_PID="$(printf '%s\n' "$DBUS_OUT" | tail -1)"
+[ -n "$DBUS_ADDR" ] || fail "could not start a private dbus session"
+PIDS+=("$DBUS_PID")
+
+Xvfb -displayfd 3 -screen 0 1280x900x24 3>"$WORK/displaynum" >"$WORK/xvfb.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 1 20); do [ -s "$WORK/displaynum" ] && break; sleep 0.3; done
+[ -s "$WORK/displaynum" ] || fail "Xvfb did not report a display number"
+export DISPLAY=":$(tr -d '[:space:]' < "$WORK/displaynum")"
+export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
+echo "xvfb display: $DISPLAY"
+/usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
+PIDS+=($!)
+sleep 1
+
+cat > "$WORK/atspi-drive.py" <<'DRIVEEOF'
+import gi, time, sys
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+def noop(*args):
+    return True
+
+listener = Atspi.EventListener.new(noop)
+listener.register("object:state-changed")
+
+def find_app():
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if (app.get_name() or "") in ("Helium", "xdg-desktop-portal-gtk", "zenity"):
+            continue
+        for w in range(app.get_child_count()):
+            win = app.get_child_at_index(w)
+            if win.get_role_name() == "frame":
+                return app, win
+    return None, None
+
+def walk(node, depth=0):
+    yield node
+    try:
+        for c in range(node.get_child_count()):
+            yield from walk(node.get_child_at_index(c), depth + 1)
+    except Exception:
+        pass
+
+def all_text(win):
+    out = []
+    for acc in walk(win):
+        try:
+            name = acc.get_name()
+            if name:
+                out.append(name)
+        except Exception:
+            pass
+    return out
+
+mode = sys.argv[1]
+app, win = None, None
+deadline = time.time() + 30
+while time.time() < deadline:
+    app, win = find_app()
+    if win is not None:
+        break
+    time.sleep(0.5)
+if win is None:
+    print("DRIVER: window never appeared on the a11y bus")
+    sys.exit(1)
+
+if mode == "wait-responsive":
+    start = time.time()
+    texts = all_text(win)
+    elapsed = time.time() - start
+    print("DRIVER: tree query answered in %.2fs" % elapsed)
+    if elapsed > 1.0:
+        print("DRIVER: FAIL tree query too slow while engine stalled")
+        sys.exit(1)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        texts = all_text(win)
+        if any("Waiting for the sync engine" in t for t in texts):
+            print("DRIVER: waiting state visible")
+            sys.exit(0)
+        time.sleep(0.5)
+    print("DRIVER: FAIL waiting state never appeared: " + ";".join(texts[:12]))
+    sys.exit(1)
+DRIVEEOF
+
+"$ROOSYNC_BIN" >"$WORK/window.log" 2>&1 &
+WIN_PID=$!
+PIDS+=($!)
+sleep 4
+touch "$WORK/stall-flag"
+echo "stall engaged; waiting for the periodic refresh to hit the stalled engine"
+python3 "$WORK/atspi-drive.py" wait-responsive || { cp "$WORK/window.log" "$EVIDENCE/window-stall.log" 2>/dev/null; fail "window did not stay responsive or never showed the waiting state"; }
+CLOSE_START=$(date +%s%N)
+WNODE="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
+[ -n "$WNODE" ] || fail "could not find the RooSync window to close it"
+xdotool windowclose "$WNODE" 2>/dev/null || fail "xdotool could not send the close message"
+CLOSE_DEADLINE=$(( $(date +%s) + 5 ))
+while kill -0 "$WIN_PID" 2>/dev/null; do
+	[ "$(date +%s)" -ge "$CLOSE_DEADLINE" ] && fail "window did not close within 5s while the engine was stalled"
+	sleep 0.2
+done
+CLOSE_END=$(date +%s%N)
+echo "window closed in $(( (CLOSE_END - CLOSE_START) / 1000000 ))ms with the engine stalled"
+rm -f "$WORK/stall-flag"
+green "window responsive under a stalled engine"
+
 say "lane: invite parse validation"
 BAD_OUT="$("$ROOSYNC_BIN" invite extra-args 2>&1 || true)"
 "$ROOSYNC_BIN" help >/dev/null 2>&1 || fail "roosync help failed"

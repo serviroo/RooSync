@@ -707,7 +707,7 @@ impl eframe::App for RoosyncApp {
         self.drain_events();
         if self.waiting_since.is_none() && self.last_refresh_sent.elapsed() > std::time::Duration::from_secs(15) {
             self.last_refresh_sent = std::time::Instant::now();
-            let _ = self.tx.send(Command::Refresh);
+            self.send(Command::Refresh);
             if self.screen == Screen::Folders {
                 let _ = self.tx.send(Command::LoadFolderStatus);
             }
