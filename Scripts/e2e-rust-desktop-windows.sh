@@ -18,8 +18,10 @@ ps_win() {
 
 say "building the windows binary"
 (cd "$WORK/Desktop" && cargo zigbuild --release --target x86_64-pc-windows-gnu >/dev/null 2>&1) || die "windows build failed"
-EXE="$(ls -t "$BUILD_DIR"/x86_64-pc-windows-gnu/release/deps/roosync-*.exe 2>/dev/null | grep -v '\.d$' | head -1)"
+EXE="$(ls -t "$BUILD_DIR"/x86_64-pc-windows-gnu/release/roosync.exe "$BUILD_DIR"/x86_64-pc-windows-gnu/release/deps/roosync-*.exe 2>/dev/null | grep -v '\.d$' | head -1)"
 [ -n "$EXE" ] || die "no built exe found"
+ssh cs2-gen4 'powershell -NoProfile -Command "Get-Process roosync -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"' >/dev/null 2>&1
+sleep 1
 scp "$EXE" cs2-gen4:C:/lane/roosync.exe >/dev/null 2>&1 || die "could not deploy the app"
 
 say "deploying lane scripts"

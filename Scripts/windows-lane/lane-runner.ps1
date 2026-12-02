@@ -33,20 +33,47 @@ function waitgui($hdir, $port, $secs = 30) {
     return $false
 }
 function stopapp() {
+    Remove-Item C:\lane\app.pid -ErrorAction SilentlyContinue
     Get-Process roosync -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 600
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-Process roosync -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 400
+    }
 }
 function launchapp($hdir) {
     stopapp
     $env:STHOMEDIR = $hdir
-    Start-Process C:\lane\roosync.exe
+    $proc = Start-Process -PassThru -FilePath C:\lane\roosync.exe
+    Set-Content C:\lane\app.pid -Value $proc.Id
     Start-Sleep -Seconds 4
     if (-not (drv wait_window 15)) { return $false }
     return $true
 }
+function capture-state($tag) {
+    "STATE $tag :"
+    $procs = Get-CimInstance Win32_Process -Filter "Name='roosync.exe' or Name='roosync-engine.exe'" -ErrorAction SilentlyContinue
+    foreach ($pr in $procs) { "  proc $($pr.Name) pid=$($pr.ProcessId)" }
+    try {
+        $st = rest $ALPHA $APORT "system/status"
+        "  alpha engine: up myID=$($st.myID.Substring(0,7))"
+    } catch { "  alpha engine: DOWN" }
+    if (Test-Path C:\lane\alpha\syncthing.log) {
+        "  engine.log tail:"
+        Get-Content C:\lane\alpha\syncthing.log -Tail 3 -ErrorAction SilentlyContinue | ForEach-Object { "    $_" }
+    }
+    $dump = & C:\lane\uiadriver.exe dump 2>&1 | Select-Object -First 8
+    foreach ($line in $dump) { "  $line" }
+}
 
 "lane-runner starting"
 Get-Process roosync-engine,roosync -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# engines close their database before exiting; a new fixture must not race them
+$killDeadline = (Get-Date).AddSeconds(20)
+while ((Get-Date) -lt $killDeadline) {
+    if (-not (Get-Process roosync-engine -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+}
 Start-Sleep 1
 
 # ---------- fixture ----------
@@ -128,6 +155,7 @@ if (launchapp $FRESH) {
 try { rest $FRESH 18513 "system/shutdown" "POST" | Out-Null } catch {}
 Start-Sleep 2
 
+capture-state "after-fresh"
 "lane-runner checkpoint-1"
 # appended lanes — written into lane-runner.ps1 before the final marker
 
@@ -189,6 +217,7 @@ else {
         }
     }
 }
+capture-state "after-pairing"
 "lane-runner checkpoint-2"
 
 # ---------- lane: presence and rename ----------
@@ -221,6 +250,7 @@ if (launchapp $ALPHA) {
         }
     }
 } else { fail "presence" "window never appeared" }
+capture-state "after-presence"
 "lane-runner checkpoint-3"
 # ---------- lane: settings values, speeds, lan, schedule ----------
 if (launchapp $ALPHA) {
@@ -298,6 +328,7 @@ if (launchapp $ALPHA) {
         }
     }
 } else { fail "settings" "window never appeared" }
+capture-state "after-settings"
 "lane-runner checkpoint-4"
 
 # ---------- lane: login item ----------
@@ -322,6 +353,7 @@ if (launchapp $ALPHA) {
         }
     }
 } else { fail "login item" "window never appeared" }
+capture-state "after-loginitem"
 "lane-runner checkpoint-5"
 
 # ---------- lane: agent restarts a killed engine ----------

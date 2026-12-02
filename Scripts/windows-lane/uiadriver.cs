@@ -11,26 +11,60 @@ class UiaDriver {
     [DllImport("user32.dll")] static extern bool ShowWindow(System.IntPtr hwnd, int cmd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(System.IntPtr hwnd);
 
+    [DllImport("user32.dll")] static extern System.IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint attachTo, bool attachIt);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+
     static void Foreground(AutomationElement win) {
+        // SetForegroundWindow silently fails unless this process owns the foreground:
+        // the bridge process never does. AttachThreadInput to the foreground thread
+        // temporarily shares its input state, which makes the foreground call stick,
+        // so the first click reaches the control instead of only activating the window.
         try {
             var hwnd = new System.IntPtr(win.Current.NativeWindowHandle);
             ShowWindow(hwnd, 9);
+            var fg = GetForegroundWindow();
+            uint fgPid;
+            uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+            uint self = GetCurrentThreadId();
+            bool attached = false;
+            if (fgThread != 0 && fgThread != self) attached = AttachThreadInput(self, fgThread, true);
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
+            if (attached) AttachThreadInput(self, fgThread, false);
             Thread.Sleep(250);
         } catch { }
     }
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, int data, int extra);
     const uint MOUSEEVENTF_LEFTDOWN = 0x02, MOUSEEVENTF_LEFTUP = 0x04;
 
+    static int TargetPid() {
+        try {
+            if (System.IO.File.Exists("C:\\lane\\app.pid")) {
+                var text = System.IO.File.ReadAllText("C:\\lane\\app.pid").Trim();
+                int pid;
+                if (int.TryParse(text, out pid)) return pid;
+            }
+        } catch { }
+        return 0;
+    }
+
     static AutomationElement FindWindow(string titlePart) {
+        int pid = TargetPid();
         var root = AutomationElement.RootElement;
+        AutomationElement titleMatch = null;
         foreach (AutomationElement win in root.FindAll(TreeScope.Children, Condition.TrueCondition)) {
             try {
-                if (win.Current.Name.Contains(titlePart)) return win;
+                if (!win.Current.Name.Contains(titlePart)) continue;
+                if (pid != 0) {
+                    if (win.Current.ProcessId == pid) return win;
+                } else if (titleMatch == null) {
+                    titleMatch = win;
+                }
             } catch { }
         }
-        return null;
+        return titleMatch;
     }
 
     static IEnumerable<AutomationElement> Walk(AutomationElement el) {
