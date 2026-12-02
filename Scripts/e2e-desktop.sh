@@ -382,7 +382,7 @@ xdotool type --delay 30 "Bench Box"
 sleep 1
 keys "Rename a device" Return
 sleep 4
-NEWNAME="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+NEWNAME="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$NEVER_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
 [ "$NEWNAME" = "Bench Box" ] || fail "device rename did not land in the config (got: $NEWNAME)"
 window_wait "Choose devices" || fail "roster did not rebuild after the rename"
 shot 34-roster-after-rename.png
