@@ -202,6 +202,16 @@ echo "xvfb display: $DISPLAY"
 shot() { import -window root "$EVIDENCE/$1" 2>/dev/null || true; }
 
 PAIR_PID=""
+pick_row() {
+	local title=$1 text=$2
+	click_frac "$title" 30 40
+	sleep 1
+	xdotool type --delay 40 "$text"
+	sleep 1
+	click_frac "$title" 71 87
+	sleep 1
+}
+
 run_pair() {
 	env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="${PAIR_PATH:-${PAIR_FIXBIN:-$FIXBIN}:$HOST_HOME/.local/bin:/usr/bin:/bin}" DISPLAY="$DISPLAY" \
 		DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
@@ -1048,18 +1058,14 @@ run_pair
 sleep 3
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the presence lane"; }
 shot 30-presence-roster.png
-click_frac "Choose devices" 6 50
-sleep 1
-click_frac "Choose devices" 71 87
+pick_row "Choose devices" "See folder"
 sleep 3
 window_wait "Folder status" || { cat "$WORK/pair-out.log"; shot 31-no-folder-status.png; fail "folder status dialog never appeared"; }
 shot 31-folder-status.png
 click_frac "Folder status" 26 89
 sleep 2
 window_wait "Choose devices" || fail "roster did not return after the folder status dialog"
-click_frac "Choose devices" 6 57
-sleep 1
-click_frac "Choose devices" 71 87
+pick_row "Choose devices" "Rename a device"
 sleep 2
 window_wait "Rename a device" || { shot 32-no-rename-list.png; fail "rename device list never appeared"; }
 shot 32-rename-list.png
@@ -1085,9 +1091,7 @@ NEWNAME="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/
 [ "$NEWNAME" = "Bench Box" ] || fail "device rename did not land in the config (got: $NEWNAME)"
 window_wait "Choose devices" || fail "roster did not rebuild after the rename"
 shot 34-roster-after-rename.png
-click_frac "Choose devices" 6 64
-sleep 1
-click_frac "Choose devices" 71 87
+pick_row "Choose devices" "Name this computer"
 sleep 2
 window_wait "Name this computer" || { shot 35-no-namecomputer.png; fail "name-this-computer entry never appeared"; }
 shot 35-namecomputer-entry.png
@@ -1111,15 +1115,6 @@ mkdir -p "$POWER_FIXTURE/BAT0" "$POWER_FIXTURE/AC"
 echo Battery > "$POWER_FIXTURE/BAT0/type"
 echo Mains > "$POWER_FIXTURE/AC/type"
 echo 1 > "$POWER_FIXTURE/AC/online"
-pick_row() {
-	local title=$1 text=$2
-	click_frac "$title" 30 40
-	sleep 1
-	xdotool type --delay 40 "$text"
-	sleep 1
-	click_frac "$title" 71 87
-	sleep 1
-}
 PAIR_POWER_ROOT="$POWER_FIXTURE" run_pair
 sleep 3
 for _ in $(seq 1 10); do
