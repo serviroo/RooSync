@@ -983,7 +983,14 @@ assert options["natEnabled"] is False, "nat still on"
 print("LAN-only globals off")
 LANEOF
 BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
-echo "$BETA_NETS" | grep -q '!0.0.0.0/0' || fail "beta tailnet networks were not cut under LAN-only: $BETA_NETS"
+[ "$BETA_NETS" = '["!fd7a:115c:a1e0::/48", "fd7a:115c:a1e0::/128"]' ] && fail "impossible fixture state"
+python3 - "$BETA_NETS" <<'LANNETEOF' || fail "beta tailnet networks were not cut under LAN-only: $BETA_NETS"
+import json, sys
+nets = json.loads(sys.argv[1])
+assert nets[0] == "!fd7a:115c:a1e0::/48", f"tailnet deny must come first: {nets}"
+assert "0.0.0.0/0" not in [n.lstrip("!") for n in nets], f"internet still allowed: {nets}"
+print("LAN restriction shape correct")
+LANNETEOF
 DRV click "Toggle only sync on this network" || fail "could not turn LAN-only off"
 sleep 4
 BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
