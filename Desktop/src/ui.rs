@@ -63,6 +63,14 @@ enum SetupState {
 
 enum Modal {
     None,
+    Hours {
+        start: String,
+        end: String,
+    },
+    Speed {
+        upload: bool,
+        custom: String,
+    },
     Review {
         invite: roosync::invite::Invite,
         warning: String,
@@ -601,7 +609,7 @@ impl RoosyncApp {
 
     fn modal_screen(&mut self, ui: &mut egui::Ui) {
         let mut outcome: Option<String> = None;
-        match &self.modal {
+        match &mut self.modal {
             Modal::Review { invite, warning } => {
                 ui.label(egui::RichText::new("Connect with this device?").strong());
                 ui.add_space(8.0);
@@ -615,7 +623,7 @@ impl RoosyncApp {
                 ui.label("Only continue if you expected this exact invite. The other device still has to approve this one, and folders are shared explicitly.");
                 if !warning.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(warning).weak());
+                    ui.label(egui::RichText::new(warning.as_str()).weak());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -693,7 +701,74 @@ impl RoosyncApp {
                     ui.small("Enter a new name to save.");
                 }
             }
+            Modal::Hours { start, end } => {
+                ui.label(egui::RichText::new("When to sync").strong());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("From (24-hour, for example 23:00)");
+                    ui.add(egui::TextEdit::singleline(start).desired_width(60.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Until");
+                    ui.add(egui::TextEdit::singleline(end).desired_width(60.0));
+                });
+                ui.small("Start equal to end means all day. Windows may cross midnight.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        outcome = Some("save-hours".to_string());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = Some("cancel".to_string());
+                    }
+                });
+            }
+            Modal::Speed { upload, custom } => {
+                ui.label(egui::RichText::new(if *upload { "Upload speed" } else { "Download speed" }).strong());
+                ui.add_space(8.0);
+                for (label, value) in [("No limit", 0i64), ("Gentle, 1 MB/s", 1024), ("Balanced, 5 MB/s", 5120)] {
+                    if ui.button(label).clicked() {
+                        outcome = Some(format!("speed:{}:{}", upload, value));
+                    }
+                    ui.add_space(2.0);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Custom, KB/s");
+                    ui.add(egui::TextEdit::singleline(custom).desired_width(80.0));
+                    if ui.button("Set").clicked() {
+                        outcome = Some(format!("speed-custom:{}", upload));
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    outcome = Some("cancel".to_string());
+                }
+            }
             Modal::None => {}
+        }
+        if let Some(o) = outcome.clone() {
+            if let Some(rest) = o.strip_prefix("speed:") {
+                let mut parts = rest.split(':');
+                let upload = parts.next() == Some("true");
+                let value: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                self.modal = Modal::None;
+                self.set_speed(upload, value);
+                return;
+            }
+            if let Some(upload) = o.strip_prefix("speed-custom:") {
+                let is_upload = upload == "true";
+                if let Modal::Speed { custom, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                    match custom.trim().parse::<i64>() {
+                        Ok(v) if v >= 0 => self.set_speed(is_upload, v),
+                        _ => {
+                            self.status_line = "Enter a whole number of KB/s.".to_string();
+                            self.modal = Modal::Speed { upload: is_upload, custom };
+                        }
+                    }
+                }
+                return;
+            }
         }
         match outcome.as_deref() {
             Some("cancel") => self.modal = Modal::None,
@@ -740,6 +815,28 @@ impl RoosyncApp {
                                     self.open_choose_folders(canonical, display);
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            Some("save-hours") => {
+                if let Modal::Hours { start, end } = std::mem::replace(&mut self.modal, Modal::None) {
+                    let parsed_start = parse_hhmm(&start);
+                    let parsed_end = parse_hhmm(&end);
+                    match (parsed_start, parsed_end) {
+                        (Some(s), Some(e)) => {
+                            if let Ok(settings) = roosync::mutate_and_apply(|st| {
+                                st.window_start_minutes = s;
+                                st.window_end_minutes = e;
+                                st.schedule_enabled = true;
+                            }) {
+                                self.settings = settings;
+                                self.status_line = "Sync hours saved.".to_string();
+                            }
+                        }
+                        _ => {
+                            self.status_line = "Enter times as HH:MM, for example 23:00.".to_string();
+                            self.modal = Modal::Hours { start, end };
                         }
                     }
                 }
@@ -810,15 +907,31 @@ impl RoosyncApp {
             ui.label(egui::RichText::new(when).weak());
         });
         ui.horizontal(|ui| {
-            if ui.button(if self.settings.schedule_enabled { "Sync anytime" } else { "Sync during set hours" }).clicked() {
+            if ui.button(if self.settings.schedule_enabled { "Use anytime" } else { "Use set hours" }).clicked() {
                 let enabled = !self.settings.schedule_enabled;
-                if let Ok(settings) = roosync::settings::mutate_settings(|s| s.schedule_enabled = enabled) {
+                if let Ok(settings) = roosync::mutate_and_apply(|s| s.schedule_enabled = enabled) {
                     self.settings = settings;
-                    self.apply_policy_now();
                 }
+            }
+            if ui.button("Edit hours").clicked() {
+                self.modal = Modal::Hours {
+                    start: format!("{:02}:{:02}", self.settings.window_start_minutes / 60, self.settings.window_start_minutes % 60),
+                    end: format!("{:02}:{:02}", self.settings.window_end_minutes / 60, self.settings.window_end_minutes % 60),
+                };
             }
         });
         ui.add_space(8.0);
+        for upload in [true, false] {
+            let title = if upload { "Upload speed" } else { "Download speed" };
+            ui.horizontal(|ui| {
+                ui.label(title);
+                if ui.button("Change").clicked() {
+                    self.modal = Modal::Speed { upload, custom: String::new() };
+                }
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(4.0);
         if roosync::power::has_battery() {
             ui.horizontal(|ui| {
                 ui.label("Wait until plugged in");
@@ -881,4 +994,29 @@ impl RoosyncApp {
             let _ = roosync::policy::apply_power_policy(&client);
         }
     }
+
+    fn set_speed(&mut self, upload: bool, kbps: i64) {
+        if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
+            let key = if upload { "maxSendKbps" } else { "maxRecvKbps" };
+            let body = serde_json::json!({ key: kbps });
+            match client.do_request("PATCH", "/rest/config/options", Some(body.to_string().as_bytes())) {
+                Ok(_) => self.status_line = "Speed saved.".to_string(),
+                Err(e) => self.status_line = e,
+            }
+        }
+    }
+}
+
+fn parse_hhmm(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let (h, m) = trimmed.split_once(':')?;
+    if h.len() > 2 || m.len() != 2 {
+        return None;
+    }
+    let hour: i64 = h.parse().ok()?;
+    let minute: i64 = m.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
 }

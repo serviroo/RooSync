@@ -8,3 +8,11 @@ pub mod register;
 pub mod settings;
 pub mod syncconfig;
 pub mod tailscale;
+
+pub fn mutate_and_apply(mutate: impl FnOnce(&mut settings::PersistedSettings)) -> Result<settings::PersistedSettings, String> {
+    let updated = settings::mutate_settings(mutate)?;
+    if let Ok(client) = syncconfig::open_local_syncthing() {
+        let _ = policy::apply_power_policy(&client);
+    }
+    Ok(updated)
+}
