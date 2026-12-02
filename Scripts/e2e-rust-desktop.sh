@@ -1324,8 +1324,12 @@ say "lane: stock switch and start sync"
 if [ -n "$STOCK_SYNCTHING_BIN" ]; then
 ALPHA_PID="$(pgrep -f "serve --home=$ALPHA_HOME" | head -1)"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
-sleep 3
-pgrep -f "serve --home=$ALPHA_HOME" >/dev/null && fail "alpha engine did not stop for the stock lane"
+STOPPED=""
+for i in $(seq 1 20); do
+	pgrep -f "serve --home=$ALPHA_HOME" >/dev/null || { STOPPED=1; break; }
+	sleep 1
+done
+[ -n "$STOPPED" ] || fail "alpha engine did not stop for the stock lane"
 "$STOCK_SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser >"$WORK/stock.log" 2>&1 &
 STOCK_PID=$!
 PIDS+=($!)
@@ -1347,8 +1351,12 @@ kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
 echo "stock switch green"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
-sleep 3
-pgrep -f "serve --home=$ALPHA_HOME" >/dev/null && fail "engine did not stop for the start sync lane"
+STOPPED=""
+for i in $(seq 1 20); do
+	pgrep -f "serve --home=$ALPHA_HOME" >/dev/null || { STOPPED=1; break; }
+	sleep 1
+done
+[ -n "$STOPPED" ] || fail "engine did not stop for the start sync lane"
 launch_window
 DRV wait_text "Start sync" 15 || { DRV dump; fail "start sync state never appeared"; }
 DRV click "Start sync" || fail "could not click start sync"
