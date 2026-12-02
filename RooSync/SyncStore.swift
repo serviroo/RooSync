@@ -261,7 +261,11 @@ final class SyncStore: ObservableObject {
             if connectableDevices != refreshedConnectable { connectableDevices = refreshedConnectable }
             if statuses != refreshedStatuses { statuses = refreshedStatuses }
             if let refreshedConnected, connectedDeviceIDs != refreshedConnected { connectedDeviceIDs = refreshedConnected }
-            if let refreshedLastSeen, deviceLastSeen != refreshedLastSeen { deviceLastSeen = refreshedLastSeen }
+            if let refreshedLastSeen {
+                let connectedNow = refreshedConnected ?? connectedDeviceIDs
+                let offlineLastSeen = refreshedLastSeen.filter { !connectedNow.contains($0.key) }
+                if deviceLastSeen != offlineLastSeen { deviceLastSeen = offlineLastSeen }
+            }
             scheduleConflictScanIfNeeded(force: false)
             let refreshedPreferences = mergeNetworkPreferences(from: optionValues)
             if preferences != refreshedPreferences { preferences = refreshedPreferences }
