@@ -1121,12 +1121,12 @@ pick_row() {
 }
 PAIR_POWER_ROOT="$POWER_FIXTURE" run_pair
 sleep 3
-for _ in 1 2 3; do
-	if xdotool search --name "Choose folders" >/dev/null 2>&1; then
-		click_frac "Choose folders" 50 89
-		sleep 2
-	fi
+for _ in $(seq 1 10); do
+	xdotool search --name "Choose folders" >/dev/null 2>&1 || break
+	click_frac "Choose folders" 26 89
+	sleep 2
 done
+xdotool search --name "Choose folders" >/dev/null 2>&1 && fail "pending share prompts did not clear"
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the settings lane"; }
 pick_row "Choose devices" "Settings"
 sleep 2
