@@ -424,6 +424,8 @@ final class RooSyncUITests: XCTestCase {
         let folderIDs = ["roosync-e2e-blank-label-offer", "roosync-e2e-unlabeled-offer"]
         for folderID in folderIDs {
             let accept = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "accept-folder-\(folderID)-")).firstMatch
+            XCTAssertTrue(accept.waitForExistence(timeout: 15))
+            XCTAssertTrue(waitUntil(timeout: 15, poll: 0.5) { accept.exists && accept.isHittable }, "The Accept button never settled on screen.")
             accept.tap()
             XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
         }
