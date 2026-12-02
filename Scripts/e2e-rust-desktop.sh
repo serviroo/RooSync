@@ -265,6 +265,14 @@ def main():
     if win is None:
         print("DRIVER: no window")
         sys.exit(1)
+    if cmd == "click_prefix":
+        needle = sys.argv[2]
+        for role, wname, acc in widgets(win):
+            if wname.startswith(needle) and ("button" in role or "check" in role):
+                if click_acc(acc):
+                    sys.exit(0)
+        print("DRIVER: nothing clickable starting with", repr(needle))
+        sys.exit(1)
     if cmd == "click":
         name = sys.argv[2]
         acc = find_widget(win, name, roles=["button", "check"])
@@ -317,6 +325,28 @@ def main():
         if xids:
             subprocess.run(["xdotool", "windowfocus", xids[0]], capture_output=True)
         time.sleep(0.4)
+        xdotool("type", "--delay", "25", "--clearmodifiers", text)
+        time.sleep(0.3)
+        sys.exit(0)
+    if cmd == "replace_into":
+        label = sys.argv[2]
+        text = sys.argv[3]
+        acc = find_widget(win, label, roles=["entry", "text"])
+        if acc is None:
+            print("DRIVER: no entry named", repr(label))
+            sys.exit(1)
+        try:
+            comp = acc.get_component_iface()
+            if comp is not None:
+                comp.grab_focus()
+        except Exception:
+            pass
+        xids = subprocess.run(["xdotool", "search", "--name", "RooSync"], capture_output=True, text=True).stdout.split()
+        if xids:
+            subprocess.run(["xdotool", "windowfocus", xids[0]], capture_output=True)
+        time.sleep(0.4)
+        xdotool("key", "ctrl+a")
+        time.sleep(0.2)
         xdotool("type", "--delay", "25", "--clearmodifiers", text)
         time.sleep(0.3)
         sys.exit(0)
@@ -762,7 +792,7 @@ echo "beta id: $BETA_ID"
 start_ui_stack
 launch_window
 DRV wait_text "e2e-beta" 20 || fail "tailnet peer e2e-beta never appeared in the roster"
-DRV click "Connect" || fail "could not click Connect for the peer"
+DRV click "Connect e2e-beta" || fail "could not click Connect for the peer"
 DRV wait_text "Connect with this device?" 20 || fail "review screen never appeared"
 DRV assert_text "[fd7a:115c:a1e0::99]:22000" || { DRV dump; fail "review does not show the exact tailnet endpoint"; }
 DRV click "Connect" || fail "could not confirm the review"
@@ -796,7 +826,7 @@ curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Con
 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
 	-d '{"id":"recv-enc","label":"recv-enc","path":"'"$WORK"'/data-recv","type":"receiveencrypted","devices":[]}' >/dev/null || fail "could not seed the receiveencrypted fixture folder"
 sleep 2
-DRV click "Choose folders" || fail "could not open the folder list from the roster"
+DRV click_prefix "Choose folders for" || fail "could not open the folder list from the roster"
 DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen"
 DRV toggle_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
 DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
@@ -830,7 +860,7 @@ echo "restoring beta trust for the plaintext membership flow"
 curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" -d '{"untrusted":false}' >/dev/null || fail "could not restore beta trust"
 sleep 1
-DRV click "Choose folders" || fail "could not reopen the folder list for the plaintext share"
+DRV click_prefix "Choose folders for" || fail "could not reopen the folder list for the plaintext share"
 DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen for plaintext"
 DRV toggle_row "team/notes-one — $WORK/data-one [team/notes-one]" || fail "could not check the slash folder row"
 DRV toggle_row "folder-two — $WORK/data-two [folder-two]" || fail "could not check folder-two"
@@ -858,6 +888,262 @@ SHAREASSERTEOF
 kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
 green "pairing and folder sharing"
+fi
+
+
+if want_lane "presence rename and folder status"; then
+say "lane: presence rename and folder status"
+NEVER_HOME="$WORK/neverhome"
+mkdir -p "$NEVER_HOME"
+"$SYNCTHING_BIN" generate --home="$NEVER_HOME" >/dev/null 2>&1
+NEVER_ID="$("$SYNCTHING_BIN" device-id --home="$NEVER_HOME" 2>/dev/null | tr -d '[:space:]')"
+[ -n "$NEVER_ID" ] || fail "could not mint a device id for the never-connected fixture"
+ALPHA_ID_PAIR="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$BETA_GUI_PORT/rest/config/devices" \
+	-d "{\"deviceID\":\"$ALPHA_ID_PAIR\",\"name\":\"alpha\",\"addresses\":[\"dynamic\"]}" >/dev/null || fail "could not seed alpha into beta config for the connection"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices" \
+	-d "{\"deviceID\":\"$NEVER_ID\",\"name\":\"Never Box\",\"addresses\":[\"tcp://[::1]:1\"]}" >/dev/null || fail "could not seed the never-connected device"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" \
+	-d "{\"devices\":[{\"deviceID\":\"$NEVER_ID\"}]}" >/dev/null || fail "could not share folder-three with the never-connected device"
+mkdir -p "$WORK/data-never"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+	-d "{\"id\":\"never-folder\",\"label\":\"never-folder\",\"path\":\"$WORK/data-never\",\"devices\":[{\"deviceID\":\"$NEVER_ID\"}]}" >/dev/null || fail "could not seed the never-only folder"
+sleep 2
+start_ui_stack
+launch_window
+DRV wait_text "Never Box" 20 || { DRV dump; fail "never-connected device missing from the roster"; }
+DRV wait_text "Never connected" 15 || { DRV dump; fail "never-connected presence missing"; }
+DRV wait_text "Connected" 20 || { DRV dump; fail "beta never showed as connected"; }
+DRV click "Folders" || fail "could not open the folders tab"
+DRV wait_text "Waiting for Never Box" 20 || { DRV dump; fail "folder status never showed waiting for the offline peer"; }
+DRV click "Devices" || fail "could not return to the devices tab"
+DRV click_prefix "Rename Never Box" || DRV click "Rename Never Box" || { DRV dump; fail "no rename button for the never-connected device"; }
+DRV wait_text "Rename this device" 10 || fail "rename modal never appeared"
+DRV replace_into "Device name" "Bench Box" || fail "could not type the new device name"
+DRV click "Save" || fail "could not save the rename"
+sleep 3
+NEWNAME="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$NEVER_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+[ "$NEWNAME" = "Bench Box" ] || fail "device rename did not land in the config (got: $NEWNAME)"
+DRV wait_text "Bench Box" 10 || fail "roster did not show the renamed device"
+DRV click "Settings" || fail "could not open settings"
+DRV wait_text "This computer" 10 || fail "settings tab never opened"
+DRV click "Change this computer's name" || fail "could not open the computer-name modal"
+DRV wait_text "Rename this device" 10 || fail "computer-name modal never appeared"
+DRV replace_into "Device name" "Alpha Renamed" || fail "could not type the computer name"
+DRV click "Save" || fail "could not save the computer name"
+sleep 3
+ALPHA_ID="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+SELFNAME="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$ALPHA_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+[ "$SELFNAME" = "Alpha Renamed" ] || fail "computer rename did not land in the config (got: $SELFNAME)"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "presence rename and folder status"
+fi
+
+if want_lane "settings values speeds lan schedule power"; then
+say "lane: settings values speeds lan schedule power"
+POWER_FIXTURE="$WORK/power-fixture"
+mkdir -p "$POWER_FIXTURE/BAT0" "$POWER_FIXTURE/AC"
+echo Battery > "$POWER_FIXTURE/BAT0/type"
+echo Mains > "$POWER_FIXTURE/AC/type"
+echo 1 > "$POWER_FIXTURE/AC/online"
+start_ui_stack
+ROOSYNC_POWER_ROOT="$POWER_FIXTURE" launch_window
+DRV wait_window 2>/dev/null || true
+DRV click "Settings" || fail "could not open settings for the speed lane"
+DRV wait_text "Upload speed" 12 || { DRV dump; fail "settings tab never opened"; }
+DRV click "Change upload speed" || fail "could not open the upload speed modal"
+DRV wait_text "Gentle" 8 || fail "speed presets never appeared"
+DRV click "Gentle, 1 MB/s" || fail "could not pick Gentle"
+sleep 3
+SENDKBPS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
+[ "$SENDKBPS" = "1024" ] || fail "upload Gentle did not set maxSendKbps=1024 (got $SENDKBPS)"
+DRV wait_text "Gentle, 1 MB/s" 8 || { DRV dump; fail "settings row does not show Gentle after reopening"; }
+DRV click "Change upload speed" || fail "could not reopen the upload speed modal"
+DRV replace_into "Custom speed in KB/s" "2048" || fail "could not type the custom speed"
+DRV click "Set" || fail "could not apply the custom speed"
+sleep 3
+SENDKBPS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
+[ "$SENDKBPS" = "2048" ] || fail "custom upload did not set maxSendKbps=2048 (got $SENDKBPS)"
+echo "speeds green"
+ORIG_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
+DRV click "Toggle only sync on this network" || fail "could not turn LAN-only on"
+sleep 4
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" > "$WORK/options-lan.json"
+python3 - "$WORK/options-lan.json" <<'LANEOF' || fail "LAN-only did not turn off global discovery, relays and NAT"
+import json, sys
+options = json.load(open(sys.argv[1]))
+assert options["globalAnnounceEnabled"] is False, "global still on"
+assert options["relaysEnabled"] is False, "relays still on"
+assert options["natEnabled"] is False, "nat still on"
+print("LAN-only globals off")
+LANEOF
+BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
+echo "$BETA_NETS" | grep -q '!0.0.0.0/0' || fail "beta tailnet networks were not cut under LAN-only: $BETA_NETS"
+DRV click "Toggle only sync on this network" || fail "could not turn LAN-only off"
+sleep 4
+BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
+[ "$BETA_NETS" = "$ORIG_NETS" ] || fail "beta networks were not restored exactly after LAN-only off (was $ORIG_NETS, now $BETA_NETS)"
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c '
+import json,sys
+options = json.load(sys.stdin)
+assert options["globalAnnounceEnabled"] is True, "global not restored"
+assert options["relaysEnabled"] is True, "relays not restored"
+assert options["natEnabled"] is True, "nat not restored"
+' || fail "LAN-only off did not restore the globals"
+echo "lan restrict and restore green"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/pause" \
+	-d '{"folder":"folder-two","paused":true}' >/dev/null || fail "could not pause folder-two by hand"
+DRV click "Edit hours" || fail "could not open the hours modal"
+DRV wait_text "Until" 8 || fail "hours modal never appeared"
+STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=2)).strftime("%H:%M"))')"
+ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=3)).strftime("%H:%M"))')"
+CROSS="$(python3 -c 'import datetime; n=datetime.datetime.now(); print("yes" if (n+datetime.timedelta(hours=2)).day != n.day else "no")')"
+if [ "$CROSS" = "yes" ]; then
+	STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=3)).strftime("%H:%M"))')"
+	ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=2)).strftime("%H:%M"))')"
+fi
+DRV replace_into "From, 24-hour, for example 23:00" "$STARTHOUR" || fail "could not type the start hour"
+DRV replace_into "Until" "$ENDHOUR" || fail "could not type the end hour"
+DRV click "Save" || fail "could not save the hours"
+sleep 6
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-scheduled.json"
+python3 - "$WORK/folders-scheduled.json" <<'SCHEOF' || fail "schedule did not pause the folders"
+import json, sys
+folders = {f["id"]: f for f in json.load(open(sys.argv[1]))}
+for fid in ("team/notes-one", "folder-three"):
+    assert folders[fid]["paused"] is True, f"{fid} not paused inside the excluded window"
+assert folders["folder-two"]["paused"] is True
+print("schedule pause green")
+SCHEOF
+DRV click "Change when to sync" || fail "could not switch back to anytime"
+sleep 6
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-resumed.json"
+python3 - "$WORK/folders-resumed.json" <<'RESEOF' || fail "resume did not spare the manual pause"
+import json, sys
+folders = {f["id"]: f for f in json.load(open(sys.argv[1]))}
+assert folders["team/notes-one"]["paused"] is False, "team/notes-one did not resume"
+assert folders["folder-three"]["paused"] is False, "folder-three did not resume"
+assert folders["folder-two"]["paused"] is True, "manual pause on folder-two was lifted"
+print("schedule resume spares manual green")
+RESEOF
+echo 0 > "$POWER_FIXTURE/AC/online"
+DRV click "Toggle wait until plugged in" || fail "could not turn on wait-until-plugged-in"
+sleep 5
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | python3 -c '
+import json,sys
+folders = {f["id"]: f for f in json.load(sys.stdin)}
+assert folders["team/notes-one"]["paused"] is True, "on-battery did not pause team/notes-one"
+' || fail "wait-until-plugged-in did not pause folders while on battery"
+echo 1 > "$POWER_FIXTURE/AC/online"
+DRV click "Toggle wait until plugged in" || fail "could not turn off wait-until-plugged-in"
+sleep 5
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | python3 -c '
+import json,sys
+folders = {f["id"]: f for f in json.load(sys.stdin)}
+assert folders["team/notes-one"]["paused"] is False, "plugged-in did not resume team/notes-one"
+' || fail "turning off wait-until-plugged-in did not resume the folders"
+echo "plugged-in green"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "settings values speeds lan schedule power"
+fi
+
+
+if want_lane "login item on and off"; then
+say "lane: login item on and off"
+start_ui_stack
+launch_window
+DRV click "Settings" || fail "could not open settings for the login item lane"
+DRV wait_text "Start at sign-in" 12 || { DRV dump; fail "settings tab never opened for the login item lane"; }
+DRV click "Toggle start at sign-in" || fail "could not turn the login item on"
+sleep 3
+[ -f "$XDG_CONFIG_HOME/systemd/user/roosync-agent.service" ] || fail "login item unit file missing after turn on"
+grep -q "roosync-agent.service" "$WORK/systemctl-calls" 2>/dev/null || grep -q "enable" "$WORK/systemctl-calls" 2>/dev/null || fail "systemctl never enabled the agent unit"
+DRV wait_text "On" 5 >/dev/null 2>&1 || true
+DRV click "Toggle start at sign-in" || fail "could not turn the login item off"
+sleep 3
+grep -q "disable" "$WORK/systemctl-calls" 2>/dev/null || fail "systemctl never disabled the agent unit"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "login item on and off"
+fi
+
+if want_lane "tailscale sign-in and install"; then
+say "lane: tailscale sign-in and install"
+printf 'NeedsLogin\n' > "$WORK/ts-state"
+rm -f "$WORK/opened-urls"
+start_ui_stack
+launch_window
+DRV wait_text "Sign in to Tailscale" 15 || { DRV dump; fail "sign-in state never appeared"; }
+DRV click "Sign in to Tailscale" || fail "could not click sign in"
+sleep 4
+grep -q "login.tailscale.com" "$WORK/opened-urls" 2>/dev/null || fail "sign-in never opened the auth URL"
+printf 'Running\n' > "$WORK/ts-state"
+DRV wait_text "e2e-beta" 20 || { DRV dump; fail "roster did not rebuild after the flip to Running"; }
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+echo "sign-in green"
+rm -f "$WORK/opened-urls"
+PATH="/usr/local/bin:/usr/bin:/bin" launch_window
+DRV wait_text "Install Tailscale" 15 || { DRV dump; fail "install state never appeared without tailscale"; }
+DRV click "Install Tailscale" || fail "could not click install"
+sleep 3
+grep -q "tailscale.com/download" "$WORK/opened-urls" 2>/dev/null || fail "install never opened the download page"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "tailscale sign-in and install"
+fi
+
+if want_lane "stock switch and start sync"; then
+say "lane: stock switch and start sync"
+[ -n "$STOCK_SYNCTHING_BIN" ] || { skip_lane "stock switch and start sync (no stock syncthing on this host)"; }
+if [ -n "$STOCK_SYNCTHING_BIN" ]; then
+ALPHA_PID="$(pgrep -f "serve --home=$ALPHA_HOME" | head -1)"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
+sleep 3
+pgrep -f "serve --home=$ALPHA_HOME" >/dev/null && fail "alpha engine did not stop for the stock lane"
+"$STOCK_SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser >"$WORK/stock.log" 2>&1 &
+STOCK_PID=$!
+PIDS+=($!)
+wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || fail "stock engine never came up"
+start_ui_stack
+launch_window
+DRV wait_text "Switch this profile to RooSync" 20 || { DRV dump; fail "stock state never appeared"; }
+DRV click "Switch this profile to RooSync" || fail "could not click the stock switch"
+sleep 6
+for _ in $(seq 1 30); do
+	curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/ping" 2>/dev/null && break
+	curl -sS --max-time 2 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID && break
+	sleep 1
+done
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID || fail "engine never came back after the stock switch"
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | grep -q "folder-three" || fail "config did not survive the stock switch"
+DRV wait_text "e2e-beta" 20 || { DRV dump; fail "roster did not rebuild after the stock switch"; }
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+echo "stock switch green"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
+sleep 3
+pgrep -f "serve --home=$ALPHA_HOME" >/dev/null && fail "engine did not stop for the start sync lane"
+launch_window
+DRV wait_text "Start sync" 15 || { DRV dump; fail "start sync state never appeared"; }
+DRV click "Start sync" || fail "could not click start sync"
+for _ in $(seq 1 30); do
+	curl -sS --max-time 2 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID && break
+	sleep 1
+done
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID || fail "start sync never brought the engine up"
+DRV wait_text "e2e-beta" 20 || { DRV dump; fail "roster did not rebuild after start sync"; }
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "stock switch and start sync"
+fi
 fi
 
 say "rust desktop e2e core lanes green"

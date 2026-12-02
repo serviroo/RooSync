@@ -802,11 +802,15 @@ impl RoosyncApp {
                         ui.label(egui::RichText::new(&row.name).size(13.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(egui::RichText::new(&row.presence).size(13.0).weak());
-                            if ui.small_button("Rename").clicked() {
+                            let rename_button = ui.small_button("Rename");
+                            access_label(ui.ctx(), rename_button.id, &format!("Rename {}", row.name));
+                            if rename_button.clicked() {
                                 self.rename_buffer = row.name.clone();
                                 self.modal = Modal::Rename { canonical: row.id.clone(), original: row.name.clone() };
                             }
-                            if ui.small_button("Choose folders").clicked() {
+                            let folders_button = ui.small_button("Choose folders");
+                            access_label(ui.ctx(), folders_button.id, &format!("Choose folders for {}", row.name));
+                            if folders_button.clicked() {
                                 actions.push(Command::LoadFolderRows { canonical: row.id.clone(), display: row.name.clone() });
                             }
                         });
@@ -827,8 +831,12 @@ impl RoosyncApp {
                             ui.label(egui::RichText::new("offline").size(13.0).weak());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !already && ui.small_button("Connect").clicked() {
-                                actions.push(Command::ResolvePeer(name.clone()));
+                            if !already {
+                                let connect_button = ui.small_button("Connect");
+                                access_label(ui.ctx(), connect_button.id, &format!("Connect {}", name));
+                                if connect_button.clicked() {
+                                    actions.push(Command::ResolvePeer(name.clone()));
+                                }
                             }
                         });
                     });
@@ -847,7 +855,9 @@ impl RoosyncApp {
             for (id, name) in unshared {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(&name).size(13.0));
-                    if ui.small_button("Choose folders").clicked() {
+                    let unshared_button = ui.small_button("Choose folders");
+                    access_label(ui.ctx(), unshared_button.id, &format!("Choose folders for {}", name));
+                    if unshared_button.clicked() {
                         actions.push(Command::LoadFolderRows { canonical: id.clone(), display: name.clone() });
                     }
                 });
@@ -921,7 +931,9 @@ impl RoosyncApp {
         ui.horizontal(|ui| {
             ui.label("When to sync");
             ui.label(egui::RichText::new(when).weak());
-            if ui.small_button("Change").clicked() {
+            let when_change = ui.small_button("Change");
+            access_label(ui.ctx(), when_change.id, "Change when to sync");
+            if when_change.clicked() {
                 if self.state.settings.schedule_enabled {
                     actions.push(Command::ToggleSchedule(false));
                 } else {
@@ -941,7 +953,9 @@ impl RoosyncApp {
                 ui.label("Wait until plugged in");
                 let on = self.state.settings.wait_for_power;
                 ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-                if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+                let power_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
+                access_label(ui.ctx(), power_toggle.id, "Toggle wait until plugged in");
+                if power_toggle.clicked() {
                     actions.push(Command::TogglePower(!on));
                 }
             });
@@ -962,7 +976,10 @@ impl RoosyncApp {
             ui.horizontal(|ui| {
                 ui.label(title);
                 ui.label(egui::RichText::new(current).weak());
-                if ui.small_button("Change").clicked() {
+                let speed_change = ui.small_button("Change");
+                let speed_label = if upload { "Change upload speed" } else { "Change download speed" };
+                access_label(ui.ctx(), speed_change.id, speed_label);
+                if speed_change.clicked() {
                     self.modal = Modal::Speed { upload, custom: String::new() };
                 }
             });
@@ -973,7 +990,9 @@ impl RoosyncApp {
             ui.label("Find devices on this network");
             let on = self.state.local_announce;
             ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-            if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+            let local_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
+            access_label(ui.ctx(), local_toggle.id, "Toggle find devices on this network");
+            if local_toggle.clicked() {
                 actions.push(Command::ToggleLocalAnnounce(!on));
             }
         });
@@ -982,7 +1001,9 @@ impl RoosyncApp {
             ui.label("Use relays when a direct link fails");
             let on = self.state.relays;
             ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-            if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+            let relay_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
+            access_label(ui.ctx(), relay_toggle.id, "Toggle use relays");
+            if relay_toggle.clicked() {
                 actions.push(Command::ToggleRelays(!on));
             }
         });
@@ -991,7 +1012,9 @@ impl RoosyncApp {
             ui.label("Only sync on this network");
             let on = self.state.settings.lan_only;
             ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-            if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+            let lan_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
+            access_label(ui.ctx(), lan_toggle.id, "Toggle only sync on this network");
+            if lan_toggle.clicked() {
                 actions.push(Command::ToggleLan(!on));
             }
         });
@@ -1000,7 +1023,9 @@ impl RoosyncApp {
         ui.horizontal(|ui| {
             ui.label("This computer's name");
             ui.label(egui::RichText::new(&self.state.my_name).weak());
-            if ui.small_button("Change").clicked() {
+            let name_change = ui.small_button("Change");
+            access_label(ui.ctx(), name_change.id, "Change this computer's name");
+            if name_change.clicked() {
                 self.rename_buffer = self.state.my_name.clone();
                 self.modal = Modal::RenameSelf { original: self.state.my_name.clone() };
             }
@@ -1010,7 +1035,9 @@ impl RoosyncApp {
             ui.label("Start at sign-in");
             let registered = self.state.agent_registered;
             ui.label(egui::RichText::new(if registered { "On" } else { "Off" }).weak());
-            if ui.small_button(if registered { "Turn off" } else { "Turn on" }).clicked() {
+            let register_toggle = ui.small_button(if registered { "Turn off" } else { "Turn on" });
+            access_label(ui.ctx(), register_toggle.id, "Toggle start at sign-in");
+            if register_toggle.clicked() {
                 actions.push(Command::ToggleRegister(!registered));
             }
         });

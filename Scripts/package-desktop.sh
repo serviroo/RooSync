@@ -44,15 +44,24 @@ collect_notices_for() {
 		fi
 	done
 	if [[ -z "$golicense" ]]; then
-		printf 'no LICENSE found in the Go toolchain at %s; cannot redistribute Go binaries without it\n' "$goroot" >&2
+		printf 'no LICENSE found in the Go toolchain at %s; cannot redistribute the engine without it\n' "$goroot" >&2
 		return 1
 	fi
 	cp "$golicense" "$dest/Go-LICENSE"
-	local listfile="$WORK/modules-$os-$arch.txt"
-	(cd "$ROOT/Desktop" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' .) | sort -u > "$listfile"
-	local status=${PIPESTATUS[0]}
-	if [[ $status -ne 0 ]]; then
-		printf 'go list failed for %s-%s\n' "$os" "$arch" >&2
+	local listfile="$WORK/crates-$os-$arch.txt"
+	(cd "$ROOT/Desktop" && cargo metadata --format-version 1 --locked 2>/dev/null) | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for pkg in data["packages"]:
+    if pkg["name"] == "roosync":
+        continue
+    print("{}|{}|{}".format(pkg["name"], pkg["version"], pkg["manifest_path"]))
+' | sort -u > "$listfile"
+	if [[ ! -s "$listfile" ]]; then
+		printf 'cargo metadata produced no dependency list for %s-%s\n' "$os" "$arch" >&2
 		return 1
 	fi
 	local line path version dir name lic copied missing=0
@@ -60,17 +69,15 @@ collect_notices_for() {
 		[[ -n "$line" ]] || continue
 		path="${line%%|*}"
 		dir="${line##*|}"
-		case $path in
-			github.com/rooindustries/roosync/*) continue ;;
-		esac
+		dir="$(dirname "$dir")"
 		[[ -n "$dir" && -d "$dir" ]] || {
-			printf 'no module directory for %s (%s-%s)\n' "$path" "$os" "$arch" >&2
+			printf 'no crate directory for %s (%s-%s)\n' "$path" "$os" "$arch" >&2
 			missing=1
 			continue
 		}
 		name="${path//\//_}"
 		copied=0
-		for lic in "$dir"/LICENSE* "$dir"/COPYING* "$dir"/NOTICE*; do
+		for lic in "$dir"/LICENSE* "$dir"/COPYING* "$dir"/NOTICE* "$dir"/license*; do
 			[[ -f "$lic" ]] || continue
 			mkdir -p "$dest/$name"
 			cp "$lic" "$dest/$name/"
@@ -87,6 +94,18 @@ collect_notices_for() {
 	fi
 }
 
+rust_target_for() {
+	case "$1/$2" in
+		linux/amd64) printf 'x86_64-unknown-linux-gnu' ;;
+		linux/arm64) printf 'aarch64-unknown-linux-gnu' ;;
+		windows/amd64) printf 'x86_64-pc-windows-gnu' ;;
+		windows/arm64) printf 'aarch64-pc-windows-gnullvm' ;;
+		darwin/amd64) printf 'x86_64-apple-darwin' ;;
+		darwin/arm64) printf 'aarch64-apple-darwin' ;;
+		*) return 1 ;;
+	esac
+}
+
 cd "$ROOT/Desktop"
 
 for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
@@ -96,15 +115,16 @@ for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
 	mkdir -p "$stage_dir"
 	suffix=""
 	[[ $os == windows ]] && suffix=".exe"
-	build_flags=()
-	[[ $os == windows ]] && build_flags=(-ldflags=-H=windowsgui)
-	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath "${build_flags[@]}" -o "$stage_dir/roosync-pair$suffix" .
+	rls_target="$(rust_target_for "$os" "$arch")"
+	rustup target add "$rls_target" >/dev/null 2>&1 || true
+	(cd "$ROOT/Desktop" && cargo zigbuild --release --target "$rls_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$rls_target" >&2; exit 1; }
+	cp "$ROOT/Desktop/target/$rls_target/release/roosync$suffix" "$stage_dir/roosync$suffix"
 	"$ROOT/Scripts/build-desktop-engine.sh" "$stage_dir/roosync-engine$suffix" "$os" "$arch"
 	collect_notices_for "$os" "$arch" "$stage_dir/third-party-notices"
 	if [[ $os == windows ]]; then
-		(cd "$stage_dir" && zip -q -r "$OUT_DIR/roosync-pair-windows-$arch.zip" .)
+		(cd "$stage_dir" && zip -q -r "$OUT_DIR/roosync-windows-$arch.zip" .)
 	else
-		(cd "$stage_dir" && tar czf "$OUT_DIR/roosync-pair-$os-$arch.tar.gz" .)
+		(cd "$stage_dir" && tar czf "$OUT_DIR/roosync-$os-$arch.tar.gz" .)
 	fi
 	printf 'built %s-%s archive\n' "$os" "$arch"
 done
@@ -112,20 +132,22 @@ done
 if [[ "$(uname -s)" == Darwin ]]; then
 	for arch in amd64 arm64; do
 		helper="$WORK/helper-darwin-$arch"
-		CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -o "$helper" .
+		rls_target="$(rust_target_for darwin "$arch")"
+		(cd "$ROOT/Desktop" && cargo zigbuild --release --target "$rls_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$rls_target" >&2; exit 1; }
+		cp "$ROOT/Desktop/target/$rls_target/release/roosync" "$helper"
 		applet="$WORK/RooSync Pair.app"
 		rm -rf "$applet"
 		osacompile -o "$applet" <<'APPLESCRIPT'
 on run
-	set helper to POSIX path of (path to resource "roosync-pair")
+	set helper to POSIX path of (path to resource "roosync")
 	do shell script quoted form of helper
 end run
 on open location inviteURL
-	set helper to POSIX path of (path to resource "roosync-pair")
+	set helper to POSIX path of (path to resource "roosync")
 	do shell script quoted form of helper & " open " & quoted form of inviteURL
 end open location
 APPLESCRIPT
-		cp "$helper" "$applet/Contents/Resources/roosync-pair"
+		cp "$helper" "$applet/Contents/Resources/roosync"
 		chmod +x "$applet/Contents/Resources/roosync-pair"
 		"$ROOT/Scripts/build-desktop-engine.sh" "$WORK/engine-darwin-$arch" darwin "$arch"
 		cp "$WORK/engine-darwin-$arch" "$applet/Contents/Resources/roosync-engine"
@@ -139,7 +161,7 @@ APPLESCRIPT
 		/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string roosync" "$applet/Contents/Info.plist"
 		collect_notices_for darwin "$arch" "$applet/Contents/Resources/third-party-notices"
 		codesign --force --deep --sign - "$applet" >/dev/null
-		zip_out="$OUT_DIR/roosync-pair-darwin-$arch.zip"
+		zip_out="$OUT_DIR/roosync-darwin-$arch.zip"
 		ditto -c -k --keepParent "$applet" "$zip_out"
 		printf 'built darwin-%s app archive\n' "$arch"
 	done
