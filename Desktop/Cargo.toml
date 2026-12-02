@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"], optional = true }
+zbus = { version = "4", default-features = false, features = ["blocking"], optional = true }
 
 
 sha2 = "0.10"
@@ -33,4 +34,4 @@ fd-lock = "4"
 [features]
 
 default = ["ui"]
-ui = ["eframe", "rfd"]
+ui = ["eframe", "rfd", "zbus"]

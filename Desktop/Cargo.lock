@@ -2717,6 +2717,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "zbus 4.4.0",
 ]
 
 [[package]]

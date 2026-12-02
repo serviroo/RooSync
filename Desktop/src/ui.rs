@@ -2,6 +2,35 @@ use eframe::egui;
 use std::collections::HashMap;
 use std::sync::mpsc;
 
+#[cfg(all(target_os = "linux", feature = "ui"))]
+fn portal_color_scheme() -> Option<egui::Theme> {
+    let connection = zbus::blocking::Connection::session().ok()?;
+    let proxy = zbus::blocking::Proxy::new(
+        &connection,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+    )
+    .ok()?;
+    let reply: zbus::zvariant::OwnedValue = proxy
+        .call(
+            "Read",
+            &("org.freedesktop.appearance", "color-scheme"),
+        )
+        .ok()?;
+    let scheme: u32 = reply.try_into().ok()?;
+    match scheme {
+        1 => Some(egui::Theme::Dark),
+        2 => Some(egui::Theme::Light),
+        _ => None,
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "ui")))]
+fn portal_color_scheme() -> Option<egui::Theme> {
+    None
+}
+
 pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -13,10 +42,8 @@ pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
         "RooSync",
         options,
         Box::new(move |cc| {
-            match std::env::var("ROOSYNC_THEME").as_deref() {
-                Ok("light") => cc.egui_ctx.set_theme(egui::Theme::Light),
-                Ok("dark") => cc.egui_ctx.set_theme(egui::Theme::Dark),
-                _ => {}
+            if let Some(theme) = portal_color_scheme() {
+                cc.egui_ctx.set_theme(theme);
             }
             Ok(Box::new(RoosyncApp::new(invite.clone(), cc.egui_ctx.clone())))
         }),
@@ -649,11 +676,7 @@ impl RoosyncApp {
             have_state: false,
             waiting_since: None,
             last_refresh_sent: std::time::Instant::now(),
-            screen: match std::env::var("ROOSYNC_SCREEN").as_deref() {
-                Ok("folders") => Screen::Folders,
-                Ok("settings") => Screen::Settings,
-                _ => Screen::Devices,
-            },
+            screen: Screen::Devices,
             modal: Modal::None,
             paste_buffer: String::new(),
             rename_buffer: String::new(),
