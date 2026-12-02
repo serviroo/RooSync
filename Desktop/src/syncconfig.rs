@@ -26,11 +26,30 @@ pub fn syncthing_binary_candidates() -> Vec<String> {
     ]
 }
 
+fn looks_executable(path: &Path) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn find_binary(candidates: &[String]) -> Result<String, String> {
     let mut tried = Vec::new();
     for candidate in candidates {
         if candidate.contains('/') || candidate.contains('\\') {
-            if Path::new(candidate).exists() {
+            if looks_executable(Path::new(candidate)) {
                 return Ok(candidate.clone());
             }
         } else {
@@ -40,7 +59,7 @@ pub fn find_binary(candidates: &[String]) -> Result<String, String> {
             let path_var = std::env::var("PATH").unwrap_or_default();
             for dir in path_var.split(if cfg!(windows) { ';' } else { ':' }) {
                 let probe = Path::new(dir).join(candidate);
-                if probe.exists() {
+                if looks_executable(&probe) {
                     return Ok(candidate.clone());
                 }
             }
