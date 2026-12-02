@@ -93,6 +93,9 @@ chmod +x "$FIXBIN/xdg-open"
 TSLESSBIN="$WORK/tslessbin"
 mkdir -p "$TSLESSBIN"
 cp "$FIXBIN/xdg-open" "$TSLESSBIN/xdg-open"
+ln -s /usr/bin/zenity "$TSLESSBIN/zenity"
+ln -s /usr/bin/bash "$TSLESSBIN/bash"
+ln -s /usr/bin/cat "$TSLESSBIN/cat"
 
 
 make_home() {
@@ -181,7 +184,7 @@ shot() { import -window root "$EVIDENCE/$1" 2>/dev/null || true; }
 
 PAIR_PID=""
 run_pair() {
-	env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="${PAIR_FIXBIN:-$FIXBIN}:$HOST_HOME/.local/bin:/usr/bin:/bin" DISPLAY="$DISPLAY" \
+	env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="${PAIR_PATH:-${PAIR_FIXBIN:-$FIXBIN}:$HOST_HOME/.local/bin:/usr/bin:/bin}" DISPLAY="$DISPLAY" \
 		DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
 		STHOMEDIR="${PAIR_STHOME:-$ALPHA_HOME}" XDG_CONFIG_HOME="${PAIR_XDG:-$WORK/home/.config}" "$WORK/roosync-pair" "$@" >"$WORK/pair-out.log" 2>&1 &
 	PAIR_PID=$!
@@ -852,7 +855,7 @@ echo "tailscale sign-in flow: green"
 
 say "TEST tailscale missing: Install Tailscale opens the official download page"
 : > "$WORK/opened-urls"
-PAIR_FIXBIN="$TSLESSBIN" run_pair
+PAIR_PATH="$TSLESSBIN" run_pair
 sleep 2
 window_wait "Choose devices" || fail "roster did not appear for the install lane"
 shot 24-install-roster.png
