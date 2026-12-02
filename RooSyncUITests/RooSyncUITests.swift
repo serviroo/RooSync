@@ -1817,19 +1817,17 @@ final class RooSyncUITests: XCTestCase {
         let folder = app.descendants(matching: .any)
             .matching(identifier: "folder-row-\(folderID)")
             .firstMatch
+        let tabBar = app.tabBars.firstMatch
         for _ in 0..<12 {
             if folder.exists {
                 let folderFrame = folder.frame
                 let listFrame = folderList.frame
+                let visibleBottom = tabBar.exists && !tabBar.frame.isEmpty ? min(listFrame.maxY, tabBar.frame.minY) : listFrame.maxY
                 if !folderFrame.isEmpty,
                    folderFrame.minY.isFinite,
                    folderFrame.maxY.isFinite,
                    folderFrame.minY >= listFrame.minY,
-                   folderFrame.maxY <= listFrame.maxY,
-                   XCTWaiter.wait(
-                       for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: folder)],
-                       timeout: 2
-                   ) == .completed {
+                   folderFrame.maxY <= visibleBottom {
                     break
                 }
             }
