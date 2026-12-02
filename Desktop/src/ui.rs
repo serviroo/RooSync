@@ -649,7 +649,11 @@ impl RoosyncApp {
             have_state: false,
             waiting_since: None,
             last_refresh_sent: std::time::Instant::now(),
-            screen: Screen::Devices,
+            screen: match std::env::var("ROOSYNC_SCREEN").as_deref() {
+                Ok("folders") => Screen::Folders,
+                Ok("settings") => Screen::Settings,
+                _ => Screen::Devices,
+            },
             modal: Modal::None,
             paste_buffer: String::new(),
             rename_buffer: String::new(),

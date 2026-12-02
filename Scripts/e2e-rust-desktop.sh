@@ -568,8 +568,8 @@ case "$TLS_OUT" in
 	*) fail "tls invite output is not an invite url: $TLS_OUT" ;;
 esac
 echo "pinned tls gui connects"
-kill "$TLSENGINE" 2>/dev/null
-sleep 1
+cp "$TLS_HOME/https-cert.pem" "$WORK/orig-https-cert.pem"
+cp "$TLS_HOME/https-key.pem" "$WORK/orig-https-key.pem"
 SWAP_HOME="$WORK/swaphome"
 mkdir -p "$SWAP_HOME"
 "$SYNCTHING_BIN" generate --home="$SWAP_HOME" >/dev/null 2>&1
@@ -586,18 +586,14 @@ for i in $(seq 1 40); do
 	sleep 0.5
 done
 kill "$SWAPENGINE" 2>/dev/null
-cp "$SWAP_HOME/https-cert.pem" "$SWAP_HOME/https-key.pem" "$TLS_HOME/"
-"$SYNCTHING_BIN" serve --home="$TLS_HOME" --no-browser >>"$WORK/tls.log" 2>&1 &
-TLSENGINE2=$!
-PIDS+=($!)
-sleep 2
+cp "$SWAP_HOME/https-cert.pem" "$TLS_HOME/https-cert.pem"
+sleep 1
 SWAP_OUT="$(STHOMEDIR="$TLS_HOME" "$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
 echo "$SWAP_OUT" | grep -qi "different certificate" || fail "refusal did not name the certificate mismatch: $SWAP_OUT"
 echo "swapped certificate refused: $SWAP_OUT"
-kill "$TLSENGINE2" 2>/dev/null
-rm -rf "$SYNCHOME"
-mkdir -p "$SYNCHOME"
-cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/"
+cp "$WORK/orig-https-cert.pem" "$TLS_HOME/https-cert.pem"
+cp "$WORK/orig-https-key.pem" "$TLS_HOME/https-key.pem"
+kill "$TLSENGINE" 2>/dev/null
 green "tls pinning"
 fi
 
