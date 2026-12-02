@@ -65,18 +65,137 @@ pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RooSync")
-            .with_inner_size([560.0, 680.0]),
+            .with_inner_size([760.0, 600.0])
+            .with_min_inner_size([640.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
         "RooSync",
         options,
         Box::new(move |cc| {
+            let mut fonts = egui::FontDefinitions::default();
+            if let Some(proportional) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+                fonts.families.insert(egui::FontFamily::Name("semibold".into()), proportional);
+            }
+            cc.egui_ctx.set_fonts(fonts);
             watch_portal_theme(cc.egui_ctx.clone());
+            load_system_fonts(cc.egui_ctx.clone());
             Ok(Box::new(RoosyncApp::new(invite.clone(), cc.egui_ctx.clone())))
         }),
     )
     .map_err(|e| format!("could not open the RooSync window: {}", e))
+}
+
+fn font_candidates() -> Vec<(&'static str, Vec<String>)> {
+    let mut regular: Vec<String> = Vec::new();
+    let mut semibold: Vec<String> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        regular.push("C:\\Windows\\Fonts\\segoeui.ttf".into());
+        semibold.push("C:\\Windows\\Fonts\\segoeuisb.ttf".into());
+        semibold.push("C:\\Windows\\Fonts\\segoeuib.ttf".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        regular.push("/System/Library/Fonts/SFNS.ttf".into());
+        regular.push("/System/Library/Fonts/Supplemental/Arial.ttf".into());
+        semibold.push("/System/Library/Fonts/SFNS.ttf".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let roots = ["/usr/share/fonts", "/usr/local/share/fonts"];
+        let mut found: Vec<(String, String)> = Vec::new();
+        fn scan(dir: &std::path::Path, depth: u32, out: &mut Vec<(String, String)>) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, depth + 1, out);
+                } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    let lower = name.to_lowercase();
+                    if lower.ends_with(".ttf") || lower.ends_with(".otf") {
+                        out.push((lower, path.to_string_lossy().to_string()));
+                    }
+                }
+            }
+        }
+        for root in roots {
+            scan(std::path::Path::new(root), 0, &mut found);
+        }
+        let pick = |want: &[&str], weight: &str| -> Option<String> {
+            for family in want {
+                for (lower, path) in &found {
+                    if lower.contains(family) && lower.contains(weight) && !lower.contains("italic") {
+                        return Some(path.clone());
+                    }
+                }
+            }
+            None
+        };
+        let families = ["cantarell", "inter", "notosans-", "noto-sans", "ubuntu-r", "dejavusans"];
+        if let Some(path) = pick(&families, "regular") {
+            regular.push(path);
+        }
+        if let Some(path) = pick(&["cantarell", "inter", "notosans-", "noto-sans"], "semibold") {
+            semibold.push(path);
+        }
+        if let Some(path) = pick(&["cantarell", "inter", "notosans-", "noto-sans"], "medium") {
+            semibold.push(path);
+        }
+        if let Some(path) = pick(&["cantarell", "inter", "notosans-", "noto-sans"], "bold") {
+            semibold.push(path);
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut local: Vec<(String, String)> = Vec::new();
+            scan(&std::path::Path::new(&home).join(".local/share/fonts"), 0, &mut local);
+            for (lower, path) in local {
+                if lower.contains("inter") && lower.contains("regular") && regular.len() < 2 {
+                    regular.push(path);
+                }
+            }
+        }
+    }
+    vec![("ui-regular", regular), ("ui-semibold", semibold)]
+}
+
+fn load_system_fonts(ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let mut fonts = egui::FontDefinitions::default();
+        let mut loaded_any = false;
+        for (family, paths) in font_candidates() {
+            for path in paths {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    fonts.font_data.insert(family.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                    loaded_any = true;
+                    break;
+                }
+            }
+        }
+        if !loaded_any {
+            return;
+        }
+        if fonts.font_data.contains_key("ui-regular") {
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "ui-regular".to_string());
+        }
+        if fonts.font_data.contains_key("ui-semibold") {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name("semibold".into()), vec!["ui-semibold".to_string(), "ui-regular".to_string()]);
+        } else if fonts.font_data.contains_key("ui-regular") {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name("semibold".into()), vec!["ui-regular".to_string()]);
+        }
+        ctx.set_fonts(fonts);
+        ctx.request_repaint();
+    });
 }
 
 #[derive(Clone, Default)]
@@ -91,7 +210,7 @@ struct UiState {
     setup: String,
     setup_detail: String,
     rows: Vec<DeviceRow>,
-    peers: Vec<(String, bool)>,
+    peers: Vec<(String, bool, String)>,
     unshared: Vec<(String, String)>,
     agent_registered: bool,
     settings: roosync::settings::PersistedSettings,
@@ -190,7 +309,8 @@ fn build_state() -> UiState {
                 } else {
                     peer.host_name.clone()
                 };
-                state.peers.push((name, peer.online));
+                let address = peer.tailscale_ips.first().cloned().unwrap_or_default();
+                state.peers.push((name, peer.online, address));
             }
             state.peers.sort();
         }
@@ -690,6 +810,9 @@ struct RoosyncApp {
     share_rows: Vec<ShareRow>,
     folder_lines: Vec<(String, String, String)>,
     folder_lines_loading: bool,
+    copied_at: Option<std::time::Instant>,
+    pending_copy: Option<String>,
+    last_dark: Option<bool>,
 }
 
 impl RoosyncApp {
@@ -712,6 +835,9 @@ impl RoosyncApp {
             share_rows: Vec::new(),
             folder_lines: Vec::new(),
             folder_lines_loading: false,
+            copied_at: None,
+            pending_copy: None,
+            last_dark: None,
         };
         app.send(Command::Refresh);
         if let Some(raw) = invite {
@@ -740,7 +866,8 @@ impl RoosyncApp {
                     self.modal = Modal::Review { invite, warning };
                 }
                 Event::InviteCopied(url) => {
-                    self.state.status_line = format!("Invite copied: {}", url);
+                    self.pending_copy = Some(url);
+                    self.copied_at = Some(std::time::Instant::now());
                 }
                 Event::FolderRows { canonical, display, rows } => {
                     self.share_rows = rows
@@ -765,7 +892,11 @@ impl RoosyncApp {
                 }
                 Event::PickedFolder(path) => {
                     if !path.is_empty() {
-                        self.browse_buffer = path;
+                        if matches!(self.modal, Modal::ChooseFolders { .. }) {
+                            self.add_share_path(&path);
+                        } else {
+                            self.browse_buffer = path;
+                        }
                     }
                 }
             }
@@ -776,6 +907,14 @@ impl RoosyncApp {
 impl eframe::App for RoosyncApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if let Some(text) = self.pending_copy.take() {
+            ctx.copy_text(text);
+        }
+        let dark = ctx.style().visuals.dark_mode;
+        if self.last_dark != Some(dark) {
+            self.last_dark = Some(dark);
+            apply_shell_style(ctx, dark);
+        }
         if self.waiting_since.is_none() && self.last_refresh_sent.elapsed() > std::time::Duration::from_secs(15) {
             self.last_refresh_sent = std::time::Instant::now();
             self.send(Command::Refresh);
@@ -783,105 +922,371 @@ impl eframe::App for RoosyncApp {
                 let _ = self.tx.send(Command::LoadFolderStatus);
             }
         }
+        if self.copied_at.map(|t| t.elapsed() < std::time::Duration::from_secs(3)).unwrap_or(false) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
         ctx.request_repaint_after(std::time::Duration::from_secs(2));
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.heading("RooSync");
-                ui.separator();
-                if ui.selectable_label(self.screen == Screen::Devices, "Devices").clicked() {
-                    self.screen = Screen::Devices;
-                }
-                if ui.selectable_label(self.screen == Screen::Folders, "Folders").clicked() {
-                    self.screen = Screen::Folders;
-                    self.folder_lines_loading = true;
-                    let _ = self.tx.send(Command::LoadFolderStatus);
-                }
-                if ui.selectable_label(self.screen == Screen::Settings, "Settings").clicked() {
-                    self.screen = Screen::Settings;
-                }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(window_bg(dark)).inner_margin(egui::Margin::same(0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(20.0);
+                    centered_column(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("RooSync").size(20.0).family(semibold_family()).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                self.segmented_control(ui);
+                            });
+                        });
+                        ui.add_space(20.0);
+                        let waiting = self
+                            .waiting_since
+                            .map(|since| since.elapsed() > std::time::Duration::from_secs(2))
+                            .unwrap_or(false);
+                        if waiting {
+                            ui.label(egui::RichText::new("Waiting for the sync engine").size(12.5).color(caption_color(dark)));
+                            ui.add_space(8.0);
+                        }
+                        match self.screen {
+                            Screen::Devices => self.devices_screen(ui),
+                            Screen::Folders => self.folders_screen(ui),
+                            Screen::Settings => self.settings_screen(ui),
+                        }
+                        ui.add_space(20.0);
+                    });
+                });
             });
-            ui.add_space(4.0);
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(8.0);
-            let waiting = self
-                .waiting_since
-                .map(|since| since.elapsed() > std::time::Duration::from_secs(2))
-                .unwrap_or(false);
-            if waiting {
-                ui.label(egui::RichText::new("Waiting for the sync engine").weak());
-                ui.add_space(8.0);
-            }
-            if !matches!(self.modal, Modal::None) {
-                self.modal_screen(ui);
-                return;
-            }
-            match self.screen {
-                Screen::Devices => self.devices_screen(ui),
-                Screen::Folders => self.folders_screen(ui),
-                Screen::Settings => self.settings_screen(ui),
-            }
-        });
+        self.show_modals(ctx);
     }
 }
 
+fn semibold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("semibold".into())
+}
+
+fn accent(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0x5E, 0x5C, 0xE6)
+    } else {
+        egui::Color32::from_rgb(0x58, 0x56, 0xD6)
+    }
+}
+
+fn window_bg(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0x1C, 0x1C, 0x1E)
+    } else {
+        egui::Color32::from_rgb(0xF2, 0xF2, 0xF5)
+    }
+}
+
+fn card_fill(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0x2C, 0x2C, 0x2E)
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+fn card_border(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_white_alpha(26)
+    } else {
+        egui::Color32::from_black_alpha(24)
+    }
+}
+
+fn hairline(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_white_alpha(20)
+    } else {
+        egui::Color32::from_black_alpha(18)
+    }
+}
+
+fn caption_color(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0xA9, 0xA9, 0xAE)
+    } else {
+        egui::Color32::from_rgb(0x5F, 0x5F, 0x66)
+    }
+}
+
+fn destructive_color(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0xFF, 0x69, 0x58)
+    } else {
+        egui::Color32::from_rgb(0xD7, 0x00, 0x15)
+    }
+}
+
+fn dot_green(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(0x30, 0xD1, 0x58)
+    } else {
+        egui::Color32::from_rgb(0x28, 0xA0, 0x46)
+    }
+}
+
+fn dot_grey() -> egui::Color32 {
+    egui::Color32::from_rgb(0x8E, 0x8E, 0x93)
+}
+
+fn apply_shell_style(ctx: &egui::Context, dark: bool) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(16);
+    let ac = accent(dark);
+    style.visuals.selection.bg_fill = ac;
+    style.visuals.hyperlink_color = ac;
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    ctx.set_style(style);
+}
+
+fn centered_column(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let avail = ui.available_width();
+    let content_w = avail.min(720.0);
+    let pad = ((avail - content_w) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(content_w);
+                add(ui);
+            },
+        );
+    });
+}
+
+fn section_header(ui: &mut egui::Ui, text: &str) {
+    let dark = ui.visuals().dark_mode;
+    ui.label(egui::RichText::new(text).size(13.0).family(semibold_family()).color(caption_color(dark)));
+    ui.add_space(4.0);
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(card_fill(dark))
+        .stroke(egui::Stroke::new(1.0_f32, card_border(dark)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(16, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn card_separator(ui: &mut egui::Ui) {
+    let dark = ui.visuals().dark_mode;
+    let rect = ui.available_rect_before_wrap();
+    let y = rect.top() + 2.0;
+    ui.painter().hline(rect.left() - 8.0..=rect.right() + 8.0, y, egui::Stroke::new(1.0_f32, hairline(dark)));
+    ui.add_space(4.0);
+}
+
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    ui.add(egui::Button::new(egui::RichText::new(text).size(14.0).color(egui::Color32::WHITE)).fill(accent(dark)))
+}
+
+fn primary_button_enabled(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(text).size(14.0).color(egui::Color32::WHITE)).fill(accent(dark)))
+}
+
+fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(text).size(14.0)))
+}
+
+fn switch_widget(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
+    let desired = egui::vec2(46.0, 28.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let label_owned = label.to_string();
+    response.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label_owned.clone()));
+    if ui.is_rect_visible(rect) {
+        let dark = ui.visuals().dark_mode;
+        let how_on = ui.ctx().animate_bool(response.id, on);
+        let pill_rect = rect.shrink2(egui::vec2(0.0, 2.0));
+        let track_off = if dark {
+            egui::Color32::from_rgb(0x57, 0x57, 0x5C)
+        } else {
+            egui::Color32::from_rgb(0xC7, 0xC7, 0xCC)
+        };
+        let track = track_off.lerp_to_gamma(accent(dark), how_on);
+        ui.painter().rect_filled(pill_rect, pill_rect.height() / 2.0, track);
+        let knob_r = pill_rect.height() / 2.0 - 2.0;
+        let travel = (pill_rect.width() - 4.0 - 2.0 * knob_r).max(0.0);
+        let x = pill_rect.left() + 2.0 + knob_r + travel * how_on;
+        ui.painter().circle_filled(egui::pos2(x, pill_rect.center().y), knob_r, egui::Color32::WHITE);
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn dots_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let desired = egui::vec2(28.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let label_owned = label.to_string();
+    response.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
+    if ui.is_rect_visible(rect) {
+        let dark = ui.visuals().dark_mode;
+        let dot = if response.hovered() {
+            ui.visuals().text_color()
+        } else {
+            caption_color(dark)
+        };
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 6.0, ui.visuals().widgets.hovered.bg_fill);
+        }
+        let cy = rect.center().y;
+        for i in 0..3 {
+            let cx = rect.center().x - 6.0 + (i as f32) * 6.0;
+            ui.painter().circle_filled(egui::pos2(cx, cy), 1.6, dot);
+        }
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
 impl RoosyncApp {
+    fn segmented_control(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let backdrop = if dark {
+            egui::Color32::from_black_alpha(60)
+        } else {
+            egui::Color32::from_black_alpha(14)
+        };
+        egui::Frame::new()
+            .fill(backdrop)
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (screen, label) in [(Screen::Devices, "Devices"), (Screen::Folders, "Folders"), (Screen::Settings, "Settings")] {
+                        let selected = self.screen == screen;
+                        let text = egui::RichText::new(label).size(14.0).color(if selected {
+                            egui::Color32::WHITE
+                        } else {
+                            ui.visuals().text_color()
+                        });
+                        let button = egui::Button::new(text).min_size(egui::vec2(96.0, 28.0));
+                        let button = if selected {
+                            button.fill(accent(dark))
+                        } else {
+                            button.frame(false)
+                        };
+                        let response = ui.add(button);
+                        access_label(ui.ctx(), response.id, label);
+                        if response.clicked() {
+                            self.screen = screen;
+                            if screen == Screen::Folders {
+                                self.folder_lines_loading = true;
+                                let _ = self.tx.send(Command::LoadFolderStatus);
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
     fn devices_screen(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
         let mut actions: Vec<Command> = Vec::new();
-        match self.state.setup.as_str() {
-            "down" => {
-                ui.label("Sync is not running on this computer.");
-                if ui.button("Start sync").clicked() {
-                    actions.push(Command::StartSync);
+        let setup = self.state.setup.clone();
+        if !setup.is_empty() && setup != "ready" {
+            card(ui, |ui| {
+                ui.add_space(8.0);
+                let (text, button) = match setup.as_str() {
+                    "down" => ("Sync is not running on this computer.", "Start sync"),
+                    "stock" => ("This profile runs a stock syncthing without the RooSync extension. Switching shuts it down through its own API and starts the RooSync engine on the same profile. Your configuration, devices and folders stay exactly as they are.", "Switch this profile to RooSync"),
+                    "no-tailscale" => ("Tailscale is not installed. RooSync pairs devices over your tailnet.", "Install Tailscale"),
+                    "sign-in" => ("Tailscale is installed but not connected.", "Sign in to Tailscale"),
+                    _ => ("", ""),
+                };
+                if setup == "sign-in" && !self.state.setup_detail.is_empty() {
+                    ui.label(egui::RichText::new(format!("{} ({})", text, self.state.setup_detail)).size(14.0));
+                } else if !text.is_empty() {
+                    ui.label(egui::RichText::new(text).size(14.0));
                 }
-            }
-            "stock" => {
-                ui.label("This profile runs a stock syncthing without the RooSync extension.");
-                ui.label("Switching shuts the running syncthing down through its own API and starts the RooSync engine on the same profile. Your configuration, devices and folders stay exactly as they are.");
-                if ui.button("Switch this profile to RooSync").clicked() {
-                    actions.push(Command::SwitchProfile);
+                ui.add_space(8.0);
+                if !button.is_empty() {
+                    let response = primary_button(ui, button);
+                    access_label(ui.ctx(), response.id, button);
+                    if response.clicked() {
+                        actions.push(match setup.as_str() {
+                            "down" => Command::StartSync,
+                            "stock" => Command::SwitchProfile,
+                            "no-tailscale" => Command::InstallTailscale,
+                            _ => Command::SignInTailscale,
+                        });
+                    }
                 }
-            }
-            "no-tailscale" => {
-                ui.label("Tailscale is not installed. RooSync pairs devices over your tailnet.");
-                if ui.button("Install Tailscale").clicked() {
-                    actions.push(Command::InstallTailscale);
-                }
-            }
-            "sign-in" => {
-                ui.label(format!("Tailscale is installed but not connected ({}).", self.state.setup_detail));
-                if ui.button("Sign in to Tailscale").clicked() {
-                    actions.push(Command::SignInTailscale);
-                }
-            }
-            _ => {}
+                ui.add_space(8.0);
+            });
+            ui.add_space(16.0);
         }
         if !self.state.status_line.is_empty() {
-            ui.add_space(4.0);
-            ui.small(&self.state.status_line);
+            ui.label(egui::RichText::new(&self.state.status_line.clone()).size(12.5).color(caption_color(dark)));
+            ui.add_space(8.0);
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if !self.state.rows.is_empty() {
-                ui.label(egui::RichText::new("Paired devices").strong());
-                ui.add_space(4.0);
-                let rows = self.state.rows.clone();
-                for row in &rows {
+        if setup == "ready" && !self.state.rows.is_empty() {
+            section_header(ui, "Your devices");
+            let rows = self.state.rows.clone();
+            let count = rows.len();
+            card(ui, |ui| {
+                for (index, row) in rows.iter().enumerate() {
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&row.name).size(13.0));
+                        ui.set_min_height(36.0);
+                        let connected = row.presence.starts_with("Connected");
+                        status_dot(ui, if connected { dot_green(dark) } else { dot_grey() });
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(&row.name).size(14.0).family(semibold_family()));
+                            let presence_caption = if connected {
+                                "Connected".to_string()
+                            } else if row.presence.is_empty() {
+                                "Never connected".to_string()
+                            } else {
+                                row.presence.clone()
+                            };
+                            ui.label(egui::RichText::new(presence_caption).size(12.5).color(caption_color(dark)));
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(&row.presence).size(13.0).weak());
-                            let rename_button = ui.small_button("Rename");
-                            access_label(ui.ctx(), rename_button.id, &format!("Rename {}", row.name));
-                            if rename_button.clicked() {
+                            let dots = dots_button(ui, &format!("More actions for {}", row.name));
+                            let popup_id = ui.make_persistent_id(format!("overflow-{}", row.id));
+                            if dots.clicked() {
+                                ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                            }
+                            let mut rename_clicked = false;
+                            egui::popup::popup_below_widget(ui, popup_id, &dots, egui::popup::PopupCloseBehavior::CloseOnClick, |ui| {
+                                let rename_item = ui.button("Rename");
+                                access_label(ui.ctx(), rename_item.id, &format!("Rename {}", row.name));
+                                if rename_item.clicked() {
+                                    rename_clicked = true;
+                                }
+                            });
+                            if rename_clicked {
                                 self.rename_buffer = row.name.clone();
                                 self.modal = Modal::Rename { canonical: row.id.clone(), original: row.name.clone() };
                             }
-                            let folders_button = ui.small_button("Choose folders");
+                            let folders_button = secondary_button(ui, "Choose folders");
                             access_label(ui.ctx(), folders_button.id, &format!("Choose folders for {}", row.name));
                             if folders_button.clicked() {
                                 actions.push(Command::LoadFolderRows { canonical: row.id.clone(), display: row.name.clone() });
@@ -889,411 +1294,687 @@ impl RoosyncApp {
                         });
                     });
                     ui.add_space(4.0);
+                    if index + 1 < count {
+                        card_separator(ui);
+                    }
                 }
-                ui.add_space(8.0);
-            }
-            if !self.state.peers.is_empty() {
-                ui.label(egui::RichText::new("On your tailnet").strong());
-                ui.add_space(4.0);
-                let peers = self.state.peers.clone();
-                for (name, online) in &peers {
-                    let already = self.state.rows.iter().any(|r| r.name == *name);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(name).size(13.0));
-                        if !online {
-                            ui.label(egui::RichText::new("offline").size(13.0).weak());
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !already {
-                                let connect_button = ui.small_button("Connect");
+            });
+            ui.add_space(16.0);
+        }
+        if setup == "ready" {
+            let peers: Vec<(String, bool, String)> = self
+                .state
+                .peers
+                .iter()
+                .filter(|(name, _, _)| !self.state.rows.iter().any(|r| r.name == *name))
+                .cloned()
+                .collect();
+            if !peers.is_empty() {
+                section_header(ui, "Nearby on Tailscale");
+                let count = peers.len();
+                card(ui, |ui| {
+                    for (index, (name, online, address)) in peers.iter().enumerate() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(36.0);
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(name).size(14.0).family(semibold_family()));
+                                let caption = if !online {
+                                    "Offline".to_string()
+                                } else if address.is_empty() {
+                                    "On your tailnet".to_string()
+                                } else {
+                                    address.clone()
+                                };
+                                ui.label(egui::RichText::new(caption).size(12.5).color(caption_color(dark)));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let connect_button = primary_button(ui, "Connect");
                                 access_label(ui.ctx(), connect_button.id, &format!("Connect {}", name));
                                 if connect_button.clicked() {
                                     actions.push(Command::ResolvePeer(name.clone()));
                                 }
-                            }
+                            });
                         });
-                    });
-                    ui.add_space(4.0);
-                }
-                ui.add_space(8.0);
-            }
-            if self.state.rows.is_empty() && self.state.peers.is_empty() && self.state.setup == "ready" {
-                ui.label("No devices yet. Share an invite with another device, or paste its invite link.");
-            }
-        });
-        if !self.state.unshared.is_empty() && self.state.setup == "ready" {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("These devices have no shared folders yet").weak());
-            let unshared = self.state.unshared.clone();
-            for (id, name) in unshared {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&name).size(13.0));
-                    let unshared_button = ui.small_button("Choose folders");
-                    access_label(ui.ctx(), unshared_button.id, &format!("Choose folders for {}", name));
-                    if unshared_button.clicked() {
-                        actions.push(Command::LoadFolderRows { canonical: id.clone(), display: name.clone() });
+                        ui.add_space(4.0);
+                        if index + 1 < count {
+                            card_separator(ui);
+                        }
                     }
                 });
+                ui.add_space(16.0);
             }
-            ui.add_space(4.0);
         }
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Share invite").clicked() {
-                actions.push(Command::GenerateInvite);
+        if setup == "ready" {
+            section_header(ui, "Invite a device");
+            card(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    ui.label(egui::RichText::new("Share this computer").size(14.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let copied = self.copied_at.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false);
+                        let label = if copied { "Copied" } else { "Copy invite link" };
+                        let copy_button = secondary_button(ui, label);
+                        access_label(ui.ctx(), copy_button.id, "Copy invite link");
+                        if copy_button.clicked() {
+                            actions.push(Command::GenerateInvite);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                card_separator(ui);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    ui.label(egui::RichText::new("Paste an invite link").size(14.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let review_button = primary_button(ui, "Review");
+                        access_label(ui.ctx(), review_button.id, "Review pasted invite");
+                        let paste_response = ui.add(
+                            egui::TextEdit::singleline(&mut self.paste_buffer)
+                                .desired_width(200.0)
+                                .hint_text("roosync://pair/..."),
+                        );
+                        access_label(ui.ctx(), paste_response.id, "Paste invite link");
+                        if review_button.clicked() && !self.paste_buffer.trim().is_empty() {
+                            match roosync::invite::parse_invite(self.paste_buffer.trim()) {
+                                Ok(invite) => {
+                                    self.paste_buffer.clear();
+                                    actions.push(Command::ReviewInvite(invite));
+                                }
+                                Err(e) => {
+                                    self.state.status_line = format!("This is not a valid RooSync pairing invite: {}", e);
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            });
+            if self.state.rows.is_empty() && self.state.peers.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("No devices yet. Share an invite with another device, or paste its invite link.")
+                        .size(12.5)
+                        .color(caption_color(dark)),
+                );
             }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Paste invite");
-            let paste_response = ui.add(egui::TextEdit::singleline(&mut self.paste_buffer).desired_width(220.0));
-            access_label(ui.ctx(), paste_response.id, "Paste invite link");
-            if ui.button("Review").clicked() && !self.paste_buffer.trim().is_empty() {
-                match roosync::invite::parse_invite(self.paste_buffer.trim()) {
-                    Ok(invite) => {
-                        self.paste_buffer.clear();
-                        actions.push(Command::ReviewInvite(invite));
-                    }
-                    Err(e) => {
-                        self.state.status_line = format!("This is not a valid RooSync pairing invite: {}", e);
-                    }
-                }
-            }
-        });
+        }
         for command in actions {
             self.send(command);
         }
     }
 
     fn folders_screen(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Folder status").strong());
-        ui.add_space(4.0);
+        let dark = ui.visuals().dark_mode;
+        section_header(ui, "Folder status");
         if self.folder_lines_loading {
-            ui.label(egui::RichText::new("Loading folder status").weak());
+            card(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Loading folder status").size(14.0).color(caption_color(dark)));
+                ui.add_space(8.0);
+            });
             return;
         }
         if self.folder_lines.is_empty() {
-            ui.label("No folders yet.");
+            card(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("No folders yet. Share a folder with a device and it shows up here.").size(14.0).color(caption_color(dark)));
+                ui.add_space(8.0);
+            });
             return;
         }
-        for (label, summary, detail) in &self.folder_lines {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(label).size(13.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let caption = if detail.is_empty() { summary.clone() } else { format!("{} · {}", summary, detail) };
-                    ui.label(egui::RichText::new(caption).size(13.0).weak());
+        let lines = self.folder_lines.clone();
+        let count = lines.len();
+        card(ui, |ui| {
+            for (index, (label, summary, detail)) in lines.iter().enumerate() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    let failing = summary.contains("Couldn't") || detail.contains("Couldn't");
+                    let synced = summary.starts_with("Synced");
+                    let dot = if failing {
+                        destructive_color(dark)
+                    } else if synced {
+                        dot_green(dark)
+                    } else {
+                        dot_grey()
+                    };
+                    status_dot(ui, dot);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(label).size(14.0).family(semibold_family()));
+                            ui.label(egui::RichText::new(summary).size(12.5).color(caption_color(dark)));
+                        });
+                        if !detail.is_empty() {
+                            ui.label(egui::RichText::new(detail).size(12.5).color(caption_color(dark)));
+                        }
+                    });
                 });
-            });
-            ui.add_space(4.0);
-        }
+                ui.add_space(4.0);
+                if index + 1 < count {
+                    card_separator(ui);
+                }
+            }
+        });
     }
 
     fn settings_screen(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
         let mut actions: Vec<Command> = Vec::new();
-        ui.label(egui::RichText::new("Settings").strong());
-        ui.add_space(8.0);
-        let when = if self.state.settings.schedule_enabled {
-            format!(
-                "During set hours, {} to {}",
-                roosync::settings::clock12(self.state.settings.window_start_minutes),
-                roosync::settings::clock12(self.state.settings.window_end_minutes)
-            )
-        } else {
-            "Anytime".to_string()
-        };
-        ui.horizontal(|ui| {
-            ui.label("When to sync");
-            ui.label(egui::RichText::new(when).weak());
-            let when_change = ui.small_button("Change");
-            access_label(ui.ctx(), when_change.id, "Change when to sync");
-            if when_change.clicked() {
-                if self.state.settings.schedule_enabled {
-                    actions.push(Command::ToggleSchedule(false));
-                } else {
-                    actions.push(Command::ToggleSchedule(true));
-                }
-            }
-            if ui.small_button("Edit hours").clicked() {
-                self.modal = Modal::Hours {
-                    start: format!("{:02}:{:02}", self.state.settings.window_start_minutes / 60, self.state.settings.window_start_minutes % 60),
-                    end: format!("{:02}:{:02}", self.state.settings.window_end_minutes / 60, self.state.settings.window_end_minutes % 60),
-                };
-            }
-        });
-        ui.add_space(8.0);
-        if self.state.has_battery {
+
+        section_header(ui, "When to sync");
+        card(ui, |ui| {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("Wait until plugged in");
-                let on = self.state.settings.wait_for_power;
-                ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-                let power_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
-                access_label(ui.ctx(), power_toggle.id, "Toggle wait until plugged in");
-                if power_toggle.clicked() {
-                    actions.push(Command::TogglePower(!on));
-                }
-            });
-            ui.add_space(8.0);
-        }
-        for upload in [true, false] {
-            let (title, kbps) = if upload {
-                ("Upload speed", self.state.send_kbps)
-            } else {
-                ("Download speed", self.state.recv_kbps)
-            };
-            let current = match kbps {
-                0 => "No limit".to_string(),
-                1024 => "Gentle, 1 MB/s".to_string(),
-                5120 => "Balanced, 5 MB/s".to_string(),
-                other => format!("Custom, {} KB/s", other),
-            };
-            ui.horizontal(|ui| {
-                ui.label(title);
-                ui.label(egui::RichText::new(current).weak());
-                let speed_change = ui.small_button("Change");
-                let speed_label = if upload { "Change upload speed" } else { "Change download speed" };
-                access_label(ui.ctx(), speed_change.id, speed_label);
-                if speed_change.clicked() {
-                    self.modal = Modal::Speed { upload, custom: String::new() };
-                }
+                ui.set_min_height(36.0);
+                ui.label(egui::RichText::new("Syncing").size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let enabled = self.state.settings.schedule_enabled;
+                    let current = if enabled {
+                        format!(
+                            "During set hours, {} to {}",
+                            roosync::settings::clock12(self.state.settings.window_start_minutes),
+                            roosync::settings::clock12(self.state.settings.window_end_minutes)
+                        )
+                    } else {
+                        "Anytime".to_string()
+                    };
+                    let mut choice = if enabled { 1 } else { 0 };
+                    let combo = egui::ComboBox::from_id_salt("when-to-sync")
+                        .selected_text(egui::RichText::new(&current).size(14.0))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut choice, 0, "Anytime");
+                            ui.selectable_value(&mut choice, 1, "During set hours");
+                        });
+                    access_label(ui.ctx(), combo.response.id, "When to sync");
+                    if choice == 0 && enabled {
+                        actions.push(Command::ToggleSchedule(false));
+                    }
+                    if choice == 1 && !enabled {
+                        actions.push(Command::ToggleSchedule(true));
+                    }
+                    if enabled {
+                        let edit = secondary_button(ui, "Edit hours");
+                        access_label(ui.ctx(), edit.id, "Edit hours");
+                        if edit.clicked() {
+                            self.modal = Modal::Hours {
+                                start: format!("{:02}:{:02}", self.state.settings.window_start_minutes / 60, self.state.settings.window_start_minutes % 60),
+                                end: format!("{:02}:{:02}", self.state.settings.window_end_minutes / 60, self.state.settings.window_end_minutes % 60),
+                            };
+                        }
+                    }
+                });
             });
             ui.add_space(4.0);
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Find devices on this network");
-            let on = self.state.local_announce;
-            ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-            let local_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
-            access_label(ui.ctx(), local_toggle.id, "Toggle find devices on this network");
-            if local_toggle.clicked() {
-                actions.push(Command::ToggleLocalAnnounce(!on));
+            if self.state.has_battery {
+                card_separator(ui);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    ui.label(egui::RichText::new("Wait until plugged in").size(14.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let on = self.state.settings.wait_for_power;
+                        let response = switch_widget(ui, on, "Toggle wait until plugged in");
+                        if response.clicked() {
+                            actions.push(Command::TogglePower(!on));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
             }
         });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Use relays when a direct link fails");
-            let on = self.state.relays;
-            ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-            let relay_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
-            access_label(ui.ctx(), relay_toggle.id, "Toggle use relays");
-            if relay_toggle.clicked() {
-                actions.push(Command::ToggleRelays(!on));
+        ui.add_space(16.0);
+
+        section_header(ui, "Speed");
+        card(ui, |ui| {
+            for (index, upload) in [true, false].iter().enumerate() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    let (title, kbps) = if *upload {
+                        ("Upload speed", self.state.send_kbps)
+                    } else {
+                        ("Download speed", self.state.recv_kbps)
+                    };
+                    ui.label(egui::RichText::new(title).size(14.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let current = match kbps {
+                            0 => "No limit".to_string(),
+                            1024 => "Gentle, 1 MB/s".to_string(),
+                            5120 => "Balanced, 5 MB/s".to_string(),
+                            other => format!("Custom, {} KB/s", other),
+                        };
+                        let mut pick: i64 = -1;
+                        let speed_label = if *upload { "Change upload speed" } else { "Change download speed" };
+                        let combo = egui::ComboBox::from_id_salt(format!("speed-{}", upload))
+                            .selected_text(egui::RichText::new(current).size(14.0))
+                            .show_ui(ui, |ui| {
+                                for (label, value) in [("No limit", 0i64), ("Gentle, 1 MB/s", 1024), ("Balanced, 5 MB/s", 5120)] {
+                                    if ui.selectable_label(kbps == value, label).clicked() {
+                                        pick = value;
+                                    }
+                                }
+                                if ui.selectable_label(false, "Custom...").clicked() {
+                                    pick = -2;
+                                }
+                            });
+                        access_label(ui.ctx(), combo.response.id, speed_label);
+                        if pick >= 0 {
+                            actions.push(Command::SetSpeed { upload: *upload, kbps: pick });
+                        } else if pick == -2 {
+                            self.modal = Modal::Speed { upload: *upload, custom: String::new() };
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                if index == 0 {
+                    card_separator(ui);
+                }
             }
         });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Only sync on this network");
-            let on = self.state.settings.lan_only;
-            ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
-            let lan_toggle = ui.small_button(if on { "Turn off" } else { "Turn on" });
-            access_label(ui.ctx(), lan_toggle.id, "Toggle only sync on this network");
-            if lan_toggle.clicked() {
-                actions.push(Command::ToggleLan(!on));
-            }
+        ui.add_space(16.0);
+
+        section_header(ui, "Finding your devices");
+        card(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.label(egui::RichText::new("Find devices on this network").size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let on = self.state.local_announce;
+                    let response = switch_widget(ui, on, "Toggle find devices on this network");
+                    if response.clicked() {
+                        actions.push(Command::ToggleLocalAnnounce(!on));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            card_separator(ui);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.label(egui::RichText::new("Use relays when a direct link fails").size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let on = self.state.relays;
+                    let response = switch_widget(ui, on, "Toggle use relays");
+                    if response.clicked() {
+                        actions.push(Command::ToggleRelays(!on));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            card_separator(ui);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Only sync on this network").size(14.0));
+                    ui.label(
+                        egui::RichText::new("Devices outside this network become unreachable, including over Tailscale.")
+                            .size(12.5)
+                            .color(caption_color(dark)),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let on = self.state.settings.lan_only;
+                    let response = switch_widget(ui, on, "Toggle only sync on this network");
+                    if response.clicked() {
+                        actions.push(Command::ToggleLan(!on));
+                    }
+                });
+            });
+            ui.add_space(4.0);
         });
-        ui.small("Devices outside this network become unreachable, including over Tailscale.");
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("This computer's name");
-            ui.label(egui::RichText::new(&self.state.my_name).weak());
-            let name_change = ui.small_button("Change");
-            access_label(ui.ctx(), name_change.id, "Change this computer's name");
-            if name_change.clicked() {
-                self.rename_buffer = self.state.my_name.clone();
-                self.modal = Modal::RenameSelf { original: self.state.my_name.clone() };
-            }
+        ui.add_space(16.0);
+
+        section_header(ui, "This computer");
+        card(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.label(egui::RichText::new("Name").size(14.0));
+                ui.label(egui::RichText::new(&self.state.my_name).size(14.0).color(caption_color(dark)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let name_change = secondary_button(ui, "Change");
+                    access_label(ui.ctx(), name_change.id, "Change this computer's name");
+                    if name_change.clicked() {
+                        self.rename_buffer = self.state.my_name.clone();
+                        self.modal = Modal::RenameSelf { original: self.state.my_name.clone() };
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            card_separator(ui);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.label(egui::RichText::new("Start at sign-in").size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let registered = self.state.agent_registered;
+                    let response = switch_widget(ui, registered, "Toggle start at sign-in");
+                    if response.clicked() {
+                        actions.push(Command::ToggleRegister(!registered));
+                    }
+                });
+            });
+            ui.add_space(4.0);
         });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("Start at sign-in");
-            let registered = self.state.agent_registered;
-            ui.label(egui::RichText::new(if registered { "On" } else { "Off" }).weak());
-            let register_toggle = ui.small_button(if registered { "Turn off" } else { "Turn on" });
-            access_label(ui.ctx(), register_toggle.id, "Toggle start at sign-in");
-            if register_toggle.clicked() {
-                actions.push(Command::ToggleRegister(!registered));
-            }
+        ui.add_space(16.0);
+
+        section_header(ui, "Advanced");
+        card(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Advanced settings").size(14.0));
+                    ui.label(egui::RichText::new("Opens the Syncthing web interface.").size(12.5).color(caption_color(dark)));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let open_button = secondary_button(ui, "Open");
+                    access_label(ui.ctx(), open_button.id, "Advanced settings");
+                    if open_button.clicked() {
+                        actions.push(Command::OpenAdvanced);
+                    }
+                });
+            });
+            ui.add_space(4.0);
         });
-        ui.add_space(8.0);
-        if ui.button("Advanced settings").clicked() {
-            actions.push(Command::OpenAdvanced);
-        }
         if !self.state.status_line.is_empty() {
-            ui.add_space(8.0);
-            ui.small(&self.state.status_line);
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(&self.state.status_line.clone()).size(12.5).color(caption_color(dark)));
         }
         for command in actions {
             self.send(command);
         }
     }
+}
 
-    fn modal_screen(&mut self, ui: &mut egui::Ui) {
-        if !self.state.status_line.is_empty() {
-            ui.small(&self.state.status_line);
-            ui.add_space(6.0);
+fn home_relative(path: &str) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = home.to_string_lossy().to_string();
+        if path == home {
+            return "~".to_string();
         }
+        if let Some(rest) = path.strip_prefix(&format!("{}/", home.trim_end_matches('/'))) {
+            return format!("~/{}", rest);
+        }
+    }
+    path.to_string()
+}
+
+impl RoosyncApp {
+    fn folder_display(row: &roosync::pair::FolderRow) -> String {
+        if !row.folder.label.is_empty() {
+            row.folder.label.clone()
+        } else if row.new_path {
+            std::path::Path::new(&row.folder.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| row.folder.path.clone())
+        } else {
+            row.folder.id.clone()
+        }
+    }
+
+    fn add_share_path(&mut self, path: &str) {
+        if self.share_rows.iter().any(|r| roosync::pair::same_resolved_path(&r.row.folder.resolved_path, path)) {
+            return;
+        }
+        let row = roosync::pair::FolderRow {
+            folder: roosync::pair::FolderEntry {
+                id: String::new(),
+                label: String::new(),
+                path: path.to_string(),
+                resolved_path: path.to_string(),
+                folder_type: String::new(),
+                devices: Vec::new(),
+            },
+            row: format!("new folder at {}", path),
+            key: format!("new:{}", path),
+            shared: false,
+            new_path: true,
+        };
+        self.share_rows.push(ShareRow {
+            row,
+            needs_password: false,
+            checked: true,
+            password: String::new(),
+        });
+    }
+
+    fn show_modals(&mut self, ctx: &egui::Context) {
+        if matches!(self.modal, Modal::None) {
+            return;
+        }
+        let dark = ctx.style().visuals.dark_mode;
         let mut outcome: Option<String> = None;
         match &mut self.modal {
             Modal::Review { invite, warning } => {
-                ui.label(egui::RichText::new("Connect with this device?").strong());
-                ui.add_space(8.0);
-                ui.label("Syncthing ID:");
-                ui.label(egui::RichText::new(&invite.id).monospace().size(13.0));
-                ui.add_space(4.0);
-                ui.label(format!("Fingerprint: {}", invite.fingerprint()));
-                ui.add_space(4.0);
-                ui.label(format!("Tailnet endpoint: {}", invite.endpoint()));
-                ui.add_space(8.0);
-                ui.label("Only continue if you expected this exact invite. The other device still has to approve this one, and folders are shared explicitly.");
-                if !warning.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new(warning.as_str()).weak());
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Connect").clicked() {
-                        outcome = Some("connect".to_string());
+                egui::Modal::new(egui::Id::new("modal-review")).show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.set_min_width(400.0);
+                    ui.label(egui::RichText::new("Connect with this device?").size(17.0).family(semibold_family()));
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("Syncthing ID").size(12.5).color(caption_color(dark)));
+                    ui.label(egui::RichText::new(&invite.id).monospace().size(13.0));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Fingerprint").size(12.5).color(caption_color(dark)));
+                    ui.label(egui::RichText::new(invite.fingerprint()).size(14.0));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Tailnet endpoint").size(12.5).color(caption_color(dark)));
+                    ui.label(egui::RichText::new(invite.endpoint()).size(14.0));
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("Only continue if you expected this exact invite. The other device still has to approve this one, and folders are shared explicitly.").size(14.0));
+                    if !warning.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(warning.as_str()).size(12.5).color(caption_color(dark)));
                     }
-                    if ui.button("Cancel").clicked() {
-                        outcome = Some("cancel".to_string());
-                    }
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("Cancel").size(14.0)).clicked() {
+                            outcome = Some("cancel".to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let connect = primary_button(ui, "Connect");
+                            access_label(ui.ctx(), connect.id, "Connect");
+                            if connect.clicked() {
+                                outcome = Some("connect".to_string());
+                            }
+                        });
+                    });
                 });
             }
-            Modal::ChooseFolders { canonical: _, display } => {
-                ui.label(egui::RichText::new(format!("Which folders should {} get?", display)).strong());
-                ui.add_space(4.0);
-                ui.label("Check folders to share, then Share.");
-                ui.add_space(8.0);
-                let already: Vec<String> = self.share_rows.iter().filter(|r| r.row.shared).map(|r| r.row.row.clone()).collect();
-                let mut idx = 0;
-                let count = self.share_rows.len();
-                while idx < count {
-                    if self.share_rows[idx].row.shared {
-                        idx += 1;
-                        continue;
-                    }
-                    let label = self.share_rows[idx].row.row.clone();
-                    let mut checked = self.share_rows[idx].checked;
-                    if ui.checkbox(&mut checked, label).changed() {
-                        self.share_rows[idx].checked = checked;
-                    }
-                    if self.share_rows[idx].needs_password && self.share_rows[idx].checked {
+            Modal::ChooseFolders { canonical, display } => {
+                let display = display.clone();
+                let canonical_owned = canonical.clone();
+                let _ = canonical_owned;
+                egui::Modal::new(egui::Id::new("modal-folders")).show(ctx, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.set_min_width(420.0);
+                    ui.label(egui::RichText::new(format!("Which folders should {} get?", display)).size(17.0).family(semibold_family()));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Check folders to share, then Share.").size(12.5).color(caption_color(dark)));
+                    ui.add_space(12.0);
+                    let already: Vec<String> = self.share_rows.iter().filter(|r| r.row.shared).map(|r| Self::folder_display(&r.row)).collect();
+                    let count = self.share_rows.len();
+                    for idx in 0..count {
+                        if self.share_rows[idx].row.shared {
+                            continue;
+                        }
+                        let name = Self::folder_display(&self.share_rows[idx].row);
+                        let path_caption = home_relative(&self.share_rows[idx].row.folder.path);
+                        let mut checked = self.share_rows[idx].checked;
                         ui.horizontal(|ui| {
-                            ui.add_space(20.0);
-                            ui.label("Folder password");
-                            let edit = egui::TextEdit::singleline(&mut self.share_rows[idx].password).password(true).desired_width(180.0);
-                            let password_response = ui.add(edit);
-                            access_label(ui.ctx(), password_response.id, "Folder password");
+                            let checkbox = ui.checkbox(&mut checked, "");
+                            access_label(ui.ctx(), checkbox.id, &format!("Share {}", name));
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&name).size(14.0));
+                                ui.label(egui::RichText::new(path_caption).size(12.5).color(caption_color(dark)));
+                            });
                         });
+                        if checked != self.share_rows[idx].checked {
+                            self.share_rows[idx].checked = checked;
+                        }
+                        if self.share_rows[idx].needs_password && self.share_rows[idx].checked {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                ui.label(egui::RichText::new("Folder password").size(14.0));
+                                let edit = egui::TextEdit::singleline(&mut self.share_rows[idx].password).password(true).desired_width(180.0);
+                                let password_response = ui.add(edit);
+                                access_label(ui.ctx(), password_response.id, "Folder password");
+                            });
+                            ui.add_space(4.0);
+                        }
                     }
-                    idx += 1;
-                }
-                if !already.is_empty() {
+                    if !already.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(format!("Already shared: {}", already.join(", "))).size(12.5).color(caption_color(dark)));
+                    }
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(format!("Already shared: {}", already.join("; "))).weak());
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Share").clicked() {
-                        outcome = Some("share-folders".to_string());
+                    let add_button = ui.add(egui::Button::new(egui::RichText::new("Add another folder").size(14.0)).frame(false));
+                    access_label(ui.ctx(), add_button.id, "Add another folder");
+                    if add_button.clicked() {
+                        outcome = Some("pick-add".to_string());
                     }
-                    if ui.button("Browse for a folder").clicked() {
+                    let manual = ui.add(egui::Button::new(egui::RichText::new("Enter a path manually").size(12.5).color(caption_color(dark))).frame(false));
+                    access_label(ui.ctx(), manual.id, "Enter a path manually");
+                    if manual.clicked() {
                         outcome = Some("browse".to_string());
                     }
-                    if ui.button("Not now").clicked() {
-                        outcome = Some("cancel".to_string());
-                    }
+                    ui.add_space(12.0);
+                    let chosen = self.share_rows.iter().filter(|r| r.checked && !r.row.shared).count();
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("Not now").size(14.0)).clicked() {
+                            outcome = Some("cancel".to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if chosen == 1 { "Share 1 folder".to_string() } else { format!("Share {} folders", chosen) };
+                            let share = primary_button_enabled(ui, &label, chosen > 0);
+                            access_label(ui.ctx(), share.id, "Share");
+                            if share.clicked() {
+                                outcome = Some("share-folders".to_string());
+                            }
+                        });
+                    });
                 });
             }
             Modal::Browse { .. } => {
-                ui.label(egui::RichText::new("Share another folder").strong());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Folder path");
-                    let browse_response = ui.add(egui::TextEdit::singleline(&mut self.browse_buffer).desired_width(260.0));
-                    access_label(ui.ctx(), browse_response.id, "Folder path");
-                    if ui.button("Browse").clicked() {
-                        outcome = Some("pick".to_string());
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Add").clicked() {
-                        outcome = Some("add-path".to_string());
-                    }
-                    if ui.button("Back").clicked() {
-                        outcome = Some("back-to-folders".to_string());
-                    }
+                egui::Modal::new(egui::Id::new("modal-browse")).show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.label(egui::RichText::new("Share another folder").size(17.0).family(semibold_family()));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Folder path").size(14.0));
+                        let browse_response = ui.add(egui::TextEdit::singleline(&mut self.browse_buffer).desired_width(220.0));
+                        access_label(ui.ctx(), browse_response.id, "Folder path");
+                    });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("Back").size(14.0)).clicked() {
+                            outcome = Some("back-to-folders".to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let add = primary_button_enabled(ui, "Add", !self.browse_buffer.trim().is_empty());
+                            access_label(ui.ctx(), add.id, "Add");
+                            if add.clicked() {
+                                outcome = Some("add-path".to_string());
+                            }
+                        });
+                    });
                 });
             }
             Modal::Rename { original, .. } | Modal::RenameSelf { original } => {
-                ui.label(egui::RichText::new("Rename this device").strong());
-                ui.add_space(8.0);
-                let rename_response = ui.add(egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0));
-                access_label(ui.ctx(), rename_response.id, "Device name");
-                ui.add_space(8.0);
-                let unchanged = self.rename_buffer.trim().is_empty() || self.rename_buffer.trim() == original.trim();
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!unchanged, egui::Button::new("Save")).clicked() {
-                        outcome = Some("save-rename".to_string());
+                let unchanged_probe = self.rename_buffer.trim().is_empty() || self.rename_buffer.trim() == original.trim();
+                egui::Modal::new(egui::Id::new("modal-rename")).show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.label(egui::RichText::new("Rename this device").size(17.0).family(semibold_family()));
+                    ui.add_space(12.0);
+                    let rename_response = ui.add(egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0));
+                    access_label(ui.ctx(), rename_response.id, "Device name");
+                    if unchanged_probe {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Enter a new name to save.").size(12.5).color(caption_color(dark)));
                     }
-                    if ui.button("Cancel").clicked() {
-                        outcome = Some("cancel".to_string());
-                    }
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("Cancel").size(14.0)).clicked() {
+                            outcome = Some("cancel".to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let save = primary_button_enabled(ui, "Save", !unchanged_probe);
+                            access_label(ui.ctx(), save.id, "Save");
+                            if save.clicked() {
+                                outcome = Some("save-rename".to_string());
+                            }
+                        });
+                    });
                 });
-                if unchanged {
-                    ui.small("Enter a new name to save.");
-                }
             }
             Modal::Hours { start, end } => {
-                ui.label(egui::RichText::new("When to sync").strong());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("From (24-hour, for example 23:00)");
-                    let start_response = ui.add(egui::TextEdit::singleline(start).desired_width(60.0));
-                    access_label(ui.ctx(), start_response.id, "From, 24-hour, for example 23:00");
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Until");
-                    let end_response = ui.add(egui::TextEdit::singleline(end).desired_width(60.0));
-                    access_label(ui.ctx(), end_response.id, "Until");
-                });
-                ui.small("Start equal to end means all day. Windows may cross midnight.");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        outcome = Some("save-hours".to_string());
-                    }
-                    if ui.button("Cancel").clicked() {
-                        outcome = Some("cancel".to_string());
-                    }
+                egui::Modal::new(egui::Id::new("modal-hours")).show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.label(egui::RichText::new("When to sync").size(17.0).family(semibold_family()));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("From").size(14.0));
+                        let start_response = ui.add(egui::TextEdit::singleline(start).desired_width(60.0).hint_text("23:00"));
+                        access_label(ui.ctx(), start_response.id, "From, 24-hour, for example 23:00");
+                        ui.label(egui::RichText::new("Until").size(14.0));
+                        let end_response = ui.add(egui::TextEdit::singleline(end).desired_width(60.0).hint_text("07:00"));
+                        access_label(ui.ctx(), end_response.id, "Until");
+                    });
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("24-hour times. Start equal to end means all day. Windows may cross midnight.").size(12.5).color(caption_color(dark)));
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("Cancel").size(14.0)).clicked() {
+                            outcome = Some("cancel".to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let save = primary_button(ui, "Save");
+                            access_label(ui.ctx(), save.id, "Save");
+                            if save.clicked() {
+                                outcome = Some("save-hours".to_string());
+                            }
+                        });
+                    });
                 });
             }
             Modal::Speed { upload, custom } => {
-                ui.label(egui::RichText::new(if *upload { "Upload speed" } else { "Download speed" }).strong());
-                ui.add_space(8.0);
-                for (label, value) in [("No limit", 0i64), ("Gentle, 1 MB/s", 1024), ("Balanced, 5 MB/s", 5120)] {
-                    if ui.button(label).clicked() {
-                        outcome = Some(format!("speed:{}:{}", upload, value));
-                    }
-                    ui.add_space(2.0);
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Custom, KB/s");
-                    let custom_response = ui.add(egui::TextEdit::singleline(custom).desired_width(80.0));
-                    access_label(ui.ctx(), custom_response.id, "Custom speed in KB/s");
-                    if ui.button("Set").clicked() {
-                        outcome = Some(format!("speed-custom:{}", upload));
-                    }
+                let is_upload = *upload;
+                egui::Modal::new(egui::Id::new("modal-speed")).show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.label(egui::RichText::new(if is_upload { "Custom upload speed" } else { "Custom download speed" }).size(17.0).family(semibold_family()));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Kilobytes per second").size(14.0));
+                        let custom_response = ui.add(egui::TextEdit::singleline(custom).desired_width(90.0));
+                        access_label(ui.ctx(), custom_response.id, "Custom speed in KB/s");
+                    });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(egui::RichText::new("Cancel").size(14.0)).clicked() {
+                            outcome = Some("cancel".to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let set = primary_button(ui, "Set");
+                            access_label(ui.ctx(), set.id, "Set");
+                            if set.clicked() {
+                                outcome = Some("speed-custom".to_string());
+                            }
+                        });
+                    });
                 });
-                ui.add_space(8.0);
-                if ui.button("Cancel").clicked() {
-                    outcome = Some("cancel".to_string());
-                }
             }
             Modal::None => {}
         }
+        self.handle_modal_outcome(outcome);
+    }
+
+    fn handle_modal_outcome(&mut self, outcome: Option<String>) {
         if let Some(o) = outcome.clone() {
             if let Some(rest) = o.strip_prefix("speed:") {
                 let mut parts = rest.split(':');
@@ -1303,14 +1984,13 @@ impl RoosyncApp {
                 self.send(Command::SetSpeed { upload, kbps: value });
                 return;
             }
-            if let Some(upload) = o.strip_prefix("speed-custom:") {
-                let is_upload = upload == "true";
-                if let Modal::Speed { custom, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+            if o == "speed-custom" {
+                if let Modal::Speed { custom, upload } = std::mem::replace(&mut self.modal, Modal::None) {
                     match custom.trim().parse::<i64>() {
-                        Ok(v) if v >= 0 => self.send(Command::SetSpeed { upload: is_upload, kbps: v }),
+                        Ok(v) if v >= 0 => self.send(Command::SetSpeed { upload, kbps: v }),
                         _ => {
                             self.state.status_line = "Enter a whole number of KB/s.".to_string();
-                            self.modal = Modal::Speed { upload: is_upload, custom };
+                            self.modal = Modal::Speed { upload, custom };
                         }
                     }
                 }
@@ -1319,7 +1999,7 @@ impl RoosyncApp {
         }
         match outcome.as_deref() {
             Some("cancel") => self.modal = Modal::None,
-            Some("pick") => {
+            Some("pick-add") => {
                 self.send(Command::PickFolder);
             }
             Some("add-path") => {
@@ -1327,32 +2007,7 @@ impl RoosyncApp {
                 if path.is_empty() {
                     self.state.status_line = "Enter a folder path.".to_string();
                 } else if let Modal::Browse { canonical, display } = std::mem::replace(&mut self.modal, Modal::None) {
-                    if !self.share_rows.iter().any(|r| roosync::pair::same_resolved_path(&r.row.folder.resolved_path, &path)) {
-                        let base = std::path::Path::new(&path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.clone());
-                        let row = roosync::pair::FolderRow {
-                            folder: roosync::pair::FolderEntry {
-                                id: String::new(),
-                                label: String::new(),
-                                path: path.clone(),
-                                resolved_path: path.clone(),
-                                folder_type: String::new(),
-                                devices: Vec::new(),
-                            },
-                            row: format!("{} - {} [new folder]", base, path),
-                            key: format!("new:{}", path),
-                            shared: false,
-                            new_path: true,
-                        };
-                        self.share_rows.push(ShareRow {
-                            row,
-                            needs_password: false,
-                            checked: true,
-                            password: String::new(),
-                        });
-                    }
+                    self.add_share_path(&path);
                     self.browse_buffer.clear();
                     self.modal = Modal::ChooseFolders { canonical, display };
                 }
@@ -1420,7 +2075,6 @@ impl RoosyncApp {
         }
     }
 }
-
 
 fn access_label(ctx: &egui::Context, id: egui::Id, label: &str) {
     ctx.accesskit_node_builder(id, |node| {
