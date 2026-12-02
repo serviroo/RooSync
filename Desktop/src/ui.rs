@@ -1,113 +1,600 @@
 use eframe::egui;
-use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::mpsc;
 
 pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RooSync")
-            .with_inner_size([520.0, 640.0]),
+            .with_inner_size([560.0, 680.0]),
         ..Default::default()
     };
     eframe::run_native(
         "RooSync",
         options,
-        Box::new(move |_cc| Ok(Box::new(RoosyncApp::new(invite.clone())))),
+        Box::new(move |cc| Ok(Box::new(RoosyncApp::new(invite.clone(), cc.egui_ctx.clone())))),
     )
     .map_err(|e| format!("could not open the RooSync window: {}", e))
 }
 
-#[derive(Deserialize, Default, Clone)]
-struct DeviceConfig {
-    #[serde(rename = "deviceID", default)]
-    device_id: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    addresses: Vec<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct Connections {
-    #[serde(default)]
-    connections: HashMap<String, ConnectionEntry>,
-}
-
-#[derive(Deserialize, Default)]
-struct ConnectionEntry {
-    #[serde(default)]
-    connected: bool,
-}
-
-#[derive(Deserialize, Default)]
-struct SystemStatusLite {
-    #[serde(rename = "myID", default)]
-    my_id: String,
-}
-
-struct DeviceRow {
+#[derive(Clone, Default)]
+pub struct DeviceRow {
     name: String,
     id: String,
     presence: String,
-    paired: bool,
 }
 
-enum SetupState {
-    Ready,
-    EngineDown,
-    StockEngine,
-    TailscaleMissing,
-    TailscaleSignIn(String),
-    NoApi(String),
+#[derive(Clone, Default)]
+struct UiState {
+    setup: String,
+    setup_detail: String,
+    rows: Vec<DeviceRow>,
+    peers: Vec<(String, bool)>,
+    unshared: Vec<(String, String)>,
+    agent_registered: bool,
+    settings: roosync::settings::PersistedSettings,
+    status_line: String,
+    my_id: String,
+    my_name: String,
+    send_kbps: i64,
+    recv_kbps: i64,
+    local_announce: bool,
+    relays: bool,
+    gui_address: String,
+    gui_tls: bool,
+    has_battery: bool,
+}
+
+enum Command {
+    Refresh,
+    StartSync,
+    SwitchProfile,
+    SignInTailscale,
+    InstallTailscale,
+    GenerateInvite,
+    ReviewInvite(roosync::invite::Invite),
+    ResolvePeer(String),
+    Connect(roosync::invite::Invite),
+    LoadFolderRows { canonical: String, display: String },
+    ShareFolders { canonical: String, display: String, chosen: Vec<(roosync::pair::FolderRow, String)> },
+    Rename { canonical: String, name: String },
+    SetSpeed { upload: bool, kbps: i64 },
+    ToggleSchedule(bool),
+    SaveHours { start: i64, end: i64 },
+    TogglePower(bool),
+    ToggleLan(bool),
+    ToggleLocalAnnounce(bool),
+    ToggleRelays(bool),
+    ToggleRegister(bool),
+    SetMyName(String),
+    LoadFolderStatus,
+    OpenAdvanced,
+    PickFolder,
+    Stop,
+}
+
+enum Event {
+    State(Box<UiState>),
+    ReviewReady { invite: roosync::invite::Invite, warning: String },
+    InviteCopied(String),
+    FolderRows { canonical: String, display: String, rows: Vec<(roosync::pair::FolderRow, bool)> },
+    FolderStatusLines(Vec<(String, String, String)>),
+    Message(String),
+    PickedFolder(String),
+}
+
+fn build_state() -> UiState {
+    let mut state = UiState {
+        settings: roosync::settings::load_settings().unwrap_or_default(),
+        has_battery: roosync::power::has_battery(),
+        ..Default::default()
+    };
+    state.agent_registered = roosync::register::agent_registered();
+    let client = match roosync::syncconfig::open_local_syncthing() {
+        Ok(c) => c,
+        Err(e) => {
+            state.setup = "down".into();
+            state.status_line = e;
+            return state;
+        }
+    };
+    if !roosync::syncconfig::rest_reachable_now(&client) {
+        state.setup = "down".into();
+        state.status_line = "the sync engine is not running".into();
+        return state;
+    }
+    if let Err(e) = roosync::syncconfig::require_roosync(&client) {
+        state.setup = "stock".into();
+        state.status_line = e;
+        return state;
+    }
+    match roosync::tailscale::tailscale_state() {
+        Err(e) if roosync::tailscale::tailscale_missing(&e) => {
+            state.setup = "no-tailscale".into();
+            state.status_line = e;
+        }
+        Err(e) => {
+            state.status_line = e;
+        }
+        Ok(ts) => {
+            if ts.backend_state != "Running" {
+                state.setup = "sign-in".into();
+                state.setup_detail = ts.backend_state.clone();
+            } else if state.setup.is_empty() {
+                state.setup = "ready".into();
+            }
+            for peer in ts.peers.values() {
+                let name = if peer.host_name.is_empty() {
+                    peer.dns_name.trim_end_matches('.').to_string()
+                } else {
+                    peer.host_name.clone()
+                };
+                state.peers.push((name, peer.online));
+            }
+            state.peers.sort();
+        }
+    }
+    let devices_data = match client.do_request("GET", "/rest/config/devices", None) {
+        Ok(d) => d,
+        Err(_) => return state,
+    };
+    let devices: Vec<serde_json::Value> = serde_json::from_slice(&devices_data).unwrap_or_default();
+    let connections: HashMap<String, bool> = client
+        .do_request("GET", "/rest/system/connections", None)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+        .map(|v| {
+            v.get("connections")
+                .and_then(|c| c.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .map(|(k, val)| (k.clone(), val.get("connected").and_then(|x| x.as_bool()).unwrap_or(false)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let mut last_seen: HashMap<String, i64> = HashMap::new();
+    if let Ok(d) = client.do_request("GET", "/rest/stats/device", None) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&d) {
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj {
+                    if let Some(raw) = val.get("lastSeen").and_then(|x| x.as_str()) {
+                        if !raw.starts_with("1970-01-01") {
+                            if let Ok(secs) = roosync::status::parse_rfc3339_seconds(raw) {
+                                last_seen.insert(k.clone(), secs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let my_id = client
+        .do_request("GET", "/rest/system/status", None)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+        .and_then(|v| v.get("myID").and_then(|x| x.as_str()).map(String::from))
+        .unwrap_or_default();
+    state.my_id = my_id.clone();
+    let now = roosync::status::now_seconds();
+    for device in &devices {
+        let id = device.get("deviceID").and_then(|v| v.as_str()).unwrap_or("");
+        if id == my_id {
+            state.my_name = device.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            continue;
+        }
+        let canonical = roosync::pair::canonical_of(id);
+        if canonical.is_empty() {
+            continue;
+        }
+        let presence = roosync::status::device_presence(id, &connections, &last_seen, now);
+        let short_id: String = canonical.chars().filter(|c| *c != '-').take(14).collect();
+        let name = device.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        state.rows.push(DeviceRow {
+            name: if name.is_empty() { short_id } else { name },
+            id: canonical,
+            presence,
+        });
+    }
+    if let Ok(folders) = roosync::pair::list_folders(&client) {
+        for row in &state.rows {
+            let shared_any = folders.iter().any(|f| {
+                f.devices.iter().any(|d| roosync::pair::canonical_of(d) == row.id)
+            });
+            if !shared_any {
+                state.unshared.push((row.id.clone(), row.name.clone()));
+            }
+        }
+    }
+    if let Ok(d) = client.do_request("GET", "/rest/config/options", None) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&d) {
+            state.send_kbps = v.get("maxSendKbps").and_then(|x| x.as_i64()).unwrap_or(0);
+            state.recv_kbps = v.get("maxRecvKbps").and_then(|x| x.as_i64()).unwrap_or(0);
+            state.local_announce = v.get("localAnnounceEnabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            state.relays = v.get("relaysEnabled").and_then(|x| x.as_bool()).unwrap_or(false);
+        }
+    }
+    if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
+        state.gui_address = config.address.clone();
+        state.gui_tls = config.tls;
+    }
+    state
+}
+
+fn build_folder_status_lines() -> Vec<(String, String, String)> {
+    let mut lines = Vec::new();
+    let Ok(client) = roosync::syncconfig::open_local_syncthing() else { return lines };
+    let Ok(folders) = roosync::pair::list_folders(&client) else { return lines };
+    let connections: HashMap<String, bool> = client
+        .do_request("GET", "/rest/system/connections", None)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+        .map(|v| {
+            v.get("connections")
+                .and_then(|c| c.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .map(|(k, val)| (k.clone(), val.get("connected").and_then(|x| x.as_bool()).unwrap_or(false)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let mut devices: Vec<roosync::pair::DeviceConfig> = Vec::new();
+    if let Ok(d) = client.do_request("GET", "/rest/config/devices", None) {
+        if let Ok(values) = serde_json::from_slice::<Vec<serde_json::Value>>(&d) {
+            for value in values {
+                devices.push(roosync::pair::DeviceConfig {
+                    device_id: value.get("deviceID").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    name: value.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    addresses: Vec::new(),
+                    allowed_networks: Vec::new(),
+                    untrusted: false,
+                    raw: value,
+                });
+            }
+        }
+    }
+    let settings = roosync::settings::load_settings().unwrap_or_default();
+    let pause_reason = roosync::settings::policy_pause_reason(&settings);
+    let now = roosync::status::now_seconds();
+    for folder in &folders {
+        let label = if folder.label.is_empty() { folder.id.clone() } else { folder.label.clone() };
+        let status = roosync::status::fetch_folder_status(&client, &folder.id).unwrap_or_default();
+        let paused = status.state == "paused";
+        let detail = roosync::status::folder_detail(paused, folder, &status, &devices, &connections, &pause_reason, now);
+        lines.push((label, status.summary(), detail));
+    }
+    lines
+}
+
+fn open_review_checks(invite: &roosync::invite::Invite) -> Result<String, String> {
+    let client = roosync::syncconfig::open_local_syncthing()?;
+    roosync::pair::refuse_self_invite(&client, invite)?;
+    let mut warning = String::new();
+    if let Ok(existing) = client.do_request("GET", &roosync::pair::device_config_path(&invite.id), None) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&existing) {
+            let mut facts = Vec::new();
+            if value.get("autoAcceptFolders").and_then(|v| v.as_bool()).unwrap_or(false) {
+                facts.push("auto-accept folders is on for this existing device, so folders it offers may be accepted automatically");
+            }
+            if value.get("introducer").and_then(|v| v.as_bool()).unwrap_or(false) {
+                facts.push("introducer is on for this existing device, so devices it introduces are added automatically");
+            }
+            if !facts.is_empty() {
+                warning = format!("Note: {}.", facts.join("; "));
+            }
+        }
+    }
+    Ok(warning)
+}
+
+fn load_folder_rows_payload(canonical: &str) -> Result<Vec<(roosync::pair::FolderRow, bool)>, String> {
+    let client = roosync::syncconfig::open_local_syncthing()?;
+    let folders = roosync::pair::list_folders(&client)?;
+    let rows = roosync::pair::folder_rows(&folders, canonical);
+    let device = roosync::pair::get_device_config(&client, canonical).ok();
+    let untrusted = device.map(|d| d.untrusted).unwrap_or(false);
+    let chosen_probe: Vec<roosync::pair::FolderRow> = rows.iter().filter(|r| !r.shared).cloned().collect();
+    let needing = roosync::pair::folders_needing_passwords(&client, &chosen_probe).unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let needs = untrusted && needing.contains(&r.key);
+            (r, needs)
+        })
+        .collect())
+}
+
+fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Context) {
+    let send = |tx: &mpsc::Sender<Event>, event: Event| {
+        let _ = tx.send(event);
+        ctx.request_repaint();
+    };
+    while let Ok(command) = rx.recv() {
+        match command {
+            Command::Stop => return,
+            Command::Refresh => {
+                send(&tx, Event::State(Box::new(build_state())));
+            }
+            Command::StartSync => {
+                let message = roosync::engine::ensure_engine_running().err().unwrap_or_default();
+                let mut state = build_state();
+                if !message.is_empty() && state.setup == "down" {
+                    state.status_line = message;
+                }
+                send(&tx, Event::State(Box::new(state)));
+            }
+            Command::SwitchProfile => {
+                let mut message = String::new();
+                if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
+                    let config_path = roosync::syncconfig::syncthing_config_path().unwrap_or_default();
+                    let home = std::path::Path::new(&config_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let _ = roosync::engine::shutdown_via_rest(&client);
+                    if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
+                        roosync::engine::wait_for_port_free(&config, 30);
+                    }
+                    if let Err(e) = roosync::engine::start_engine(&home) {
+                        message = e;
+                    }
+                }
+                let mut state = build_state();
+                if !message.is_empty() {
+                    state.status_line = message;
+                }
+                send(&tx, Event::State(Box::new(state)));
+            }
+            Command::SignInTailscale => {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Ok(binary) = roosync::syncconfig::find_binary(&roosync::tailscale::tailscale_binary_candidates()) {
+                        let url = roosync::register::tailscale_login_url(&binary, &["login"])
+                            .or_else(|_| roosync::register::tailscale_login_url(&binary, &["up"]))
+                            .unwrap_or_default();
+                        if !url.is_empty() {
+                            let _ = roosync::tailscale::open_url(&url);
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("open").args(["-a", "Tailscale"]).spawn();
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if let Ok(binary) = roosync::syncconfig::find_binary(&roosync::tailscale::tailscale_binary_candidates()) {
+                        let ipn = std::path::Path::new(&binary).with_file_name("tailscale-ipn.exe");
+                        if ipn.exists() {
+                            let _ = std::process::Command::new(ipn).spawn();
+                        }
+                    }
+                }
+                send(&tx, Event::State(Box::new(build_state())));
+            }
+            Command::InstallTailscale => {
+                let _ = roosync::tailscale::open_url(roosync::tailscale::tailscale_download_url());
+                send(&tx, Event::Message("The Tailscale download page is open. This window updates when Tailscale is ready.".into()));
+            }
+            Command::GenerateInvite => match roosync::pair::generate_invite() {
+                Ok(invite) => send(&tx, Event::InviteCopied(invite.url())),
+                Err(e) => send(&tx, Event::Message(e)),
+            },
+            Command::ReviewInvite(invite) => match open_review_checks(&invite) {
+                Ok(warning) => send(&tx, Event::ReviewReady { invite, warning }),
+                Err(e) => send(&tx, Event::Message(e)),
+            },
+            Command::ResolvePeer(name) => {
+                let outcome = (|| -> Result<roosync::invite::Invite, String> {
+                    let client = roosync::syncconfig::open_local_syncthing()?;
+                    let status = roosync::tailscale::tailscale_state().map_err(|e| e.to_string())?;
+                    let peer = status
+                        .peers
+                        .values()
+                        .find(|p| {
+                            let n = if p.host_name.is_empty() {
+                                p.dns_name.trim_end_matches('.').to_string()
+                            } else {
+                                p.host_name.clone()
+                            };
+                            n == name
+                        })
+                        .ok_or_else(|| format!("{} is not on the tailnet anymore", name))?;
+                    let ips: Vec<std::net::IpAddr> = peer.tailscale_ips.iter().filter_map(|s| s.parse().ok()).collect();
+                    roosync::pair::resolve_tailnet_identity(&client, &ips, 22000, true)
+                })();
+                match outcome {
+                    Ok(invite) => match open_review_checks(&invite) {
+                        Ok(warning) => send(&tx, Event::ReviewReady { invite, warning }),
+                        Err(e) => send(&tx, Event::Message(e)),
+                    },
+                    Err(e) => send(&tx, Event::Message(e)),
+                }
+            }
+            Command::Connect(invite) => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_local_syncthing()?;
+                    roosync::pair::apply_invite(&client, &invite, false, false)
+                })();
+                match outcome {
+                    Ok(()) => {
+                        let display = invite.fingerprint();
+                        match load_folder_rows_payload(&invite.id) {
+                            Ok(rows) => {
+                                send(&tx, Event::FolderRows { canonical: invite.id.clone(), display, rows });
+                            }
+                            Err(e) => send(&tx, Event::Message(e)),
+                        }
+                        send(&tx, Event::State(Box::new(build_state())));
+                    }
+                    Err(e) => send(&tx, Event::Message(e)),
+                }
+            }
+            Command::LoadFolderRows { canonical, display } => match load_folder_rows_payload(&canonical) {
+                Ok(rows) => send(&tx, Event::FolderRows { canonical, display, rows }),
+                Err(e) => send(&tx, Event::Message(e)),
+            },
+            Command::ShareFolders { canonical, display, chosen } => {
+                let outcome = (|| -> Result<Vec<String>, String> {
+                    let client = roosync::syncconfig::open_local_syncthing()?;
+                    let rows: Vec<roosync::pair::FolderRow> = chosen.iter().map(|(r, _)| r.clone()).collect();
+                    let passwords: HashMap<String, String> = chosen.iter().map(|(r, p)| (r.key.clone(), p.clone())).collect();
+                    roosync::pair::share_chosen_folders(&client, &canonical, &display, &rows, &passwords)
+                })();
+                match outcome {
+                    Ok(shared) => {
+                        send(&tx, Event::Message(format!("Shared {} folder(s) with {}.", shared.len(), display)));
+                        send(&tx, Event::State(Box::new(build_state())));
+                    }
+                    Err(e) => {
+                        send(&tx, Event::Message(e));
+                        match load_folder_rows_payload(&canonical) {
+                            Ok(rows) => send(&tx, Event::FolderRows { canonical, display, rows }),
+                            Err(e2) => send(&tx, Event::Message(e2)),
+                        }
+                    }
+                }
+            }
+            Command::Rename { canonical, name } => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_local_syncthing()?;
+                    let body = serde_json::json!({ "name": name });
+                    client.do_request("PATCH", &roosync::pair::device_config_path(&canonical), Some(body.to_string().as_bytes()))?;
+                    Ok(())
+                })();
+                let mut state = build_state();
+                state.status_line = match outcome {
+                    Ok(()) => "Name saved.".into(),
+                    Err(e) => e,
+                };
+                send(&tx, Event::State(Box::new(state)));
+            }
+            Command::SetMyName(name) => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_local_syncthing()?;
+                    let my_id = client
+                        .do_request("GET", "/rest/system/status", None)
+                        .ok()
+                        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+                        .and_then(|v| v.get("myID").and_then(|x| x.as_str()).map(String::from))
+                        .unwrap_or_default();
+                    let body = serde_json::json!({ "name": name });
+                    client.do_request("PATCH", &roosync::pair::device_config_path(&my_id), Some(body.to_string().as_bytes()))?;
+                    Ok(())
+                })();
+                let mut state = build_state();
+                state.status_line = match outcome {
+                    Ok(()) => "Name saved.".into(),
+                    Err(e) => e,
+                };
+                send(&tx, Event::State(Box::new(state)));
+            }
+            Command::SetSpeed { upload, kbps } => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_local_syncthing()?;
+                    let key = if upload { "maxSendKbps" } else { "maxRecvKbps" };
+                    let body = serde_json::json!({ key: kbps });
+                    client.do_request("PATCH", "/rest/config/options", Some(body.to_string().as_bytes()))?;
+                    Ok(())
+                })();
+                let mut state = build_state();
+                state.status_line = match outcome {
+                    Ok(()) => "Speed saved.".into(),
+                    Err(e) => e,
+                };
+                send(&tx, Event::State(Box::new(state)));
+            }
+            Command::ToggleSchedule(enabled) => {
+                let result = roosync::mutate_and_apply(|s| s.schedule_enabled = enabled);
+                send_state_with_settings(&tx, result.err());
+            }
+            Command::SaveHours { start, end } => {
+                let result = roosync::mutate_and_apply(|s| {
+                    s.window_start_minutes = start;
+                    s.window_end_minutes = end;
+                    s.schedule_enabled = true;
+                });
+                send_state_with_settings(&tx, result.err());
+            }
+            Command::TogglePower(on) => {
+                let result = roosync::mutate_and_apply(|s| s.wait_for_power = on);
+                send_state_with_settings(&tx, result.err());
+            }
+            Command::ToggleLan(on) => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_local_syncthing()?;
+                    roosync::policy::apply_lan_restriction(&client, on)
+                })();
+                send_state_with_settings(&tx, outcome.err());
+            }
+            Command::ToggleLocalAnnounce(on) => {
+                let outcome = patch_options(&serde_json::json!({ "localAnnounceEnabled": on }));
+                send_state_with_settings(&tx, outcome.err());
+            }
+            Command::ToggleRelays(on) => {
+                let outcome = patch_options(&serde_json::json!({ "relaysEnabled": on }));
+                send_state_with_settings(&tx, outcome.err());
+            }
+            Command::ToggleRegister(on) => {
+                let result = if on {
+                    roosync::register::register_agent()
+                } else {
+                    roosync::register::unregister_agent()
+                };
+                send_state_with_settings(&tx, result.err());
+            }
+            Command::LoadFolderStatus => {
+                send(&tx, Event::FolderStatusLines(build_folder_status_lines()));
+            }
+            Command::OpenAdvanced => {
+                if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
+                    let scheme = if config.tls { "https" } else { "http" };
+                    let hostport = config.address.trim_start_matches("unix://");
+                    let _ = roosync::tailscale::open_url(&format!("{}://{}", scheme, hostport));
+                }
+            }
+            Command::PickFolder => {
+                if let Some(path) = pick_folder_dialog() {
+                    send(&tx, Event::PickedFolder(path));
+                }
+            }
+        }
+    }
+}
+
+fn patch_options(body: &serde_json::Value) -> Result<(), String> {
+    let client = roosync::syncconfig::open_local_syncthing()?;
+    client.do_request("PATCH", "/rest/config/options", Some(body.to_string().as_bytes()))?;
+    Ok(())
+}
+
+fn send_state_with_settings(tx: &mpsc::Sender<Event>, err: Option<String>) {
+    let mut state = build_state();
+    if let Some(e) = err {
+        state.status_line = e;
+    }
+    let _ = tx.send(Event::State(Box::new(state)));
 }
 
 enum Modal {
     None,
-    Hours {
-        start: String,
-        end: String,
-    },
-    Speed {
-        upload: bool,
-        custom: String,
-    },
-    Review {
-        invite: roosync::invite::Invite,
-        warning: String,
-    },
-    ChooseFolders {
-        canonical: String,
-        display: String,
-    },
-    Rename {
-        canonical: String,
-        original: String,
-    },
+    Review { invite: roosync::invite::Invite, warning: String },
+    ChooseFolders { canonical: String, display: String },
+    Rename { canonical: String, original: String },
+    RenameSelf { original: String },
+    Hours { start: String, end: String },
+    Speed { upload: bool, custom: String },
+    Browse { canonical: String, display: String },
 }
 
-struct FolderShareRow {
+struct ShareRow {
     row: roosync::pair::FolderRow,
-    checked: bool,
     needs_password: bool,
+    checked: bool,
     password: String,
-}
-
-struct RoosyncApp {
-    invite: Option<String>,
-    modal: Modal,
-    paste_buffer: String,
-    rename_buffer: String,
-    share_rows: Vec<FolderShareRow>,
-    share_message: String,
-    unshared_devices: Vec<(String, String)>,
-    rows: Vec<DeviceRow>,
-    tailscale_peers: Vec<(String, bool)>,
-    setup: SetupState,
-    status_line: String,
-    agent_registered: bool,
-    last_refresh: std::time::Instant,
-    screen: Screen,
-    settings: roosync::settings::PersistedSettings,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -117,271 +604,115 @@ enum Screen {
     Settings,
 }
 
+struct RoosyncApp {
+    tx: mpsc::Sender<Command>,
+    rx: mpsc::Receiver<Event>,
+    state: UiState,
+    have_state: bool,
+    waiting_since: Option<std::time::Instant>,
+    last_refresh_sent: std::time::Instant,
+    screen: Screen,
+    modal: Modal,
+    paste_buffer: String,
+    rename_buffer: String,
+    browse_buffer: String,
+    share_rows: Vec<ShareRow>,
+    folder_lines: Vec<(String, String, String)>,
+    folder_lines_loading: bool,
+}
+
 impl RoosyncApp {
-    fn new(invite: Option<String>) -> Self {
+    fn new(invite: Option<String>, ctx: egui::Context) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let (event_tx, event_rx) = mpsc::channel::<Event>();
+        std::thread::spawn(move || worker(cmd_rx, event_tx, ctx));
         let mut app = RoosyncApp {
-            invite,
+            tx: cmd_tx,
+            rx: event_rx,
+            state: UiState::default(),
+            have_state: false,
+            waiting_since: None,
+            last_refresh_sent: std::time::Instant::now(),
+            screen: Screen::Devices,
             modal: Modal::None,
             paste_buffer: String::new(),
             rename_buffer: String::new(),
+            browse_buffer: String::new(),
             share_rows: Vec::new(),
-            share_message: String::new(),
-            unshared_devices: Vec::new(),
-            rows: Vec::new(),
-            tailscale_peers: Vec::new(),
-            setup: SetupState::NoApi("loading".into()),
-            status_line: String::new(),
-            agent_registered: false,
-            last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(60),
-            screen: Screen::Devices,
-            settings: roosync::settings::load_settings().unwrap_or_default(),
+            folder_lines: Vec::new(),
+            folder_lines_loading: false,
         };
-        app.refresh();
+        app.send(Command::Refresh);
+        if let Some(raw) = invite {
+            if let Ok(parsed) = roosync::invite::parse_invite(&raw) {
+                app.send(Command::ReviewInvite(parsed));
+            }
+        }
         app
     }
 
-    fn refresh(&mut self) {
-        self.last_refresh = std::time::Instant::now();
-        self.rows.clear();
-        self.tailscale_peers.clear();
-        self.agent_registered = roosync::register::agent_registered();
-        let client = match roosync::syncconfig::open_local_syncthing() {
-            Ok(c) => c,
-            Err(e) => {
-                self.setup = SetupState::EngineDown;
-                self.status_line = e;
-                return;
-            }
-        };
-        if !roosync::syncconfig::rest_reachable_now(&client) {
-            self.setup = SetupState::EngineDown;
-            self.status_line = "the sync engine is not running".into();
-            return;
-        }
-        if let Err(e) = roosync::syncconfig::require_roosync(&client) {
-            self.setup = SetupState::StockEngine;
-            self.status_line = e;
-            return;
-        }
-        match roosync::tailscale::tailscale_state() {
-            Err(e) if roosync::tailscale::tailscale_missing(&e) => {
-                self.setup = SetupState::TailscaleMissing;
-                self.status_line = e;
-                return;
-            }
-            Err(e) => {
-                self.status_line = e;
-            }
-            Ok(status) => {
-                if status.backend_state != "Running" {
-                    self.setup = SetupState::TailscaleSignIn(status.backend_state.clone());
-                } else {
-                    self.setup = SetupState::Ready;
-                }
-                for peer in status.peers.values() {
-                    let name = if peer.host_name.is_empty() { peer.dns_name.trim_end_matches('.').to_string() } else { peer.host_name.clone() };
-                    self.tailscale_peers.push((name, peer.online));
-                }
-                self.tailscale_peers.sort();
-            }
-        }
-        let devices_data = match client.do_request("GET", "/rest/config/devices", None) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        let devices: Vec<DeviceConfig> = serde_json::from_slice(&devices_data).unwrap_or_default();
-        let connections: Connections = client
-            .do_request("GET", "/rest/system/connections", None)
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        let stats: HashMap<String, serde_json::Value> = client
-            .do_request("GET", "/rest/stats/device", None)
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        let my_id = client
-            .do_request("GET", "/rest/system/status", None)
-            .ok()
-            .and_then(|d| serde_json::from_slice::<SystemStatusLite>(&d).ok())
-            .map(|s| s.my_id)
-            .unwrap_or_default();
-        for device in devices {
-            if device.device_id == my_id {
-                continue;
-            }
-            let canonical = roosync::policy::canonical_of(&device.device_id);
-            if canonical.is_empty() {
-                continue;
-            }
-            let connected = connections
-                .connections
-                .get(&device.device_id)
-                .map(|c| c.connected)
-                .unwrap_or(false);
-            let presence = if connected {
-                "Connected".to_string()
-            } else {
-                let last_seen = stats
-                    .get(&device.device_id)
-                    .and_then(|v| v.get("lastSeen"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                presence_text(last_seen)
-            };
-            let short_id: String = canonical.chars().filter(|c| *c != '-').take(14).collect();
-            let name = if device.name.is_empty() { short_id } else { device.name.clone() };
-            self.rows.push(DeviceRow {
-                name,
-                id: canonical,
-                presence,
-                paired: true,
-            });
-        }
-        self.unshared_devices.clear();
-        if let Ok(folders) = roosync::pair::list_folders(&client) {
-            for row in &self.rows {
-                let shared_any = folders.iter().any(|f| {
-                    f.devices.iter().any(|d| roosync::pair::canonical_of(d) == row.id)
-                });
-                if !shared_any {
-                    self.unshared_devices.push((row.id.clone(), row.name.clone()));
-                }
-            }
+    fn send(&mut self, command: Command) {
+        if self.tx.send(command).is_ok() {
+            self.waiting_since = Some(std::time::Instant::now());
         }
     }
 
-    fn open_review(&mut self, invite: roosync::invite::Invite) {
-        let client = match roosync::syncconfig::open_local_syncthing() {
-            Ok(c) => c,
-            Err(e) => {
-                self.status_line = e;
-                return;
-            }
-        };
-        if let Err(e) = roosync::pair::refuse_self_invite(&client, &invite) {
-            self.status_line = e;
-            return;
-        }
-        let mut warning = String::new();
-        if let Ok(existing) = client.do_request("GET", &roosync::pair::device_config_path(&invite.id), None) {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&existing) {
-                let mut facts = Vec::new();
-                if value.get("autoAcceptFolders").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    facts.push("auto-accept folders is on for this existing device, so folders it offers may be accepted automatically");
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::State(state) => {
+                    self.state = *state;
+                    self.have_state = true;
+                    self.waiting_since = None;
                 }
-                if value.get("introducer").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    facts.push("introducer is on for this existing device, so devices it introduces are added automatically");
+                Event::ReviewReady { invite, warning } => {
+                    self.modal = Modal::Review { invite, warning };
                 }
-                if !facts.is_empty() {
-                    warning = format!("Note: {}.", facts.join("; "));
+                Event::InviteCopied(url) => {
+                    self.state.status_line = format!("Invite copied: {}", url);
+                }
+                Event::FolderRows { canonical, display, rows } => {
+                    self.share_rows = rows
+                        .into_iter()
+                        .map(|(r, needs)| ShareRow {
+                            row: r,
+                            needs_password: needs,
+                            checked: false,
+                            password: String::new(),
+                        })
+                        .collect();
+                    self.modal = Modal::ChooseFolders { canonical, display };
+                    self.waiting_since = None;
+                }
+                Event::FolderStatusLines(lines) => {
+                    self.folder_lines = lines;
+                    self.folder_lines_loading = false;
+                }
+                Event::Message(message) => {
+                    self.state.status_line = message;
+                    self.waiting_since = None;
+                }
+                Event::PickedFolder(path) => {
+                    if !path.is_empty() {
+                        self.browse_buffer = path;
+                    }
                 }
             }
         }
-        self.modal = Modal::Review { invite, warning };
     }
-
-    fn open_choose_folders(&mut self, canonical: String, display: String) {
-        let client = match roosync::syncconfig::open_local_syncthing() {
-            Ok(c) => c,
-            Err(e) => {
-                self.status_line = e;
-                return;
-            }
-        };
-        let folders = match roosync::pair::list_folders(&client) {
-            Ok(f) => f,
-            Err(e) => {
-                self.status_line = e;
-                return;
-            }
-        };
-        let rows = roosync::pair::folder_rows(&folders, &canonical);
-        let device = roosync::pair::get_device_config(&client, &canonical).ok();
-        let untrusted = device.map(|d| d.untrusted).unwrap_or(false);
-        let chosen_probe: Vec<roosync::pair::FolderRow> = rows.iter().filter(|r| !r.shared).cloned().collect();
-        let needing = roosync::pair::folders_needing_passwords(&client, &chosen_probe).unwrap_or_default();
-        self.share_rows = rows
-            .into_iter()
-            .map(|r| FolderShareRow {
-                needs_password: untrusted && needing.contains(&r.key),
-                row: r,
-                checked: false,
-                password: String::new(),
-            })
-            .collect();
-        self.share_message.clear();
-        self.modal = Modal::ChooseFolders { canonical, display };
-    }
-}
-
-fn presence_text(last_seen: &str) -> String {
-    if last_seen.is_empty() || last_seen.starts_with("1970-01-01") {
-        return "Never connected".into();
-    }
-    if let Ok(secs) = parse_rfc3339_seconds(last_seen) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let delta = now - secs;
-        if delta < 45 {
-            return "Connected".into();
-        }
-        if delta < 90 {
-            return "Last seen just now".into();
-        }
-        let minutes = delta / 60;
-        if minutes < 90 {
-            return format!("Last seen {} minutes ago", minutes);
-        }
-        let hours = minutes / 60;
-        if hours < 48 {
-            return format!("Last seen {} hours ago", hours);
-        }
-        let days = hours / 24;
-        return format!("Last seen {} days ago", days);
-    }
-    "Never connected".into()
-}
-
-fn parse_rfc3339_seconds(raw: &str) -> Result<i64, ()> {
-    let trimmed = raw.trim_end_matches('Z');
-    let (date, time) = trimmed.split_once('T').ok_or(())?;
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let month: i64 = date_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let day: i64 = date_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let time_main = time.split(['+', '-']).next().unwrap_or(time);
-    let time_main = time_main.split('.').next().unwrap_or(time_main);
-    let mut time_parts = time_main.split(':');
-    let hour: i64 = time_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let minute: i64 = time_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let second: i64 = time_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let mut days: i64 = 0;
-    let mut y = 1970;
-    while y < year {
-        days += if leap(y) { 366 } else { 365 };
-        y += 1;
-    }
-    let month_days = [31, 28 + leap(year) as i64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 0..(month - 1) {
-        days += month_days[m as usize];
-    }
-    days += day - 1;
-    Ok(days * 86400 + hour * 3600 + minute * 60 + second)
-}
-
-fn leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 impl eframe::App for RoosyncApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_refresh.elapsed() > std::time::Duration::from_secs(15) {
-            self.refresh();
+        self.drain_events();
+        if self.waiting_since.is_none() && self.last_refresh_sent.elapsed() > std::time::Duration::from_secs(15) {
+            self.last_refresh_sent = std::time::Instant::now();
+            let _ = self.tx.send(Command::Refresh);
+            if self.screen == Screen::Folders {
+                let _ = self.tx.send(Command::LoadFolderStatus);
+            }
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -393,6 +724,8 @@ impl eframe::App for RoosyncApp {
                 }
                 if ui.selectable_label(self.screen == Screen::Folders, "Folders").clicked() {
                     self.screen = Screen::Folders;
+                    self.folder_lines_loading = true;
+                    let _ = self.tx.send(Command::LoadFolderStatus);
                 }
                 if ui.selectable_label(self.screen == Screen::Settings, "Settings").clicked() {
                     self.screen = Screen::Settings;
@@ -402,6 +735,14 @@ impl eframe::App for RoosyncApp {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
+            let waiting = self
+                .waiting_since
+                .map(|since| since.elapsed() > std::time::Duration::from_secs(2))
+                .unwrap_or(false);
+            if waiting {
+                ui.label(egui::RichText::new("Waiting for the sync engine").weak());
+                ui.add_space(8.0);
+            }
             if !matches!(self.modal, Modal::None) {
                 self.modal_screen(ui);
                 return;
@@ -417,83 +758,58 @@ impl eframe::App for RoosyncApp {
 
 impl RoosyncApp {
     fn devices_screen(&mut self, ui: &mut egui::Ui) {
-        match &self.setup {
-            SetupState::EngineDown => {
+        let mut actions: Vec<Command> = Vec::new();
+        match self.state.setup.as_str() {
+            "down" => {
                 ui.label("Sync is not running on this computer.");
                 if ui.button("Start sync").clicked() {
-                    self.status_line = roosync::engine::ensure_engine_running().err().unwrap_or_default();
-                    self.refresh();
+                    actions.push(Command::StartSync);
                 }
             }
-            SetupState::StockEngine => {
+            "stock" => {
                 ui.label("This profile runs a stock syncthing without the RooSync extension.");
                 ui.label("Switching shuts the running syncthing down through its own API and starts the RooSync engine on the same profile. Your configuration, devices and folders stay exactly as they are.");
                 if ui.button("Switch this profile to RooSync").clicked() {
-                    if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-                        let config_path = roosync::syncconfig::syncthing_config_path().unwrap_or_default();
-                        let home = std::path::Path::new(&config_path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                        let _ = roosync::engine::shutdown_via_rest(&client);
-                        if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
-                            roosync::engine::wait_for_port_free(&config, 30);
-                        }
-                        let _ = roosync::engine::start_engine(&home);
-                        self.refresh();
-                    }
+                    actions.push(Command::SwitchProfile);
                 }
             }
-            SetupState::TailscaleMissing => {
+            "no-tailscale" => {
                 ui.label("Tailscale is not installed. RooSync pairs devices over your tailnet.");
                 if ui.button("Install Tailscale").clicked() {
-                    let _ = roosync::tailscale::open_url(roosync::tailscale::tailscale_download_url());
+                    actions.push(Command::InstallTailscale);
                 }
             }
-            SetupState::TailscaleSignIn(state) => {
-                ui.label(format!("Tailscale is installed but not connected ({}).", state));
+            "sign-in" => {
+                ui.label(format!("Tailscale is installed but not connected ({}).", self.state.setup_detail));
                 if ui.button("Sign in to Tailscale").clicked() {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Ok(binary) = roosync::syncconfig::find_binary(&roosync::tailscale::tailscale_binary_candidates()) {
-                            let url = roosync::register::tailscale_login_url(&binary, &["login"])
-                                .or_else(|_| roosync::register::tailscale_login_url(&binary, &["up"]))
-                                .unwrap_or_default();
-                            if !url.is_empty() {
-                                let _ = roosync::tailscale::open_url(&url);
-                            }
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = std::process::Command::new("open").args(["-a", "Tailscale"]).spawn();
-                    }
+                    actions.push(Command::SignInTailscale);
                 }
             }
-            SetupState::NoApi(detail) => {
-                ui.label(format!("The sync engine is not answering yet: {}", detail));
-            }
-            SetupState::Ready => {}
+            _ => {}
         }
-        if !self.status_line.is_empty() && !matches!(self.setup, SetupState::Ready) {
+        if !self.state.status_line.is_empty() && self.state.setup != "ready" {
             ui.add_space(4.0);
-            ui.small(&self.status_line);
+            ui.small(&self.state.status_line);
         }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
-        let mut actions = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            if !self.rows.is_empty() {
+            if !self.state.rows.is_empty() {
                 ui.label(egui::RichText::new("Paired devices").strong());
                 ui.add_space(4.0);
-                for row in &self.rows {
+                let rows = self.state.rows.clone();
+                for row in &rows {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&row.name).size(13.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(egui::RichText::new(&row.presence).size(13.0).weak());
                             if ui.small_button("Rename").clicked() {
-                                actions.push(format!("rename:{}", row.id));
+                                self.rename_buffer = row.name.clone();
+                                self.modal = Modal::Rename { canonical: row.id.clone(), original: row.name.clone() };
                             }
                             if ui.small_button("Folders").clicked() {
-                                actions.push(format!("folders:{}", row.id));
+                                actions.push(Command::LoadFolderRows { canonical: row.id.clone(), display: row.name.clone() });
                             }
                         });
                     });
@@ -501,11 +817,12 @@ impl RoosyncApp {
                 }
                 ui.add_space(8.0);
             }
-            if !self.tailscale_peers.is_empty() {
+            if !self.state.peers.is_empty() {
                 ui.label(egui::RichText::new("On your tailnet").strong());
                 ui.add_space(4.0);
-                for (name, online) in &self.tailscale_peers {
-                    let already = self.rows.iter().any(|r| !r.name.is_empty() && &r.name == name);
+                let peers = self.state.peers.clone();
+                for (name, online) in &peers {
+                    let already = self.state.rows.iter().any(|r| r.name == *name);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(name).size(13.0));
                         if !online {
@@ -513,7 +830,7 @@ impl RoosyncApp {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !already && ui.small_button("Connect").clicked() {
-                                actions.push(format!("connect:{}", name));
+                                actions.push(Command::ResolvePeer(name.clone()));
                             }
                         });
                     });
@@ -521,19 +838,19 @@ impl RoosyncApp {
                 }
                 ui.add_space(8.0);
             }
-            if self.rows.is_empty() && self.tailscale_peers.is_empty() && matches!(self.setup, SetupState::Ready) {
+            if self.state.rows.is_empty() && self.state.peers.is_empty() && self.state.setup == "ready" {
                 ui.label("No devices yet. Share an invite with another device, or paste its invite link.");
             }
         });
-        if !self.unshared_devices.is_empty() && matches!(self.setup, SetupState::Ready) {
+        if !self.state.unshared.is_empty() && self.state.setup == "ready" {
             ui.add_space(4.0);
             ui.label(egui::RichText::new("These devices have no shared folders yet").weak());
-            let unshared: Vec<(String, String)> = self.unshared_devices.clone();
+            let unshared = self.state.unshared.clone();
             for (id, name) in unshared {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(&name).size(13.0));
                     if ui.small_button("Choose folders").clicked() {
-                        actions.push(format!("folders:{}", id));
+                        actions.push(Command::LoadFolderRows { canonical: id.clone(), display: name.clone() });
                     }
                 });
             }
@@ -542,68 +859,172 @@ impl RoosyncApp {
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Share invite").clicked() {
-                actions.push("share".to_string());
+                actions.push(Command::GenerateInvite);
             }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Paste invite");
-            let response = ui.add(egui::TextEdit::singleline(&mut self.paste_buffer).desired_width(220.0));
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Paste invite link"));
+            ui.add(egui::TextEdit::singleline(&mut self.paste_buffer).desired_width(220.0));
             if ui.button("Review").clicked() && !self.paste_buffer.trim().is_empty() {
-                actions.push("review-paste".to_string());
-            }
-        });
-        for action in actions {
-            if action == "share" {
-                match roosync::pair::generate_invite() {
-                    Ok(invite) => {
-                        let url = invite.url();
-                        ui.ctx().copy_text(url.clone());
-                        self.status_line = format!("Invite copied: {}", url);
-                    }
-                    Err(e) => self.status_line = e,
-                }
-            } else if action == "review-paste" {
                 match roosync::invite::parse_invite(self.paste_buffer.trim()) {
                     Ok(invite) => {
                         self.paste_buffer.clear();
-                        self.open_review(invite);
+                        actions.push(Command::ReviewInvite(invite));
                     }
-                    Err(e) => self.status_line = format!("This is not a valid RooSync pairing invite: {}", e),
-                }
-            } else if let Some(id) = action.strip_prefix("folders:") {
-                let name = self.rows.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_else(|| id.to_string());
-                self.open_choose_folders(id.to_string(), name);
-            } else if let Some(name) = action.strip_prefix("connect:") {
-                self.status_line = format!("Looking up {} on the tailnet", name);
-                let client = roosync::syncconfig::open_local_syncthing().ok();
-                if let Some(client) = client {
-                    match roosync::tailscale::tailscale_state() {
-                        Ok(status) => {
-                            let peer = status.peers.values().find(|p| {
-                                let n = if p.host_name.is_empty() { p.dns_name.trim_end_matches('.').to_string() } else { p.host_name.clone() };
-                                n == name
-                            });
-                            if let Some(peer) = peer {
-                                {
-                                        let ips: Vec<std::net::IpAddr> = peer.tailscale_ips.iter().filter_map(|s| s.parse().ok()).collect();
-                                        match roosync::pair::resolve_tailnet_identity(&client, &ips, 22000, true) {
-                                        Ok(invite) => self.open_review(invite),
-                                        Err(e) => self.status_line = e,
-                                        }
-                                    }
-                            }
-                        }
-                        Err(e) => self.status_line = e,
+                    Err(e) => {
+                        self.state.status_line = format!("This is not a valid RooSync pairing invite: {}", e);
                     }
-                }
-            } else if let Some(id) = action.strip_prefix("rename:") {
-                if let Some(row) = self.rows.iter().find(|r| r.id == id) {
-                    self.rename_buffer = row.name.clone();
-                    self.modal = Modal::Rename { canonical: id.to_string(), original: row.name.clone() };
                 }
             }
+        });
+        for command in actions {
+            self.send(command);
+        }
+    }
+
+    fn folders_screen(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Folder status").strong());
+        ui.add_space(4.0);
+        if self.folder_lines_loading {
+            ui.label(egui::RichText::new("Loading folder status").weak());
+            return;
+        }
+        if self.folder_lines.is_empty() {
+            ui.label("No folders yet.");
+            return;
+        }
+        for (label, summary, detail) in &self.folder_lines {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(label).size(13.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let caption = if detail.is_empty() { summary.clone() } else { format!("{} · {}", summary, detail) };
+                    ui.label(egui::RichText::new(caption).size(13.0).weak());
+                });
+            });
+            ui.add_space(4.0);
+        }
+    }
+
+    fn settings_screen(&mut self, ui: &mut egui::Ui) {
+        let mut actions: Vec<Command> = Vec::new();
+        ui.label(egui::RichText::new("Settings").strong());
+        ui.add_space(8.0);
+        let when = if self.state.settings.schedule_enabled {
+            format!(
+                "During set hours, {} to {}",
+                roosync::settings::clock12(self.state.settings.window_start_minutes),
+                roosync::settings::clock12(self.state.settings.window_end_minutes)
+            )
+        } else {
+            "Anytime".to_string()
+        };
+        ui.horizontal(|ui| {
+            ui.label("When to sync");
+            ui.label(egui::RichText::new(when).weak());
+            if ui.small_button("Change").clicked() {
+                if self.state.settings.schedule_enabled {
+                    actions.push(Command::ToggleSchedule(false));
+                } else {
+                    actions.push(Command::ToggleSchedule(true));
+                }
+            }
+            if ui.small_button("Edit hours").clicked() {
+                self.modal = Modal::Hours {
+                    start: format!("{:02}:{:02}", self.state.settings.window_start_minutes / 60, self.state.settings.window_start_minutes % 60),
+                    end: format!("{:02}:{:02}", self.state.settings.window_end_minutes / 60, self.state.settings.window_end_minutes % 60),
+                };
+            }
+        });
+        ui.add_space(8.0);
+        if self.state.has_battery {
+            ui.horizontal(|ui| {
+                ui.label("Wait until plugged in");
+                let on = self.state.settings.wait_for_power;
+                ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
+                if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+                    actions.push(Command::TogglePower(!on));
+                }
+            });
+            ui.add_space(8.0);
+        }
+        for upload in [true, false] {
+            let (title, kbps) = if upload {
+                ("Upload speed", self.state.send_kbps)
+            } else {
+                ("Download speed", self.state.recv_kbps)
+            };
+            let current = match kbps {
+                0 => "No limit".to_string(),
+                1024 => "Gentle, 1 MB/s".to_string(),
+                5120 => "Balanced, 5 MB/s".to_string(),
+                other => format!("Custom, {} KB/s", other),
+            };
+            ui.horizontal(|ui| {
+                ui.label(title);
+                ui.label(egui::RichText::new(current).weak());
+                if ui.small_button("Change").clicked() {
+                    self.modal = Modal::Speed { upload, custom: String::new() };
+                }
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Find devices on this network");
+            let on = self.state.local_announce;
+            ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
+            if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+                actions.push(Command::ToggleLocalAnnounce(!on));
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Use relays when a direct link fails");
+            let on = self.state.relays;
+            ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
+            if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+                actions.push(Command::ToggleRelays(!on));
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Only sync on this network");
+            let on = self.state.settings.lan_only;
+            ui.label(egui::RichText::new(if on { "On" } else { "Off" }).weak());
+            if ui.small_button(if on { "Turn off" } else { "Turn on" }).clicked() {
+                actions.push(Command::ToggleLan(!on));
+            }
+        });
+        ui.small("Devices outside this network become unreachable, including over Tailscale.");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("This computer's name");
+            ui.label(egui::RichText::new(&self.state.my_name).weak());
+            if ui.small_button("Change").clicked() {
+                self.rename_buffer = self.state.my_name.clone();
+                self.modal = Modal::RenameSelf { original: self.state.my_name.clone() };
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Start at sign-in");
+            let registered = self.state.agent_registered;
+            ui.label(egui::RichText::new(if registered { "On" } else { "Off" }).weak());
+            if ui.small_button(if registered { "Turn off" } else { "Turn on" }).clicked() {
+                actions.push(Command::ToggleRegister(!registered));
+            }
+        });
+        ui.add_space(8.0);
+        if ui.button("Advanced settings").clicked() {
+            actions.push(Command::OpenAdvanced);
+        }
+        if !self.state.status_line.is_empty() {
+            ui.add_space(8.0);
+            ui.small(&self.state.status_line);
+        }
+        for command in actions {
+            self.send(command);
         }
     }
 
@@ -648,12 +1069,11 @@ impl RoosyncApp {
                         idx += 1;
                         continue;
                     }
-                    ui.horizontal(|ui| {
-                        let mut checked = self.share_rows[idx].checked;
-                        if ui.checkbox(&mut checked, &self.share_rows[idx].row.row).changed() {
-                            self.share_rows[idx].checked = checked;
-                        }
-                    });
+                    let label = self.share_rows[idx].row.row.clone();
+                    let mut checked = self.share_rows[idx].checked;
+                    if ui.checkbox(&mut checked, label).changed() {
+                        self.share_rows[idx].checked = checked;
+                    }
                     if self.share_rows[idx].needs_password && self.share_rows[idx].checked {
                         ui.horizontal(|ui| {
                             ui.add_space(20.0);
@@ -668,25 +1088,43 @@ impl RoosyncApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(format!("Already shared: {}", already.join("; "))).weak());
                 }
-                if !self.share_message.is_empty() {
-                    ui.add_space(4.0);
-                    ui.small(&self.share_message);
-                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Share").clicked() {
                         outcome = Some("share-folders".to_string());
+                    }
+                    if ui.button("Browse for a folder").clicked() {
+                        outcome = Some("browse".to_string());
                     }
                     if ui.button("Not now").clicked() {
                         outcome = Some("cancel".to_string());
                     }
                 });
             }
-            Modal::Rename { canonical: _, original } => {
+            Modal::Browse { .. } => {
+                ui.label(egui::RichText::new("Share another folder").strong());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Folder path");
+                    ui.add(egui::TextEdit::singleline(&mut self.browse_buffer).desired_width(260.0));
+                    if ui.button("Browse").clicked() {
+                        outcome = Some("pick".to_string());
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        outcome = Some("add-path".to_string());
+                    }
+                    if ui.button("Back").clicked() {
+                        outcome = Some("back-to-folders".to_string());
+                    }
+                });
+            }
+            Modal::Rename { original, .. } | Modal::RenameSelf { original } => {
                 ui.label(egui::RichText::new("Rename this device").strong());
                 ui.add_space(8.0);
-                let edit = egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0);
-                ui.add(edit);
+                ui.add(egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0));
                 ui.add_space(8.0);
                 let unchanged = self.rename_buffer.trim().is_empty() || self.rename_buffer.trim() == original.trim();
                 ui.horizontal(|ui| {
@@ -753,16 +1191,16 @@ impl RoosyncApp {
                 let upload = parts.next() == Some("true");
                 let value: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 self.modal = Modal::None;
-                self.set_speed(upload, value);
+                self.send(Command::SetSpeed { upload, kbps: value });
                 return;
             }
             if let Some(upload) = o.strip_prefix("speed-custom:") {
                 let is_upload = upload == "true";
                 if let Modal::Speed { custom, .. } = std::mem::replace(&mut self.modal, Modal::None) {
                     match custom.trim().parse::<i64>() {
-                        Ok(v) if v >= 0 => self.set_speed(is_upload, v),
+                        Ok(v) if v >= 0 => self.send(Command::SetSpeed { upload: is_upload, kbps: v }),
                         _ => {
-                            self.status_line = "Enter a whole number of KB/s.".to_string();
+                            self.state.status_line = "Enter a whole number of KB/s.".to_string();
                             self.modal = Modal::Speed { upload: is_upload, custom };
                         }
                     }
@@ -772,51 +1210,86 @@ impl RoosyncApp {
         }
         match outcome.as_deref() {
             Some("cancel") => self.modal = Modal::None,
+            Some("pick") => {
+                self.send(Command::PickFolder);
+            }
+            Some("add-path") => {
+                let path = self.browse_buffer.trim().to_string();
+                if path.is_empty() {
+                    self.state.status_line = "Enter a folder path.".to_string();
+                } else if let Modal::Browse { canonical, display } = std::mem::replace(&mut self.modal, Modal::None) {
+                    if !self.share_rows.iter().any(|r| roosync::pair::same_resolved_path(&r.row.folder.resolved_path, &path)) {
+                        let base = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.clone());
+                        let row = roosync::pair::FolderRow {
+                            folder: roosync::pair::FolderEntry {
+                                id: String::new(),
+                                label: String::new(),
+                                path: path.clone(),
+                                resolved_path: path.clone(),
+                                folder_type: String::new(),
+                                devices: Vec::new(),
+                            },
+                            row: format!("{} - {} [new folder]", base, path),
+                            key: format!("new:{}", path),
+                            shared: false,
+                            new_path: true,
+                        };
+                        self.share_rows.push(ShareRow {
+                            row,
+                            needs_password: false,
+                            checked: true,
+                            password: String::new(),
+                        });
+                    }
+                    self.browse_buffer.clear();
+                    self.modal = Modal::ChooseFolders { canonical, display };
+                }
+            }
+            Some("back-to-folders") => {
+                if let Modal::Browse { canonical, display } = std::mem::replace(&mut self.modal, Modal::None) {
+                    self.modal = Modal::ChooseFolders { canonical, display };
+                }
+            }
+            Some("browse") => {
+                if let Modal::ChooseFolders { canonical, display } = std::mem::replace(&mut self.modal, Modal::None) {
+                    self.modal = Modal::Browse { canonical, display };
+                }
+            }
             Some("connect") => {
                 if let Modal::Review { invite, .. } = std::mem::replace(&mut self.modal, Modal::None) {
-                    if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-                        match roosync::pair::apply_invite(&client, &invite, false, false) {
-                            Ok(()) => {
-                                let fingerprint = invite.fingerprint();
-                                self.refresh();
-                                self.open_choose_folders(invite.id.clone(), fingerprint);
-                            }
-                            Err(e) => self.status_line = e,
-                        }
-                    }
+                    self.send(Command::Connect(invite));
                 }
             }
             Some("share-folders") => {
                 if let Modal::ChooseFolders { canonical, display } = std::mem::replace(&mut self.modal, Modal::None) {
-                    if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-                        let chosen: Vec<roosync::pair::FolderRow> = self
-                            .share_rows
-                            .iter()
-                            .filter(|r| r.checked && !r.row.shared)
-                            .map(|r| r.row.clone())
-                            .collect();
-                        if chosen.is_empty() {
-                            self.modal = Modal::ChooseFolders { canonical, display };
-                            self.share_message = "No folders checked.".to_string();
-                        } else {
-                            let passwords: std::collections::HashMap<String, String> = self
-                                .share_rows
-                                .iter()
-                                .filter(|r| r.checked)
-                                .map(|r| (r.row.key.clone(), r.password.clone()))
-                                .collect();
-                            match roosync::pair::share_chosen_folders(&client, &canonical, &display, &chosen, &passwords) {
-                                Ok(shared) => {
-                                    self.status_line = format!("Shared {} folder(s) with {}.", shared.len(), display);
-                                    self.refresh();
-                                }
-                                Err(e) => {
-                                    self.status_line = e;
-                                    self.open_choose_folders(canonical, display);
-                                }
-                            }
-                        }
+                    let chosen: Vec<(roosync::pair::FolderRow, String)> = self
+                        .share_rows
+                        .iter()
+                        .filter(|r| r.checked && !r.row.shared)
+                        .map(|r| (r.row.clone(), r.password.clone()))
+                        .collect();
+                    if chosen.is_empty() {
+                        self.state.status_line = "No folders checked.".to_string();
+                        self.modal = Modal::ChooseFolders { canonical, display };
+                    } else {
+                        self.send(Command::ShareFolders { canonical, display, chosen });
                     }
+                }
+            }
+            Some("save-rename") => {
+                match std::mem::replace(&mut self.modal, Modal::None) {
+                    Modal::Rename { canonical, .. } => {
+                        let name = self.rename_buffer.trim().to_string();
+                        self.send(Command::Rename { canonical, name });
+                    }
+                    Modal::RenameSelf { .. } => {
+                        let name = self.rename_buffer.trim().to_string();
+                        self.send(Command::SetMyName(name));
+                    }
+                    _ => {}
                 }
             }
             Some("save-hours") => {
@@ -825,184 +1298,16 @@ impl RoosyncApp {
                     let parsed_end = parse_hhmm(&end);
                     match (parsed_start, parsed_end) {
                         (Some(s), Some(e)) => {
-                            if let Ok(settings) = roosync::mutate_and_apply(|st| {
-                                st.window_start_minutes = s;
-                                st.window_end_minutes = e;
-                                st.schedule_enabled = true;
-                            }) {
-                                self.settings = settings;
-                                self.status_line = "Sync hours saved.".to_string();
-                            }
+                            self.send(Command::SaveHours { start: s, end: e });
                         }
                         _ => {
-                            self.status_line = "Enter times as HH:MM, for example 23:00.".to_string();
+                            self.state.status_line = "Enter times as HH:MM, for example 23:00.".to_string();
                             self.modal = Modal::Hours { start, end };
                         }
                     }
                 }
             }
-            Some("save-rename") => {
-                if let Modal::Rename { canonical, .. } = std::mem::replace(&mut self.modal, Modal::None) {
-                    if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-                        let body = serde_json::json!({ "name": self.rename_buffer.trim() });
-                        match client.do_request("PATCH", &roosync::pair::device_config_path(&canonical), Some(body.to_string().as_bytes())) {
-                            Ok(_) => {
-                                self.status_line = "Name saved.".to_string();
-                                self.refresh();
-                            }
-                            Err(e) => self.status_line = e,
-                        }
-                    }
-                }
-            }
             _ => {}
-        }
-    }
-
-    fn folders_screen(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Folder status").strong());
-        ui.add_space(4.0);
-        if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-            if let Ok(data) = client.do_request("GET", "/rest/config/folders", None) {
-                if let Ok(folders) = serde_json::from_slice::<Vec<serde_json::Value>>(&data) {
-                    for folder in &folders {
-                        let label = folder
-                            .get("label")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| folder.get("id").and_then(|v| v.as_str()))
-                            .unwrap_or("folder")
-                            .to_string();
-                        let paused = folder.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let caption = if paused {
-                            let settings = roosync::settings::load_settings().unwrap_or_default();
-                            let reason = roosync::settings::policy_pause_reason(&settings);
-                            if reason.is_empty() { "Paused".to_string() } else { reason }
-                        } else {
-                            "Sharing".to_string()
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(label).size(13.0));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new(caption).size(13.0).weak());
-                            });
-                        });
-                        ui.add_space(4.0);
-                    }
-                }
-            }
-        }
-    }
-
-    fn settings_screen(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Settings").strong());
-        ui.add_space(8.0);
-        let when = if self.settings.schedule_enabled {
-            format!("During set hours, {} to {}", roosync::settings::clock12(self.settings.window_start_minutes), roosync::settings::clock12(self.settings.window_end_minutes))
-        } else {
-            "Anytime".to_string()
-        };
-        ui.horizontal(|ui| {
-            ui.label("When to sync");
-            ui.label(egui::RichText::new(when).weak());
-        });
-        ui.horizontal(|ui| {
-            if ui.button(if self.settings.schedule_enabled { "Use anytime" } else { "Use set hours" }).clicked() {
-                let enabled = !self.settings.schedule_enabled;
-                if let Ok(settings) = roosync::mutate_and_apply(|s| s.schedule_enabled = enabled) {
-                    self.settings = settings;
-                }
-            }
-            if ui.button("Edit hours").clicked() {
-                self.modal = Modal::Hours {
-                    start: format!("{:02}:{:02}", self.settings.window_start_minutes / 60, self.settings.window_start_minutes % 60),
-                    end: format!("{:02}:{:02}", self.settings.window_end_minutes / 60, self.settings.window_end_minutes % 60),
-                };
-            }
-        });
-        ui.add_space(8.0);
-        for upload in [true, false] {
-            let title = if upload { "Upload speed" } else { "Download speed" };
-            ui.horizontal(|ui| {
-                ui.label(title);
-                if ui.button("Change").clicked() {
-                    self.modal = Modal::Speed { upload, custom: String::new() };
-                }
-            });
-            ui.add_space(4.0);
-        }
-        ui.add_space(4.0);
-        if roosync::power::has_battery() {
-            ui.horizontal(|ui| {
-                ui.label("Wait until plugged in");
-                let mut wait = self.settings.wait_for_power;
-                if ui.checkbox(&mut wait, "").changed() {
-                    if let Ok(settings) = roosync::settings::mutate_settings(|s| s.wait_for_power = wait) {
-                        self.settings = settings;
-                        self.apply_policy_now();
-                    }
-                }
-            });
-            ui.add_space(8.0);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Only sync on this network");
-            let mut lan = self.settings.lan_only;
-            if ui.checkbox(&mut lan, "").changed() {
-                if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-                    if let Err(e) = roosync::policy::apply_lan_restriction(&client, lan) {
-                        self.status_line = e;
-                    } else if let Ok(settings) = roosync::settings::load_settings() {
-                        self.settings = settings;
-                    }
-                }
-            }
-        });
-        ui.small("Devices outside this network become unreachable, including over Tailscale.");
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("Start at sign-in");
-            let mut registered = self.agent_registered;
-            if ui.checkbox(&mut registered, "").changed() {
-                let result = if registered {
-                    roosync::register::register_agent()
-                } else {
-                    roosync::register::unregister_agent()
-                };
-                if let Err(e) = result {
-                    self.status_line = e;
-                }
-                self.agent_registered = roosync::register::agent_registered();
-            }
-        });
-        ui.add_space(8.0);
-        if ui.button("Advanced settings").clicked() {
-            if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
-                let scheme = if config.tls { "https" } else { "http" };
-                let hostport = config.address.trim_start_matches("unix://");
-                let _ = roosync::tailscale::open_url(&format!("{}://{}", scheme, hostport));
-            }
-        }
-        if !self.status_line.is_empty() {
-            ui.add_space(8.0);
-            ui.small(&self.status_line);
-        }
-    }
-
-    fn apply_policy_now(&mut self) {
-        if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-            let _ = roosync::policy::apply_power_policy(&client);
-        }
-    }
-
-    fn set_speed(&mut self, upload: bool, kbps: i64) {
-        if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
-            let key = if upload { "maxSendKbps" } else { "maxRecvKbps" };
-            let body = serde_json::json!({ key: kbps });
-            match client.do_request("PATCH", "/rest/config/options", Some(body.to_string().as_bytes())) {
-                Ok(_) => self.status_line = "Speed saved.".to_string(),
-                Err(e) => self.status_line = e,
-            }
         }
     }
 }
@@ -1019,4 +1324,60 @@ fn parse_hhmm(raw: &str) -> Option<i64> {
         return None;
     }
     Some(hour * 60 + minute)
+}
+
+#[cfg(target_os = "linux")]
+fn pick_folder_dialog() -> Option<String> {
+    for binary in ["zenity", "kdialog"] {
+        let output = if binary == "zenity" {
+            std::process::Command::new(binary)
+                .args(["--file-selection", "--directory", "--title=Choose a folder to share"])
+                .output()
+        } else {
+            std::process::Command::new(binary)
+                .args(["--getexistingdirectory"])
+                .output()
+        };
+        if let Ok(out) = output {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_dialog() -> Option<String> {
+    let output = std::process::Command::new("osascript")
+        .args(["-e", "POSIX path of (choose folder with prompt \"Choose a folder to share\")"])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let path = String::from_utf8_lossy(&output.stdout).trim().trim_end_matches('/').to_string();
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_dialog() -> Option<String> {
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { $f.SelectedPath }";
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+    None
 }

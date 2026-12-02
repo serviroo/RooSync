@@ -6,6 +6,7 @@ pub mod policy;
 pub mod power;
 pub mod register;
 pub mod settings;
+pub mod status;
 pub mod syncconfig;
 pub mod tailscale;
 
