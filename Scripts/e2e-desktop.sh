@@ -1328,7 +1328,8 @@ assert options["natEnabled"] is False, f"nat still on"
 print("LAN-only globals off: green")
 INNEREOF
 BETA_NETS="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["allowedNetworks"])')"
-echo "$BETA_NETS" | grep -q "$BETA_IP6" || fail "beta networks lost the LAN range under LAN-only: $BETA_NETS"
+[ "$BETA_NETS" = '["!0.0.0.0/0", "!::/0"]' ] || fail "beta tailnet networks were not cut under LAN-only: $BETA_NETS"
+[ "$BETA_NETS" != "$ORIG_NETS" ] || fail "beta networks unchanged under LAN-only"
 window_wait "Settings" || fail "settings list did not return after LAN-only on"
 pick_row "Settings" "Only sync"
 sleep 4
