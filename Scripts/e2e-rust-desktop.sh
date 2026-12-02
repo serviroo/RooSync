@@ -656,10 +656,10 @@ while True:
 PROXYEOF
 python3 "$WORK/stallproxy.py" "$STALL_PORT" "$ALPHA_GUI_PORT" "$WORK/stall-flag" >"$WORK/proxy.log" 2>&1 &
 PIDS+=($!)
-rm -rf "$SYNCHOME"
-mkdir -p "$SYNCHOME"
-cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/"
-sed -i "s/127\.0\.0\.1:$ALPHA_GUI_PORT/127.0.0.1:$STALL_PORT/" "$SYNCHOME/config.xml"
+STALLHOME="$WORK/stallhome"
+mkdir -p "$STALLHOME"
+cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$STALLHOME/"
+sed -i "s/127\.0\.0\.1:$ALPHA_GUI_PORT/127.0.0.1:$STALL_PORT/" "$STALLHOME/config.xml"
 
 DBUS_OUT="$(dbus-daemon --session --print-address=1 --print-pid=1 --fork 2>/dev/null || true)"
 DBUS_ADDR="$(printf '%s\n' "$DBUS_OUT" | head -1)"
@@ -751,7 +751,7 @@ if mode == "wait-responsive":
     sys.exit(1)
 DRIVEEOF
 
-STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" >"$WORK/window.log" 2>&1 &
+STHOMEDIR="$STALLHOME" "$ROOSYNC_BIN" >"$WORK/window.log" 2>&1 &
 WIN_PID=$!
 PIDS+=($!)
 sleep 4
