@@ -7,6 +7,9 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
+
+	"github.com/ncruces/zenity"
 
 	"github.com/rooindustries/roosync/core/pairing"
 )
@@ -61,11 +64,15 @@ type tailscaleStatus struct {
 	Peers map[string]tailscalePeer `json:"Peer"`
 }
 
+type tailscaleMissingError struct{ inner error }
+
+func (e *tailscaleMissingError) Error() string { return e.inner.Error() }
+
 func tailscaleState() (tailscaleStatus, error) {
 	var status tailscaleStatus
 	binary, err := findBinary(tailscaleBinaryCandidates())
 	if err != nil {
-		return status, fmt.Errorf("Tailscale is not installed or not on PATH: %w\nInstall it from https://tailscale.com/download and sign in with your existing tailnet account", err)
+		return status, &tailscaleMissingError{inner: fmt.Errorf("Tailscale is not installed or not on PATH: %w", err)}
 	}
 	output, err := exec.Command(binary, "status", "--json").Output()
 	if err != nil {
@@ -113,4 +120,58 @@ func ownTailscaleAddr(status tailscaleStatus) (netip.Addr, error) {
 		return netip.Addr{}, err
 	}
 	return addrs[0], nil
+}
+
+func tailscaleDownloadURL() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "https://tailscale.com/download/mac"
+	case "windows":
+		return "https://tailscale.com/download/windows"
+	default:
+		return "https://tailscale.com/download/linux"
+	}
+}
+
+func tailscaleReady() bool {
+	status, err := tailscaleState()
+	if err != nil {
+		return false
+	}
+	return status.BackendState == "Running"
+}
+
+func pollTailscaleReady(text string) error {
+	dialog, err := zenity.Progress(
+		zenity.Title("RooSync Pairing"),
+		zenity.Pulsate(),
+		zenity.Width(480),
+	)
+	if err != nil {
+		deadline := time.Now().Add(10 * time.Minute)
+		for time.Now().Before(deadline) {
+			if tailscaleReady() {
+				return nil
+			}
+			time.Sleep(2 * time.Second)
+		}
+		return fmt.Errorf("Tailscale was not connected after 10 minutes")
+	}
+	defer dialog.Close()
+	dialog.Text(text)
+	deadline := time.Now().Add(10 * time.Minute)
+	for {
+		select {
+		case <-dialog.Done():
+			return fmt.Errorf("cancelled")
+		default:
+		}
+		if tailscaleReady() {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("Tailscale was not connected after 10 minutes")
+		}
+		time.Sleep(2 * time.Second)
+	}
 }

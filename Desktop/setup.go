@@ -118,10 +118,15 @@ func knownDeviceEntries(client *restClient) ([]rosterEntry, map[string]deviceCon
 }
 
 const (
-	actionShare    = "Share Tailscale invite"
-	actionOpen     = "Open Tailscale invite link"
-	actionRegister = "Open roosync:// links with this app"
-	actionRetry    = "Retry the Syncthing connection"
+	actionShare        = "Share Tailscale invite"
+	actionOpen         = "Open Tailscale invite link"
+	actionRegister     = "Open roosync:// links with this app"
+	actionRetry        = "Retry the Syncthing connection"
+	actionStartSync    = "Start sync"
+	actionSwitchEngine = "Switch this profile to RooSync"
+	actionLoginItem    = "Start RooSync when I sign in"
+	actionInstallTS    = "Install Tailscale"
+	actionSigninTS     = "Sign in to Tailscale"
 )
 
 func buildRoster(client *restClient) ([]rosterEntry, error) {
@@ -161,17 +166,49 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 		rosterEntry{row: actionShare, action: actionShare},
 		rosterEntry{row: actionOpen, action: actionOpen},
 		rosterEntry{row: actionRegister, action: actionRegister},
+		rosterEntry{row: actionLoginItem, action: actionLoginItem},
 	)
+	if _, tsErr := tailscaleState(); tsErr != nil {
+		var missing *tailscaleMissingError
+		if errors.As(tsErr, &missing) {
+			entries = append(entries, rosterEntry{row: actionInstallTS, action: actionInstallTS})
+		}
+	} else if status, tsErr := tailscaleState(); tsErr == nil && status.BackendState != "Running" {
+		entries = append(entries, rosterEntry{row: actionSigninTS, action: actionSigninTS})
+	}
 	return entries, nil
+}
+
+func restReachableNow(client *restClient) bool {
+	probe := *client
+	probe.http = loopbackOnlyClient()
+	probe.http.Timeout = 2 * time.Second
+	probe.http.Transport = client.http.Transport
+	_, err := probe.do("GET", "/rest/system/status", nil)
+	return err == nil
 }
 
 func chooseDevicesGUI() error {
 	client, clientErr := openLocalSyncthing()
 	errorShown := false
+	agentRegistered := false
 	for {
 		var entries []rosterEntry
 		intro := "Which devices do you want to connect?\nCheck one or more, then Continue to review them and choose their folders."
+		state := "ok"
 		if clientErr != nil {
+			state = "noconfig"
+		} else if !restReachableNow(client) {
+			state = "down"
+		} else if err := requireRooSync(client); err != nil {
+			if code, ok := restStatusOf(err); ok && code == 404 {
+				state = "stock"
+			} else if strings.Contains(err.Error(), "profile extension") {
+				state = "stock"
+			}
+		}
+		switch state {
+		case "noconfig":
 			if !errorShown {
 				zenity.Error(clientErr.Error(), zenity.Title("RooSync Pairing"))
 				errorShown = true
@@ -181,7 +218,21 @@ func chooseDevicesGUI() error {
 				{row: actionRetry, action: actionRetry},
 				{row: actionRegister, action: actionRegister},
 			}
-		} else {
+		case "down":
+			intro = "Sync is not running on this device. Pick an action, then Continue."
+			entries = []rosterEntry{
+				{row: actionStartSync, action: actionStartSync},
+				{row: actionLoginItem, action: actionLoginItem},
+				{row: actionRegister, action: actionRegister},
+			}
+		case "stock":
+			intro = "This device runs a plain syncthing on the existing profile. RooSync pairing needs the RooSync engine on the same profile."
+			entries = []rosterEntry{
+				{row: actionSwitchEngine, action: actionSwitchEngine},
+				{row: actionLoginItem, action: actionLoginItem},
+				{row: actionRegister, action: actionRegister},
+			}
+		default:
 			built, err := buildRoster(client)
 			if err != nil {
 				if !errorShown {
@@ -190,11 +241,17 @@ func chooseDevicesGUI() error {
 				}
 				intro = "The Syncthing daemon did not answer; only these actions work while it is down."
 				entries = []rosterEntry{
-					{row: actionRetry, action: actionRetry},
+					{row: actionStartSync, action: actionStartSync},
 					{row: actionRegister, action: actionRegister},
 				}
 			} else {
 				entries = built
+				if !agentRegistered {
+					agentRegistered = true
+					if err := registerAgent(); err != nil {
+						fmt.Fprintf(os.Stderr, "roosync-pair: agent registration: %v\n", err)
+					}
+				}
 			}
 		}
 		rows := make([]string, len(entries))
@@ -224,10 +281,27 @@ func chooseDevicesGUI() error {
 		}
 		for _, row := range selections {
 			entry := byRow[row]
-			if entry.action == actionRetry {
+			switch entry.action {
+			case actionRetry:
 				fresh, freshErr := openLocalSyncthing()
 				client, clientErr = fresh, freshErr
 				errorShown = false
+				continue
+			case actionStartSync:
+				if actErr := ensureEngineRunning(); actErr != nil {
+					zenity.Error(actErr.Error(), zenity.Title("RooSync Pairing"))
+				} else {
+					client, clientErr = openLocalSyncthing()
+					errorShown = false
+				}
+				continue
+			case actionSwitchEngine:
+				if actErr := switchProfileToRooSync(client); actErr != nil {
+					zenity.Error(actErr.Error(), zenity.Title("RooSync Pairing"))
+				} else {
+					client, clientErr = openLocalSyncthing()
+					errorShown = false
+				}
 				continue
 			}
 			if actErr := dispatchRosterRow(client, entry); actErr != nil {
@@ -235,6 +309,34 @@ func chooseDevicesGUI() error {
 			}
 		}
 	}
+}
+
+func switchProfileToRooSync(client *restClient) error {
+	confirm := zenity.Question(
+		"This signs out nothing and deletes nothing. The plain syncthing now running on this profile stops, and the RooSync engine starts on the same profile with the same devices, folders and settings.\n\nSwitch this profile to RooSync?",
+		zenity.Title("Switch to RooSync?"),
+		zenity.OKLabel("Switch"),
+		zenity.Width(560),
+	)
+	if confirm != nil {
+		if errors.Is(confirm, zenity.ErrCanceled) {
+			return nil
+		}
+		return fmt.Errorf("the switch confirmation failed: %w", confirm)
+	}
+	config, err := loadLocalGUIConfig()
+	if err != nil {
+		return err
+	}
+	client.do("POST", "/rest/system/shutdown", nil)
+	waitForPortFree(config, 15*time.Second)
+	if restAlive(config) {
+		return fmt.Errorf("the running syncthing did not stop when asked through its own REST; refusing to start a second daemon on the same profile")
+	}
+	if _, err := startEngine(config.ConfigDir); err != nil {
+		return err
+	}
+	return waitForREST(config, 30*time.Second)
 }
 
 func dispatchRosterRow(client *restClient, entry rosterEntry) error {
@@ -249,9 +351,25 @@ func dispatchRosterRow(client *restClient, entry rosterEntry) error {
 		}
 		zenity.Info("roosync:// invite links now open with this app for your user.", zenity.Title("RooSync Pairing"))
 		return nil
+	case actionLoginItem:
+		if err := registerAgent(); err != nil {
+			return err
+		}
+		zenity.Info("RooSync now starts when you sign in, and keeps sync running in the background.", zenity.Title("RooSync Pairing"))
+		return nil
+	case actionInstallTS:
+		if err := openURL(tailscaleDownloadURL()); err != nil {
+			return err
+		}
+		return pollTailscaleReady("Install Tailscale with the official package, sign in and connect. This window closes itself once Tailscale is connected.")
+	case actionSigninTS:
+		if err := tailscaleSignIn(); err != nil {
+			return err
+		}
+		return pollTailscaleReady("Finish signing in to Tailscale in the browser or app. This window closes itself once Tailscale is connected.")
 	default:
 		if client == nil {
-			return fmt.Errorf("Syncthing is not reachable; use %q first", actionRetry)
+			return fmt.Errorf("Syncthing is not reachable; use %q first", actionStartSync)
 		}
 		return processRosterEntry(client, entry)
 	}

@@ -44,7 +44,11 @@ func syncthingBinaryCandidates() []string {
 }
 
 func syncthingConfigPath() (string, error) {
-	binary, err := findBinary(syncthingBinaryCandidates())
+	candidates := syncthingBinaryCandidates()
+	if engine, err := engineBinary(); err == nil {
+		candidates = append([]string{engine}, candidates...)
+	}
+	binary, err := findBinary(candidates)
 	if err != nil {
 		return "", fmt.Errorf("Syncthing is not installed or not on PATH: %w\nInstall it from https://syncthing.net/downloads/ first", err)
 	}

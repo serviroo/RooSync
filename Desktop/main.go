@@ -13,6 +13,7 @@ Usage:
   roosync-pair invite          print this device's pairing invite link
   roosync-pair open <url>      review a pairing invite, then connect on approval
   roosync-pair register        register the roosync:// link handler for this user
+  roosync-pair agent           keep the RooSync engine running in the background
 `)
 }
 
@@ -41,6 +42,10 @@ func main() {
 			os.Exit(2)
 		}
 		if err := openInviteGUI(args[1]); err != nil {
+			fatal(err)
+		}
+	case "agent":
+		if err := agentLoop(); err != nil {
 			fatal(err)
 		}
 	case "register":

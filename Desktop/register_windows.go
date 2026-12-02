@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -37,3 +38,32 @@ func registerURLHandler() error {
 }
 
 func guiEntry() error { return chooseDevicesGUI() }
+
+func registerAgent() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	output, err := exec.Command("reg", "add", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "RooSyncAgent", "/t", "REG_SZ", "/d", fmt.Sprintf(`"%s" agent`, exe), "/f").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("could not write the per-user Run entry for the RooSync agent: %w (%s)", err, output)
+	}
+	return nil
+}
+
+func tailscaleSignIn() error {
+	binary, err := findBinary(tailscaleBinaryCandidates())
+	if err != nil {
+		return err
+	}
+	ipn := filepath.Join(filepath.Dir(binary), "tailscale-ipn.exe")
+	if _, err := os.Stat(ipn); err != nil {
+		return fmt.Errorf("the Tailscale app %s was not found next to the Tailscale command line tool", ipn)
+	}
+	cmd := exec.Command(ipn)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("could not open the Tailscale app: %w", err)
+	}
+	go cmd.Wait()
+	return nil
+}
