@@ -49,7 +49,7 @@ cleanup() {
 	for pid in "${PIDS[@]}"; do
 		kill "$pid" 2>/dev/null
 	done
-	rm -rf -- "$WORK"
+	rm -rf -- "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -276,7 +276,7 @@ def main():
     if cmd == "click_prefix":
         needle = sys.argv[2]
         for role, wname, acc in widgets(win):
-            if wname.startswith(needle) and ("button" in role or "check" in role):
+            if wname.startswith(needle) and ("button" in role or "check" in role or "combo box" in role):
                 if click_acc(acc):
                     sys.exit(0)
         print("DRIVER: nothing clickable starting with", repr(needle))
@@ -286,8 +286,16 @@ def main():
         acc = find_widget(win, name, roles=["button", "check"])
         if acc is None:
             acc = find_widget(win, name)
-        if acc is not None and click_acc(acc):
-            sys.exit(0)
+        if acc is not None:
+            try:
+                role = acc.get_role_name()
+            except Exception:
+                role = ""
+            if role == "toggle button":
+                if click_at(acc):
+                    sys.exit(0)
+            elif click_acc(acc):
+                sys.exit(0)
         print("DRIVER: nothing clickable named", repr(name))
         sys.exit(1)
     if cmd == "wait_text":
@@ -421,6 +429,10 @@ PIDS+=($!)
 wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || { tail -20 "$WORK/alpha.log"; fail "alpha engine did not come up"; }
 wait_gui "$BETA_HOME" "$BETA_GUI_PORT" || fail "beta engine did not come up"
 echo "engines up"
+ALPHA_ID_FIXTURE="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$BETA_GUI_PORT/rest/config/devices" \
+	-d "{\"deviceID\":\"$ALPHA_ID_FIXTURE\",\"name\":\"alpha\",\"addresses\":[\"dynamic\"]}" >/dev/null || fail "could not seed alpha into beta config"
 
 
 export PATH="$FIXBIN:$PATH"
@@ -839,7 +851,7 @@ def main():
     Gio.bus_own_name_on_connection(
         connection,
         "org.freedesktop.portal.Desktop",
-        Gio.BusNameOwnerFlags.NONE,
+        Gio.BusNameOwnerFlags.REPLACE,
         None, None)
 
     state = {"scheme": current_scheme()}
@@ -922,9 +934,14 @@ PIDS+=($!)
 sleep 1
 echo "portal process in lane: $(pgrep -fc 'fake-portal.py' 2>/dev/null || echo 0) running"
 echo "portal log in lane: $(cat "$WORK/portal.log" 2>/dev/null | head -2)"
-PORTAL_ANSWER="$(gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme 2>&1 | head -1 || true)"
+PORTAL_ANSWER=""
+for _ in $(seq 1 20); do
+	PORTAL_ANSWER="$(gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme 2>&1 | head -1 || true)"
+	case "$PORTAL_ANSWER" in *"uint32 2"*) break ;; esac
+	sleep 0.5
+done
 echo "portal probe in lane: $PORTAL_ANSWER"
-case "$PORTAL_ANSWER" in *uint32*) ;; *) fail "fake portal does not answer in the lane session: $PORTAL_ANSWER" ;; esac
+case "$PORTAL_ANSWER" in *"uint32 2"*) ;; *) fail "fake portal does not answer in the lane session: $PORTAL_ANSWER" ;; esac
 STHOMEDIR="$ALPHA_HOME" ROOSYNC_DEBUG_PORTAL=1 "$ROOSYNC_BIN" >"$WORK/window-b.log" 2>&1 &
 WIN_PID=$!
 PIDS+=($!)
@@ -935,7 +952,7 @@ WNODE="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
 import -window "$WNODE" "$WORK/shot-light.png" 2>/dev/null || fail "could not capture the window"
 MEAN_LIGHT="$(convert "$WORK/shot-light.png" -colorspace Gray -format "%[fx:mean]" info:)"
 echo "light capture mean brightness: $MEAN_LIGHT"
-python3 -c "import sys; sys.exit(0 if float('$MEAN_LIGHT') > 0.5 else 1)" || { grep -v xkb "$WORK/window-b.log" | head -6; fail "window did not follow the portal light scheme (mean $MEAN_LIGHT)"; }
+python3 -c "import sys; sys.exit(0 if float('$MEAN_LIGHT') > 0.5 else 1)" || { grep -v xkb "$WORK/window-b.log" 2>/dev/null | head -6 || true; fail "window did not follow the portal light scheme (mean $MEAN_LIGHT)"; }
 echo 1 > "$WORK/portal-scheme"
 sleep 4
 import -window "$WNODE" "$WORK/shot-dark.png" 2>/dev/null || fail "could not capture the window after the scheme change"
@@ -1004,14 +1021,14 @@ curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Con
 sleep 2
 DRV click_prefix "Choose folders for" || fail "could not open the folder list from the roster"
 DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen"
-DRV toggle_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
+DRV toggle_row "Share folder-three" || fail "could not check folder-three"
 DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
 DRV click "Share" || fail "could not click Share for the negative probe"
 DRV wait_text "encrypted" 15 || { DRV dump; fail "sharing without a password was not refused for the untrusted peer"; }
-DRV toggle_row "folder-three — $WORK/data-three [folder-three]" || fail "could not recheck folder-three"
+DRV toggle_row "Share folder-three" || fail "could not recheck folder-three"
 DRV wait_text "Folder password" 8 || fail "password field missing after rechecking folder-three"
 DRV type_into "Folder password" "correct horse battery staple" || fail "could not type the folder password"
-DRV toggle_row "recv-enc — $WORK/data-recv [recv-enc]" || fail "could not check the receiveencrypted row"
+DRV toggle_row "Share recv-enc" || fail "could not check the receiveencrypted row"
 DRV click "Share" || fail "could not share with the password"
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'CRYPTASSERTEOF'
 import json, subprocess, sys
@@ -1046,8 +1063,8 @@ curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Co
 sleep 1
 DRV click_prefix "Choose folders for" || fail "could not reopen the folder list for the plaintext share"
 DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen for plaintext"
-DRV toggle_row "team/notes-one — $WORK/data-one [team/notes-one]" || fail "could not check the slash folder row"
-DRV toggle_row "folder-two — $WORK/data-two [folder-two]" || fail "could not check folder-two"
+DRV toggle_row "Share team/notes-one" || fail "could not check the slash folder row"
+DRV toggle_row "Share folder-two" || fail "could not check folder-two"
 DRV click "Share" || fail "could not click Share for the plaintext share"
 sleep 3
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'SHAREASSERTEOF'
@@ -1082,10 +1099,6 @@ mkdir -p "$NEVER_HOME"
 "$SYNCTHING_BIN" generate --home="$NEVER_HOME" >/dev/null 2>&1
 NEVER_ID="$("$SYNCTHING_BIN" device-id --home="$NEVER_HOME" 2>/dev/null | tr -d '[:space:]')"
 [ -n "$NEVER_ID" ] || fail "could not mint a device id for the never-connected fixture"
-ALPHA_ID_PAIR="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
-curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Content-Type: application/json' \
-	"http://127.0.0.1:$BETA_GUI_PORT/rest/config/devices" \
-	-d "{\"deviceID\":\"$ALPHA_ID_PAIR\",\"name\":\"alpha\",\"addresses\":[\"dynamic\"]}" >/dev/null || fail "could not seed alpha into beta config for the connection"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices" \
 	-d "{\"deviceID\":\"$NEVER_ID\",\"name\":\"Never Box\",\"addresses\":[\"tcp://[::1]:1\"]}" >/dev/null || fail "could not seed the never-connected device"
@@ -1105,7 +1118,9 @@ DRV wait_text "Connected" 20 || { DRV dump; fail "beta never showed as connected
 DRV click "Folders" || fail "could not open the folders tab"
 DRV wait_text "Waiting for Never Box" 20 || { DRV dump; fail "folder status never showed waiting for the offline peer"; }
 DRV click "Devices" || fail "could not return to the devices tab"
-DRV click_prefix "Rename Never Box" || DRV click "Rename Never Box" || { DRV dump; fail "no rename button for the never-connected device"; }
+DRV click "More actions for Never Box" || { DRV dump; fail "no overflow menu for the never-connected device"; }
+sleep 1
+DRV click "Rename Never Box" || { DRV dump; fail "no rename item for the never-connected device"; }
 DRV wait_text "Rename this device" 10 || fail "rename modal never appeared"
 DRV replace_into "Device name" "Bench Box" || fail "could not type the new device name"
 DRV click "Save" || fail "could not save the rename"
@@ -1140,14 +1155,17 @@ ROOSYNC_POWER_ROOT="$POWER_FIXTURE" launch_window
 DRV wait_window 2>/dev/null || true
 DRV click "Settings" || fail "could not open settings for the speed lane"
 DRV wait_text "Upload speed" 12 || { DRV dump; fail "settings tab never opened"; }
-DRV click "Change upload speed" || fail "could not open the upload speed modal"
+DRV click_prefix "Change upload speed" || fail "could not open the upload speed modal"
 DRV wait_text "Gentle" 8 || fail "speed presets never appeared"
 DRV click "Gentle, 1 MB/s" || fail "could not pick Gentle"
 sleep 3
 SENDKBPS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
 [ "$SENDKBPS" = "1024" ] || fail "upload Gentle did not set maxSendKbps=1024 (got $SENDKBPS)"
 DRV wait_text "Gentle, 1 MB/s" 8 || { DRV dump; fail "settings row does not show Gentle after reopening"; }
-DRV click "Change upload speed" || fail "could not reopen the upload speed modal"
+DRV click_prefix "Change upload speed" || fail "could not reopen the upload speed choices"
+sleep 1
+DRV click "Custom..." || fail "could not pick the custom speed entry"
+DRV wait_text "Kilobytes per second" 8 || { DRV dump; fail "custom speed modal never appeared"; }
 DRV replace_into "Custom speed in KB/s" "2048" || fail "could not type the custom speed"
 DRV click "Set" || fail "could not apply the custom speed"
 sleep 3
@@ -1190,6 +1208,10 @@ echo "lan restrict and restore green"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/pause" \
 	-d '{"folder":"folder-two","paused":true}' >/dev/null || fail "could not pause folder-two by hand"
+DRV click_prefix "When to sync" || fail "could not open the when-to-sync choices"
+sleep 1
+DRV click "During set hours" || fail "could not pick during set hours"
+sleep 2
 DRV click "Edit hours" || fail "could not open the hours modal"
 DRV wait_text "Until" 8 || fail "hours modal never appeared"
 STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=2)).strftime("%H:%M"))')"
@@ -1212,7 +1234,9 @@ for fid in ("team/notes-one", "folder-three"):
 assert folders["folder-two"]["paused"] is True
 print("schedule pause green")
 SCHEOF
-DRV click "Change when to sync" || fail "could not switch back to anytime"
+DRV click_prefix "When to sync" || fail "could not reopen the when-to-sync choices"
+sleep 1
+DRV click "Anytime" || fail "could not switch back to anytime"
 sleep 6
 curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-resumed.json"
 python3 - "$WORK/folders-resumed.json" <<'RESEOF' || fail "resume did not spare the manual pause"

@@ -1488,7 +1488,7 @@ impl RoosyncApp {
                             ui.selectable_value(&mut choice, 0, "Anytime");
                             ui.selectable_value(&mut choice, 1, "During set hours");
                         });
-                    access_label(ui.ctx(), combo.response.id, "When to sync");
+                    access_label(ui.ctx(), combo.response.id, &format!("When to sync, currently {}", current));
                     if choice == 0 && enabled {
                         actions.push(Command::ToggleSchedule(false));
                     }
@@ -1549,7 +1549,7 @@ impl RoosyncApp {
                         let mut pick: i64 = -1;
                         let speed_label = if *upload { "Change upload speed" } else { "Change download speed" };
                         let combo = egui::ComboBox::from_id_salt(format!("speed-{}", upload))
-                            .selected_text(egui::RichText::new(current).size(14.0))
+                            .selected_text(egui::RichText::new(current.clone()).size(14.0))
                             .show_ui(ui, |ui| {
                                 for (label, value) in [("No limit", 0i64), ("Gentle, 1 MB/s", 1024), ("Balanced, 5 MB/s", 5120)] {
                                     if ui.selectable_label(kbps == value, label).clicked() {
@@ -1560,7 +1560,7 @@ impl RoosyncApp {
                                     pick = -2;
                                 }
                             });
-                        access_label(ui.ctx(), combo.response.id, speed_label);
+                        access_label(ui.ctx(), combo.response.id, &format!("{}, currently {}", speed_label, current));
                         if pick >= 0 {
                             actions.push(Command::SetSpeed { upload: *upload, kbps: pick });
                         } else if pick == -2 {
