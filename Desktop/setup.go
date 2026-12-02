@@ -183,11 +183,11 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 		}
 	}
 	entries = append(entries,
-		rosterEntry{row: actionShare, action: actionShare},
-		rosterEntry{row: actionOpen, action: actionOpen},
 		rosterEntry{row: actionSeeStatus, action: actionSeeStatus},
 		rosterEntry{row: actionRenameDevice, action: actionRenameDevice},
 		rosterEntry{row: actionNameComputer, action: actionNameComputer},
+		rosterEntry{row: actionShare, action: actionShare},
+		rosterEntry{row: actionOpen, action: actionOpen},
 		rosterEntry{row: actionRegister, action: actionRegister},
 	)
 	if agentRegistered() {

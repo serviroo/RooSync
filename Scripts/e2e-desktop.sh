@@ -355,7 +355,7 @@ run_pair
 sleep 3
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the presence lane"; }
 shot 30-presence-roster.png
-click_frac "Choose devices" 6 64
+click_frac "Choose devices" 6 50
 sleep 1
 click_frac "Choose devices" 71 87
 sleep 3
@@ -364,7 +364,7 @@ shot 31-folder-status.png
 click_frac "Folder status" 26 89
 sleep 2
 window_wait "Choose devices" || fail "roster did not return after the folder status dialog"
-click_frac "Choose devices" 6 71
+click_frac "Choose devices" 6 57
 sleep 1
 click_frac "Choose devices" 71 87
 sleep 2
@@ -386,7 +386,7 @@ NEWNAME="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/
 [ "$NEWNAME" = "Bench Box" ] || fail "device rename did not land in the config (got: $NEWNAME)"
 window_wait "Choose devices" || fail "roster did not rebuild after the rename"
 shot 34-roster-after-rename.png
-click_frac "Choose devices" 6 78
+click_frac "Choose devices" 6 64
 sleep 1
 click_frac "Choose devices" 71 87
 sleep 2
