@@ -209,7 +209,13 @@ impl RestClient {
             return self.do_unix(socket, method, path, body);
         }
         if self.base.starts_with("https://") {
+            if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
+                eprintln!("routing through pinned tls: {}", self.base);
+            }
             return self.do_tls(method, path, body);
+        }
+        if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
+            eprintln!("routing plain: {}", self.base);
         }
         let url = format!("{}{}", self.base, path);
         let agent = ureq::agent();
@@ -303,6 +309,9 @@ impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
+            eprintln!("pinned-leaf-verify: presented {} bytes, pinned {} bytes, equal={}", end_entity.as_ref().len(), self.leaf.len(), end_entity.as_ref() == self.leaf.as_slice());
+        }
         if end_entity.as_ref() == self.leaf.as_slice() {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
@@ -398,6 +407,12 @@ impl RestClient {
             Ok(c) => c,
             Err(e) => return RestOutcome::Failed(format!("TLS setup failed: {}", e)),
         };
+        while conn.is_handshaking() {
+            match conn.complete_io(&mut stream) {
+                Ok(_) => {}
+                Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI TLS handshake failed: {}", e)),
+            }
+        }
         let mut tls = rustls::StreamOwned::new(conn, stream);
         let mut request = format!(
             "{} {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: close\r\n",

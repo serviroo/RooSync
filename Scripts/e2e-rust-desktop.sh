@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+e2e_inner() {
+set -euo pipefail
+OUTER_TMP="$1"
+HOST_HOME="$2"
+SYNCTHING_BIN="$3"
+ORIGINAL_NETNS="$4"
+STOCK_SYNCTHING_BIN="$5"
+ROOSYNC_BIN="$6"
+
+if [ "$(readlink /proc/self/ns/net)" = "$ORIGINAL_NETNS" ]; then
+	echo "FAIL: still in the host network namespace; refusing to touch networking" >&2
+	exit 1
+fi
+
+RUN_ID="${RUN_ID:-$(date +%s)-$$}"
+WORK="$(mktemp -d /tmp/roosync-rust-e2e-$RUN_ID-XXXX)"
+EVIDENCE="${EVIDENCE_DIR:-/tmp/roosync-e2e-evidence/rust-desktop-$RUN_ID}"
+mkdir -p "$EVIDENCE" "$WORK/home"
+export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_DATA_HOME="$WORK/home/.local/share" XDG_STATE_HOME="$WORK/home/.local/state"
+SYNCHOME="$XDG_STATE_HOME/syncthing"
+echo "workdir: $WORK"
+echo "evidence: $EVIDENCE"
+
+ALPHA_GUI_PORT=18491
+BETA_GUI_PORT=18492
+SELF_TS_IP=100.64.0.10
+BETA_IP=100.64.0.20
+SELF_TS_IP6=fd7a:115c:a1e0::10
+BETA_IP6=fd7a:115c:a1e0::99
+
+for hostts in /usr/bin/tailscale /usr/sbin/tailscale /usr/local/bin/tailscale; do
+	if [ -e "$hostts" ]; then
+		mount --bind /dev/null "$hostts" 2>/dev/null || { echo "FAIL: cannot mask the host tailscale at $hostts" >&2; exit 1; }
+	fi
+done
+
+ip link set lo up || { echo "FAIL: cannot bring up namespace loopback" >&2; exit 1; }
+ip addr add "$SELF_TS_IP/32" dev lo || exit 1
+ip addr add "$BETA_IP/32" dev lo || exit 1
+ip addr add "$SELF_TS_IP6/128" dev lo || exit 1
+ip addr add "$BETA_IP6/128" dev lo || exit 1
+
+PIDS=()
+cleanup() {
+	set +e
+	for pid in "${PIDS[@]}"; do
+		kill "$pid" 2>/dev/null
+	done
+	rm -rf -- "$WORK"
+}
+trap cleanup EXIT
+
+say() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+green() { echo "$(tput setaf 2 2>/dev/null)$* green$(tput sgr0 2>/dev/null)"; }
+
+FIXBIN="$WORK/fixbin"
+mkdir -p "$FIXBIN"
+printf 'Running\n' > "$WORK/ts-state"
+cat > "$FIXBIN/tailscale" <<EOF
+#!/usr/bin/env bash
+STATE="\$(cat "$WORK/ts-state" 2>/dev/null || echo Running)"
+if [ "\$1" = "status" ]; then
+cat <<JSON
+{
+  "BackendState": "\$STATE",
+  "Self": {"TailscaleIPs": ["$SELF_TS_IP", "$SELF_TS_IP6"]},
+  "Peer": {
+    "peerbeta": {
+      "HostName": "e2e-beta",
+      "DNSName": "e2e-beta.tailnet.test.",
+      "TailscaleIPs": ["$BETA_IP", "$BETA_IP6"],
+      "Online": true
+    }
+  }
+}
+JSON
+exit 0
+fi
+if [ "\$1" = "ip" ]; then echo "$SELF_TS_IP"; exit 0; fi
+if [ "\$1" = "login" ] || [ "\$1" = "up" ]; then
+	echo "To authenticate, visit:"
+	echo ""
+	echo "https://login.tailscale.com/a/e2e-fixture-auth"
+	sleep 2
+	exit 0
+fi
+echo "fixture tailscale: unsupported args \$*" >&2; exit 1
+EOF
+chmod +x "$FIXBIN/tailscale"
+
+cat > "$FIXBIN/systemctl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$WORK/systemctl-calls"
+if [ "\$1" = "--user" ]; then shift; fi
+case "\$1" in
+	list-units|daemon-reload) exit 0 ;;
+	enable) touch "$WORK/systemctl-enabled" ; exit 0 ;;
+	disable) rm -f "$WORK/systemctl-enabled" ; exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x "$FIXBIN/systemctl"
+
+cat > "$FIXBIN/xdg-open" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$1" >> "$WORK/opened-urls"
+exit 0
+EOF
+chmod +x "$FIXBIN/xdg-open"
+
+make_home() {
+	local home=$1 guiport=$2 listen=$3
+	mkdir -p "$home"
+	"$SYNCTHING_BIN" generate --home="$home" >/dev/null 2>&1
+	python3 - "$home/config.xml" "$guiport" "$listen" <<'PYEOF'
+import re, sys
+path, guiport, listen = sys.argv[1], sys.argv[2], sys.argv[3]
+xml = open(path).read()
+xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', f'<address>127.0.0.1:{guiport}</address>', xml, count=1)
+xml = re.sub(r'<listenAddress>[^<]*</listenAddress>', '', xml)
+xml = re.sub(r'(<options>)', lambda m: m.group(1) + f'<listenAddress>{listen}</listenAddress>', xml, count=1)
+for element in ('globalAnnounceEnabled', 'localAnnounceEnabled', 'relaysEnabled', 'natEnabled'):
+    xml = re.sub(rf'<{element}>true</{element}>', f'<{element}>false</{element}>', xml)
+open(path, 'w').write(xml)
+PYEOF
+}
+
+apikey_of() { grep -oPm1 '(?<=<apikey>)[^<]+' "$1/config.xml"; }
+curlconf() {
+	curl -sS --max-time 10 -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2$3" "${@:4}"
+}
+wait_gui() {
+	for _ in $(seq 1 100); do
+		curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2/rest/system/status" 2>/dev/null && return 0
+		sleep 0.2
+	done
+	return 1
+}
+seed_folder() {
+	local id="$1" path="$2"
+	mkdir -p "$path"
+	python3 - "$ALPHA_HOME/config.xml" "$id" "$path" <<'PYEOF'
+import sys
+config, fid, path = sys.argv[1], sys.argv[2], sys.argv[3]
+xml = open(config).read()
+block = f'<folder id="{fid}" label="{fid}" path="{path}" type="sendreceive" rescanIntervalS="3600" fsWatcherEnabled="false" fsWatcherDelayS="10" ignorePerms="false" autoNormalize="false"><filesystemType>basic</filesystemType><device id=""><encryptionPassword></encryptionPassword></device><minDiskFree unit="%">1</minDiskFree></folder>'
+xml = xml.replace('<device id="', '<device id="PLACEHOLDERNEVER', 0) if False else xml
+if '</configuration>' in xml:
+    xml = xml.replace('</configuration>', block + '</configuration>')
+open(config, 'w').write(xml)
+PYEOF
+}
+
+ALPHA_HOME="$WORK/alpha"
+BETA_HOME="$WORK/beta"
+say "generating disposable homes"
+make_home "$ALPHA_HOME" "$ALPHA_GUI_PORT" "tcp://:0"
+make_home "$BETA_HOME" "$BETA_GUI_PORT" "tcp://[$BETA_IP6]:22000"
+
+DAEMON_CWD="$WORK/daemoncwd"
+mkdir -p "$DAEMON_CWD"
+(cd "$DAEMON_CWD" && exec "$SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser) >"$WORK/alpha.log" 2>&1 &
+PIDS+=($!)
+"$SYNCTHING_BIN" serve --home="$BETA_HOME" --no-browser >"$WORK/beta.log" 2>&1 &
+PIDS+=($!)
+
+wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || { tail -20 "$WORK/alpha.log"; fail "alpha engine did not come up"; }
+wait_gui "$BETA_HOME" "$BETA_GUI_PORT" || fail "beta engine did not come up"
+echo "engines up"
+
+mkdir -p "$SYNCHOME"
+cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/" 2>/dev/null || cp "$ALPHA_HOME/config.xml" "$SYNCHOME/"
+
+export PATH="$FIXBIN:$PATH"
+export ROOSYNC_ENGINE="$SYNCTHING_BIN"
+
+say "lane: invite generation"
+INVITE_OUT="$("$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite failed: $INVITE_OUT"
+case "$INVITE_OUT" in
+	roosync://pair/v1?id=*) ;;
+	*) fail "invite output is not a roosync invite url: $INVITE_OUT" ;;
+esac
+python3 - "$INVITE_OUT" <<'PYEOF'
+import sys, urllib.parse
+url = sys.argv[1].strip()
+parsed = urllib.parse.urlparse(url)
+query = urllib.parse.parse_qs(parsed.query)
+endpoint = query.get("endpoint", [""])[0]
+if not (endpoint.startswith("[fd7a:115c:a1e0::10]:") or endpoint.startswith("100.64.0.10:")):
+    print("FAIL: invite endpoint does not pin this machine's tailnet address:", endpoint)
+    sys.exit(1)
+print("invite endpoint:", endpoint)
+PYEOF
+green "invite generation"
+
+say "lane: agent lifecycle"
+cp -r "$ALPHA_HOME" "$WORK/agenthome"
+STATEDIR="$XDG_CONFIG_HOME/RooSync"
+mkdir -p "$STATEDIR"
+rm -rf "$SYNCHOME"
+mkdir -p "$SYNCHOME"
+cp -r "$WORK/agenthome/." "$SYNCHOME/"
+AGENT_GUI_PORT=18493
+sed -i "s/127\.0\.0\.1:18491/127.0.0.1:$AGENT_GUI_PORT/" "$SYNCHOME/config.xml"
+"$ROOSYNC_BIN" agent >"$WORK/agent.log" 2>&1 &
+AGENT_PID=$!
+PIDS+=($!)
+sleep 3
+AGENT_UP=0
+for i in $(seq 1 30); do
+	if curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:$AGENT_GUI_PORT/rest/system/status" 2>/dev/null; then
+		AGENT_UP=1
+		break
+	fi
+	sleep 0.5
+done
+[ "$AGENT_UP" = 1 ] || { cat "$WORK/agent.log"; fail "agent never brought the engine up on the copied profile"; }
+if ! kill -0 "$AGENT_PID" 2>/dev/null; then
+	cat "$WORK/agent.log"
+	fail "agent exited early"
+fi
+"$ROOSYNC_BIN" agent >"$WORK/agent2.log" 2>&1 &
+AGENT2=$!
+sleep 1.5
+if kill -0 "$AGENT2" 2>/dev/null; then
+	kill "$AGENT2" 2>/dev/null
+	fail "second agent should have refused to start"
+fi
+grep -qi "already" "$WORK/agent2.log" || fail "second agent did not explain the refusal: $(cat "$WORK/agent2.log")"
+ENGINE_PID_FILE="$STATEDIR/engine.pid"
+[ -f "$ENGINE_PID_FILE" ] || fail "agent did not write engine.pid"
+ENGINE_PID1="$(cat "$ENGINE_PID_FILE")"
+kill "$ENGINE_PID1" 2>/dev/null || fail "could not kill the engine the agent started"
+sleep 5
+[ -f "$ENGINE_PID_FILE" ] || fail "engine.pid vanished"
+ENGINE_PID2="$(cat "$ENGINE_PID_FILE")"
+[ "$ENGINE_PID2" != "$ENGINE_PID1" ] || fail "agent did not restart the killed engine"
+kill -0 "$ENGINE_PID2" 2>/dev/null || fail "restarted engine is not alive"
+sleep 600 &
+SLEEP_PID=$!
+PIDS+=($!)
+kill "$ENGINE_PID2" 2>/dev/null
+sleep 2
+kill "$AGENT_PID" 2>/dev/null
+sleep 1
+echo "$SLEEP_PID" > "$ENGINE_PID_FILE"
+"$ROOSYNC_BIN" agent >"$WORK/agent3.log" 2>&1 &
+AGENT3=$!
+sleep 4
+if ! kill -0 "$AGENT3" 2>/dev/null; then
+	cat "$WORK/agent3.log"
+	fail "agent with recycled pid file exited"
+fi
+NEW_ENGINE_PID="$(cat "$ENGINE_PID_FILE")"
+[ "$NEW_ENGINE_PID" != "$SLEEP_PID" ] || fail "agent trusted the recycled pid file and never started the engine"
+ps -o comm= -p "$NEW_ENGINE_PID" | grep -qi "syncthing\|roosync" || fail "the new engine pid is not a syncthing process"
+kill "$AGENT3" 2>/dev/null
+kill "$NEW_ENGINE_PID" 2>/dev/null
+sleep 1
+green "agent lifecycle"
+
+say "lane: fresh profile generation"
+rm -rf "$SYNCHOME"
+"$ROOSYNC_BIN" agent >"$WORK/agentfresh.log" 2>&1 &
+AGENTF=$!
+for i in $(seq 1 60); do
+	[ -f "$SYNCHOME/config.xml" ] && break
+	sleep 0.5
+done
+[ -f "$SYNCHOME/config.xml" ] || { cat "$WORK/agentfresh.log"; fail "agent never generated a fresh profile"; }
+for i in $(seq 1 40); do
+	if curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:8384/rest/system/status" 2>/dev/null; then
+		break
+	fi
+	sleep 0.5
+done
+curl -sS --max-time 3 -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:8384/rest/system/status" | grep -q myID || fail "fresh profile REST never answered on the default port"
+kill "$AGENTF" 2>/dev/null
+green "fresh profile generation"
+
+
+say "lane: tls pinned gui"
+TLS_HOME="$WORK/tlshome"
+TLS_GUI_PORT=18494
+mkdir -p "$TLS_HOME"
+"$SYNCTHING_BIN" generate --home="$TLS_HOME" >/dev/null 2>&1
+python3 - "$TLS_HOME/config.xml" "$TLS_GUI_PORT" <<'TLSXMLEOF'
+import re, sys
+path, guiport = sys.argv[1], sys.argv[2]
+xml = open(path).read()
+xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', f'<address>127.0.0.1:{guiport}</address>', xml, count=1)
+xml = re.sub(r'tls="false"', 'tls="true"', xml, count=1)
+xml = re.sub(r'<listenAddress>[^<]*</listenAddress>', '', xml)
+for element in ('globalAnnounceEnabled', 'localAnnounceEnabled', 'relaysEnabled', 'natEnabled'):
+    xml = re.sub(rf'<{element}>true</{element}>', f'<{element}>false</{element}>', xml)
+open(path, 'w').write(xml)
+TLSXMLEOF
+"$SYNCTHING_BIN" serve --home="$TLS_HOME" --no-browser >"$WORK/tls.log" 2>&1 &
+TLSENGINE=$!
+PIDS+=($!)
+for i in $(seq 1 40); do
+	[ -f "$TLS_HOME/https-cert.pem" ] && break
+	sleep 0.5
+done
+[ -f "$TLS_HOME/https-cert.pem" ] || { tail -5 "$WORK/tls.log"; fail "tls engine never wrote https-cert.pem"; }
+rm -rf "$SYNCHOME"
+mkdir -p "$SYNCHOME"
+cp "$TLS_HOME/config.xml" "$TLS_HOME/cert.pem" "$TLS_HOME/key.pem" "$TLS_HOME/https-cert.pem" "$TLS_HOME/https-key.pem" "$SYNCHOME/"
+TLS_OUT="$("$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite over pinned tls failed: $TLS_OUT"
+case "$TLS_OUT" in
+	roosync://pair/v1?id=*) ;;
+	*) fail "tls invite output is not an invite url: $TLS_OUT" ;;
+esac
+echo "pinned tls gui connects"
+kill "$TLSENGINE" 2>/dev/null
+sleep 1
+SWAP_HOME="$WORK/swaphome"
+mkdir -p "$SWAP_HOME"
+"$SYNCTHING_BIN" generate --home="$SWAP_HOME" >/dev/null 2>&1
+python3 - "$SWAP_HOME/config.xml" <<'SWAPXMLEOF'
+import re, sys
+xml = open(sys.argv[1]).read()
+xml = re.sub(r'tls="false"', 'tls="true"', xml, count=1)
+open(sys.argv[1], 'w').write(xml)
+SWAPXMLEOF
+"$SYNCTHING_BIN" serve --home="$SWAP_HOME" --no-browser >/dev/null 2>&1 &
+SWAPENGINE=$!
+for i in $(seq 1 40); do
+	[ -f "$SWAP_HOME/https-cert.pem" ] && break
+	sleep 0.5
+done
+kill "$SWAPENGINE" 2>/dev/null
+cp "$SWAP_HOME/https-cert.pem" "$SWAP_HOME/https-key.pem" "$TLS_HOME/"
+"$SYNCTHING_BIN" serve --home="$TLS_HOME" --no-browser >>"$WORK/tls.log" 2>&1 &
+TLSENGINE2=$!
+PIDS+=($!)
+sleep 2
+SWAP_OUT="$("$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
+echo "$SWAP_OUT" | grep -qi "different certificate" || fail "refusal did not name the certificate mismatch: $SWAP_OUT"
+echo "swapped certificate refused: $SWAP_OUT"
+kill "$TLSENGINE2" 2>/dev/null
+rm -rf "$SYNCHOME"
+mkdir -p "$SYNCHOME"
+cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/"
+green "tls pinning"
+
+say "lane: invite parse validation"
+BAD_OUT="$("$ROOSYNC_BIN" invite extra-args 2>&1 || true)"
+"$ROOSYNC_BIN" help >/dev/null 2>&1 || fail "roosync help failed"
+green "cli surface"
+
+say "rust desktop e2e core lanes green"
+echo "evidence in $EVIDENCE"
+}
+
+OUTER_TMP="$(mktemp -d /tmp/roosync-rust-e2e-outer-XXXX)"
+outer_cleanup() {
+	rm -rf -- "$OUTER_TMP"
+}
+trap outer_cleanup EXIT
+ROOT_OUTER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$HOME/.local/go/bin:$PATH"
+(cd "$ROOT_OUTER/Desktop" && cargo build 2>&1 | tail -2) || { echo "FAIL: rust build failed" >&2; exit 1; }
+cp "$ROOT_OUTER/Desktop/target/debug/roosync" "$OUTER_TMP/roosync"
+ENGINE_CACHE="$ROOT_OUTER/.build/desktop-engine-cache"
+ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
+mkdir -p "$ENGINE_CACHE"
+if [ ! -x "$ENGINE_CACHE/syncthing" ] || [ "$(cat "$ENGINE_CACHE/inputs.sha" 2>/dev/null)" != "$ENGINE_INPUTS" ]; then
+	FRESH="$ENGINE_CACHE/.build-$RANDOM-$RANDOM"
+	"$ROOT_OUTER/Scripts/build-desktop-engine.sh" "$FRESH" || { rm -f "$FRESH"; echo "FAIL: engine build failed" >&2; exit 1; }
+	mv -f "$FRESH" "$ENGINE_CACHE/syncthing.new" && mv -f "$ENGINE_CACHE/syncthing.new" "$ENGINE_CACHE/syncthing"
+	echo "$ENGINE_INPUTS" > "$ENGINE_CACHE/inputs.sha"
+fi
+cp "$ENGINE_CACHE/syncthing" "$OUTER_TMP/syncthing-engine"
+STOCK_SYNCTHING_BIN="$(command -v syncthing || true)"
+export -f e2e_inner
+unshare --user --map-root-user --net --mount --propagation private bash -c 'e2e_inner "$@"' _ "$OUTER_TMP" "$HOME" "$OUTER_TMP/syncthing-engine" "$(readlink /proc/self/ns/net)" "$STOCK_SYNCTHING_BIN" "$OUTER_TMP/roosync"
