@@ -50,12 +50,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 FIXBIN="$WORK/fixbin"
 mkdir -p "$FIXBIN"
+printf 'Running\n' > "$WORK/ts-state"
 cat > "$FIXBIN/tailscale" <<EOF
 #!/usr/bin/env bash
+STATE="\$(cat "$WORK/ts-state" 2>/dev/null || echo Running)"
 if [ "\$1" = "status" ]; then
 cat <<JSON
 {
-  "BackendState": "Running",
+  "BackendState": "\$STATE",
   "Self": {"TailscaleIPs": ["$SELF_TS_IP", "$SELF_TS_IP6"]},
   "Peer": {
     "peerbeta": {
@@ -70,9 +72,28 @@ JSON
 exit 0
 fi
 if [ "\$1" = "ip" ]; then echo "$SELF_TS_IP"; exit 0; fi
+if [ "\$1" = "login" ] || [ "\$1" = "up" ]; then
+	echo "To authenticate, visit:"
+	echo ""
+	echo "https://login.tailscale.com/a/e2e-fixture-auth"
+	sleep 2
+	exit 0
+fi
 echo "fixture tailscale: unsupported args \$*" >&2; exit 1
 EOF
 chmod +x "$FIXBIN/tailscale"
+
+cat > "$FIXBIN/xdg-open" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$1" >> "$WORK/opened-urls"
+exit 0
+EOF
+chmod +x "$FIXBIN/xdg-open"
+
+TSLESSBIN="$WORK/tslessbin"
+mkdir -p "$TSLESSBIN"
+cp "$FIXBIN/xdg-open" "$TSLESSBIN/xdg-open"
+
 
 make_home() {
 	local home=$1 guiport=$2 listen=$3
@@ -139,7 +160,8 @@ seed_folder "folder-three" "$WORK/data-three"
 seed_folder "folder-two" "$WORK/data-two"
 
 cp "$OUTER_TMP/roosync-pair" "$WORK/roosync-pair"
-chmod +x "$WORK/roosync-pair"
+cp "$SYNCTHING_BIN" "$WORK/roosync-engine"
+chmod +x "$WORK/roosync-pair" "$WORK/roosync-engine"
 
 DBUS_OUT="$(dbus-daemon --session --print-address=1 --print-pid=1 --fork 2>/dev/null || true)"
 DBUS_ADDR="$(printf '%s\n' "$DBUS_OUT" | head -1)"
@@ -159,7 +181,7 @@ shot() { import -window root "$EVIDENCE/$1" 2>/dev/null || true; }
 
 PAIR_PID=""
 run_pair() {
-	env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="$FIXBIN:$HOST_HOME/.local/bin:/usr/bin:/bin" DISPLAY="$DISPLAY" \
+	env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="${PAIR_FIXBIN:-$FIXBIN}:$HOST_HOME/.local/bin:/usr/bin:/bin" DISPLAY="$DISPLAY" \
 		DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
 		STHOMEDIR="${PAIR_STHOME:-$ALPHA_HOME}" XDG_CONFIG_HOME="$WORK/home/.config" "$WORK/roosync-pair" "$@" >"$WORK/pair-out.log" 2>&1 &
 	PAIR_PID=$!
@@ -731,9 +753,9 @@ assert open(sys.argv[4]).read() == open(sys.argv[5]).read(), "the folders list w
 print("defaults exclusion clean rejection: green")
 INNEREOF
 
-say "TEST stock daemon: unsupported engine fails before any consent or mutation"
+say "TEST stock daemon: switch this profile to RooSync keeps config and swaps engines"
 if [ -z "$STOCK_SYNCTHING_BIN" ]; then
-	fail "no stock syncthing binary available for the negative capability lane"
+	fail "no stock syncthing binary available for the stock profile lane"
 fi
 STOCK_HOME="$WORK/stock-home"
 mkdir -p "$STOCK_HOME"
@@ -744,29 +766,42 @@ xml = open(sys.argv[1]).read()
 xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', '<address>127.0.0.1:18498</address>', xml, count=1)
 open(sys.argv[1], 'w').write(xml)
 INNEREOF
+mkdir -p "$WORK/stock-data"
 "$STOCK_SYNCTHING_BIN" serve --home="$STOCK_HOME" --no-browser >"$WORK/stock.log" 2>&1 &
 PIDS+=($!)
 STOCK_KEY="$(grep -oPm1 '(?<=<apikey>)[^<]+' "$STOCK_HOME/config.xml")"
 printf 'header = "X-API-Key: %s"\n-s\n-f\n' "$STOCK_KEY" > "$WORK/stock.curlrc"
 wait_gui 18498 "$WORK/stock.curlrc" || fail "stock daemon GUI never came up"
-curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/config/devices" | sha256sum > "$WORK/stock-before.sha"
+curl --config "$WORK/stock.curlrc" -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:18498/rest/config/folders" \
+	-d "{\"id\":\"stock-keep\",\"label\":\"stock-keep\",\"path\":\"$WORK/stock-data\",\"devices\":[]}" >/dev/null || fail "could not seed the stock folder fixture"
+STOCK_ID_BEFORE="$(curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
 PAIR_STHOME="$STOCK_HOME" run_pair
 sleep 2
-window_wait "Choose devices" || fail "roster did not appear against the stock daemon"
-click_frac "Choose devices" 6 35
+window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "roster did not appear against the stock daemon"; }
+shot 17-stock-roster.png
+click_frac "Choose devices" 6 33
 sleep 1
 click_frac "Choose devices" 71 87
-sleep 4
-window_wait "RooSync Pairing" || { cat "$WORK/pair-out.log"; fail "no unsupported-extension error appeared against the stock daemon"; }
-shot 17-stock-unsupported.png
-keys "RooSync Pairing" Return
-sleep 1
+sleep 3
+window_wait "Switch to RooSync" || { cat "$WORK/pair-out.log"; fail "no explicit switch confirmation against the stock daemon"; }
+shot 18-stock-switch-confirm.png
+click_frac "Switch to RooSync" 78 89
+sleep 8
+window_wait "Choose devices" || fail "roster did not rebuild after the engine switch"
+shot 19-stock-switched-roster.png
 dismiss_roster
-curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/config/devices" | sha256sum > "$WORK/stock-after.sha"
-diff "$WORK/stock-before.sha" "$WORK/stock-after.sha" >/dev/null || fail "the stock profile was mutated despite being unsupported"
-echo "stock daemon rejected without mutation: green"
+for _ in $(seq 1 30); do
+	if curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/roosync/v1/folders" >/dev/null 2>&1; then break; fi
+	sleep 1
+done
+curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/roosync/v1/folders" >/dev/null 2>&1 || fail "the switched profile does not carry the RooSync extension"
+STOCK_ID_AFTER="$(curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+[ "$STOCK_ID_BEFORE" = "$STOCK_ID_AFTER" ] || fail "the device ID changed across the engine switch"
+curl --config "$WORK/stock.curlrc" "http://127.0.0.1:18498/rest/config/folders" | python3 -c 'import json,sys; ids=[f["id"] for f in json.load(sys.stdin)]; assert "stock-keep" in ids, f"folder lost in the switch: {ids}"' || fail "the stock folder did not survive the engine switch"
+echo "stock profile switched with config intact: green"
 
-say "TEST daemon down: cloned config, unreachable GUI, retry and register stay reachable"
+say "TEST daemon down: Start sync brings the engine up and rebuilds the roster"
 OFFLINE_HOME="$WORK/offline-home"
 cp -r "$ALPHA_HOME" "$OFFLINE_HOME"
 python3 - "$OFFLINE_HOME/config.xml" <<'INNEREOF'
@@ -776,32 +811,94 @@ xml = open(path).read()
 xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', '<address>127.0.0.1:18499</address>', xml, count=1)
 open(path, 'w').write(xml)
 INNEREOF
+if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:18499/rest/system/status"; then
+	fail "port 18499 is already serving before the down lane"
+fi
 PAIR_STHOME="$OFFLINE_HOME" run_pair
 sleep 3
-window_wait "RooSync Pairing" || { cat "$WORK/pair-out.log"; fail "no connection error dialog with the daemon down"; }
-shot 13-daemon-down-error.png
-keys "RooSync Pairing" Return
-sleep 2
-window_wait "Choose devices" || fail "retry/register roster missing with the daemon down"
-shot 14-daemon-down-roster.png
+window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster with the engine down"; }
+shot 20-engine-down-roster.png
 click_frac "Choose devices" 6 33
 sleep 1
 click_frac "Choose devices" 71 87
-sleep 3
-window_wait "RooSync Pairing" || fail "retry did not surface the still-down error"
-keys "RooSync Pairing" Return
+sleep 8
+OFFLINE_KEY="$(apikey_of "$OFFLINE_HOME")"
+printf 'header = "X-API-Key: %s"\n-s\n-f\n' "$OFFLINE_KEY" > "$WORK/offline.curlrc"
+wait_gui 18499 "$WORK/offline.curlrc" || fail "Start sync did not bring the engine up on the downed profile"
+window_wait "Choose devices" || fail "roster did not rebuild after Start sync"
+shot 21-after-start-sync.png
+dismiss_roster
+echo "Start sync revived the downed engine: green"
+
+say "TEST tailscale sign-in: NeedsLogin opens the auth URL and the roster follows the flip to Running"
+printf 'NeedsLogin\n' > "$WORK/ts-state"
+: > "$WORK/opened-urls"
+run_pair
 sleep 2
-window_wait "Choose devices" || fail "roster did not return after the retried failure"
-click_frac "Choose devices" 6 40
+window_wait "Choose devices" || fail "roster did not appear for the sign-in lane"
+shot 22-signin-roster.png
+click_frac "Choose devices" 6 33
 sleep 1
 click_frac "Choose devices" 71 87
-sleep 3
-window_wait "RooSync Pairing" || fail "register confirmation never appeared with the daemon down"
-shot 15-daemon-down-register.png
-keys "RooSync Pairing" Return
-sleep 1
+sleep 4
+grep -q 'https://login.tailscale.com/a/e2e-fixture-auth' "$WORK/opened-urls" || { cat "$WORK/opened-urls"; cat "$WORK/pair-out.log"; fail "sign-in did not open the fixture auth URL"; }
+printf 'Running\n' > "$WORK/ts-state"
+sleep 6
+window_wait "Choose devices" || fail "roster did not return after Tailscale connected"
+shot 23-after-signin.png
 dismiss_roster
-echo "daemon down retry/register reachable: green"
+echo "tailscale sign-in flow: green"
+
+say "TEST tailscale missing: Install Tailscale opens the official download page"
+: > "$WORK/opened-urls"
+PAIR_FIXBIN="$TSLESSBIN" run_pair
+sleep 2
+window_wait "Choose devices" || fail "roster did not appear for the install lane"
+shot 24-install-roster.png
+click_frac "Choose devices" 6 33
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 4
+grep -q 'https://tailscale.com/download/linux' "$WORK/opened-urls" || { cat "$WORK/opened-urls" 2>/dev/null; cat "$WORK/pair-out.log"; fail "Install Tailscale did not open the download page"; }
+kill "$PAIR_PID" 2>/dev/null || true
+sleep 1
+echo "tailscale install flow: green"
+
+say "TEST agent: starts a down engine, restarts a killed one, refuses a second copy"
+AGENT_HOME="$WORK/agent-home"
+cp -r "$ALPHA_HOME" "$AGENT_HOME"
+python3 - "$AGENT_HOME/config.xml" <<'INNEREOF'
+import re, sys
+path = sys.argv[1]
+xml = open(path).read()
+xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', '<address>127.0.0.1:18501</address>', xml, count=1)
+open(path, 'w').write(xml)
+INNEREOF
+env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="$FIXBIN:$HOST_HOME/.local/bin:/usr/bin:/bin" \
+	STHOMEDIR="$AGENT_HOME" XDG_CONFIG_HOME="$WORK/home/.config" \
+	"$WORK/roosync-pair" agent >"$WORK/agent.log" 2>&1 &
+AGENT_PID=$!
+PIDS+=($!)
+AGENT_KEY="$(apikey_of "$AGENT_HOME")"
+printf 'header = "X-API-Key: %s"\n-s\n-f\n' "$AGENT_KEY" > "$WORK/agent.curlrc"
+wait_gui 18501 "$WORK/agent.curlrc" || { cat "$WORK/agent.log"; fail "agent did not start the downed engine"; }
+ENGINE_PID="$(cat "$WORK/home/.config/RooSync/engine.pid" 2>/dev/null || true)"
+[ -n "$ENGINE_PID" ] || fail "no engine pid recorded by the agent"
+kill "$ENGINE_PID" 2>/dev/null || fail "could not kill the fixture engine"
+sleep 1
+for _ in $(seq 1 30); do
+	if curl --config "$WORK/agent.curlrc" --max-time 2 "http://127.0.0.1:18501/rest/system/status" >/dev/null 2>&1; then break; fi
+	sleep 1
+done
+curl --config "$WORK/agent.curlrc" --max-time 2 "http://127.0.0.1:18501/rest/system/status" >/dev/null 2>&1 || fail "agent did not restart the killed engine"
+NEW_ENGINE_PID="$(cat "$WORK/home/.config/RooSync/engine.pid" 2>/dev/null || true)"
+[ -n "$NEW_ENGINE_PID" ] && [ "$NEW_ENGINE_PID" != "$ENGINE_PID" ] || fail "engine pid did not change after the restart"
+env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="$FIXBIN:/usr/bin:/bin" \
+	STHOMEDIR="$AGENT_HOME" XDG_CONFIG_HOME="$WORK/home/.config" \
+	"$WORK/roosync-pair" agent >"$WORK/agent-second.log" 2>&1 && fail "a second agent run did not refuse to start"
+grep -q "already running" "$WORK/agent-second.log" || { cat "$WORK/agent-second.log"; fail "second agent refusal message missing"; }
+kill "$AGENT_PID" 2>/dev/null || true
+echo "agent lifecycle: green"
 
 say "desktop e2e green"
 echo "evidence in $EVIDENCE"

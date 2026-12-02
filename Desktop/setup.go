@@ -135,6 +135,14 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 		return nil, err
 	}
 	var entries []rosterEntry
+	if _, tsErr := tailscaleState(); tsErr != nil {
+		var missing *tailscaleMissingError
+		if errors.As(tsErr, &missing) {
+			entries = append(entries, rosterEntry{row: actionInstallTS, action: actionInstallTS})
+		}
+	} else if status, tsErr := tailscaleState(); tsErr == nil && status.BackendState != "Running" {
+		entries = append(entries, rosterEntry{row: actionSigninTS, action: actionSigninTS})
+	}
 	entries = append(entries, known...)
 	if tailscale, tsErr := tailscaleState(); tsErr == nil {
 		own, _ := ownTailscaleAddrs(tailscale)
@@ -168,14 +176,6 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 		rosterEntry{row: actionRegister, action: actionRegister},
 		rosterEntry{row: actionLoginItem, action: actionLoginItem},
 	)
-	if _, tsErr := tailscaleState(); tsErr != nil {
-		var missing *tailscaleMissingError
-		if errors.As(tsErr, &missing) {
-			entries = append(entries, rosterEntry{row: actionInstallTS, action: actionInstallTS})
-		}
-	} else if status, tsErr := tailscaleState(); tsErr == nil && status.BackendState != "Running" {
-		entries = append(entries, rosterEntry{row: actionSigninTS, action: actionSigninTS})
-	}
 	return entries, nil
 }
 

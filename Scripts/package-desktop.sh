@@ -97,6 +97,7 @@ for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
 	suffix=""
 	[[ $os == windows ]] && suffix=".exe"
 	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -o "$stage_dir/roosync-pair$suffix" .
+	"$ROOT/Scripts/build-desktop-engine.sh" "$stage_dir/roosync-engine$suffix" "$os" "$arch"
 	collect_notices_for "$os" "$arch" "$stage_dir/third-party-notices"
 	if [[ $os == windows ]]; then
 		(cd "$stage_dir" && zip -q -r "$OUT_DIR/roosync-pair-windows-$arch.zip" .)
@@ -124,6 +125,9 @@ end open location
 APPLESCRIPT
 		cp "$helper" "$applet/Contents/Resources/roosync-pair"
 		chmod +x "$applet/Contents/Resources/roosync-pair"
+		"$ROOT/Scripts/build-desktop-engine.sh" "$WORK/engine-darwin-$arch" darwin "$arch"
+		cp "$WORK/engine-darwin-$arch" "$applet/Contents/Resources/roosync-engine"
+		chmod +x "$applet/Contents/Resources/roosync-engine"
 		/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.rooindustries.roosync-pair" "$applet/Contents/Info.plist" 2>/dev/null \
 			|| /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.rooindustries.roosync-pair" "$applet/Contents/Info.plist"
 		/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$applet/Contents/Info.plist" 2>/dev/null || true
