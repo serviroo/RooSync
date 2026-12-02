@@ -1293,6 +1293,12 @@ printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-2026
 mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
 printf 'inner content\n' > "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md"
 printf 'garbage content\n' > "$APP_FOLDER/x.sync-conflict-garbage.md"
+filter_fixture_snapshot() {
+	printf '== filter fixtures %s\n' "$1" >&2
+	find "$APP_FOLDER" -maxdepth 2 -name '*sync-conflict*' -print >&2 || true
+	find "$DESKTOP_FOLDER" -maxdepth 2 -name '*sync-conflict*' -print >&2 || true
+}
+filter_fixture_snapshot "before the UI test"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
 APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
@@ -1305,6 +1311,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/filter-conflicts-test.log" | tail -80 >&2 || true
 	fail "Conflict filtering UI test failed; see $E2E_DIR/filter-conflicts-test.log."
 }
+filter_fixture_snapshot "after the UI test"
 [[ -d "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" ]] || fail "The conflict-named directory was removed during conflict resolution."
 grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md" || fail "A file inside the conflict-named directory was lost during conflict resolution."
 grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
