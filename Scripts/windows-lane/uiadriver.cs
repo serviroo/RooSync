@@ -111,18 +111,8 @@ class UiaDriver {
     }
 
     static bool InvokeOrClickAt(AutomationElement el) {
-        try {
-            var r = el.Current.BoundingRectangle;
-            if (r.Width > 0 && r.Height > 0 && r.X >= -32000) {
-                int x = (int)(r.X + r.Width / 2), y = (int)(r.Y + r.Height / 2);
-                SetCursorPos(x, y);
-                Thread.Sleep(150);
-                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-                Thread.Sleep(60);
-                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-                return true;
-            }
-        } catch { }
+        // Patterns first: Invoke/Toggle/Select reach the widget without depending on
+        // window focus or cursor position, which coordinate clicks cannot survive.
         object pat;
         try {
             if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
@@ -139,6 +129,24 @@ class UiaDriver {
         try {
             if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) {
                 ((SelectionItemPattern)pat).Select();
+                return true;
+            }
+        } catch { }
+        try {
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                ((ExpandCollapsePattern)pat).Expand();
+                return true;
+            }
+        } catch { }
+        try {
+            var r = el.Current.BoundingRectangle;
+            if (r.Width > 0 && r.Height > 0 && r.X >= -32000) {
+                int x = (int)(r.X + r.Width / 2), y = (int)(r.Y + r.Height / 2);
+                SetCursorPos(x, y);
+                Thread.Sleep(150);
+                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                Thread.Sleep(60);
+                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
                 return true;
             }
         } catch { }
@@ -195,6 +203,13 @@ class UiaDriver {
                             Thread.Sleep(300);
                         }
                     } catch { }
+                    object vpat;
+                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpat)) {
+                        try {
+                            ((ValuePattern)vpat).SetValue(args[2]);
+                            return 0;
+                        } catch { }
+                    }
                     System.Windows.Forms.SendKeys.SendWait("^(a)");
                     Thread.Sleep(100);
                     var sb = new System.Text.StringBuilder();

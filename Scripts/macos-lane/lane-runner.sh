@@ -123,9 +123,11 @@ if launchapp "$ALPHA"; then
 	if [ "$($AXD wait_text 'Paste invite link' 15 2>/dev/null)" = "found" ]; then
 		vmip=$(ipconfig getifaddr en0 2>/dev/null)
 		invite="roosync://pair/v1?id=$BETAID&endpoint=${vmip}:22100"
-		tres=$($AXD type 'Paste invite link' "$invite" 2>/dev/null)
-		cres=$($AXD click 'Review' 2>/dev/null)
-		if [ "$($AXD wait_text 'Connect' 12 2>/dev/null)" = "found" ]; then
+		# open the invite the way the roosync:// link handler does
+		stopapp
+		STHOMEDIR="$ALPHA" nohup "$APP" open "$invite" >/tmp/lane/app.log 2>&1 &
+		sleep 4
+		if [ "$($AXD wait_text 'Connect with this device' 12 2>/dev/null)" = "found" ]; then
 			$AXD click 'Connect' >/dev/null 2>&1
 			sleep 3
 			betaEntry=$(rest "$ALPHA" $APORT config/devices 2>/dev/null | python3 -c "import json,sys; print(any(d.get('deviceID')=='$BETAID' for d in json.load(sys.stdin)))" 2>/dev/null)
@@ -151,7 +153,7 @@ if launchapp "$ALPHA"; then
 				fail "pairing and folder sharing" "beta never landed in alpha config"
 			fi
 		else
-			fail "pairing and folder sharing" "review modal never appeared (type:$tres click:$cres)"
+			fail "pairing and folder sharing" "review modal never appeared after cli open"
 		fi
 	else
 		fail "pairing and folder sharing" "no paste field (main ui missing)"

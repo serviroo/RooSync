@@ -141,6 +141,10 @@ on typeInto(field, txt)
 			tell application "System Events"
 				set cn to name of el
 				if cn is not missing value and cn contains field then
+					try
+						set value of el to txt
+						return "typed"
+					end try
 					click el
 					delay 0.4
 					keystroke txt

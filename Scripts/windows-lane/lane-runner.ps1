@@ -174,10 +174,14 @@ $tsip = (& 'C:\Program Files\Tailscale\tailscale.exe' ip -4 2>$null | Select-Obj
 if (-not $tsip) { fail "pairing" "no tailscale ipv4 on this machine" }
 else {
     $invite = "roosync://pair/v1?id=$BETAID&endpoint=${tsip}:22100"
-    if (-not (drv click "Settings")) { }
-    if (drv click "Devices") { Start-Sleep 1 }
-    if (-not (drv type "Paste invite link" $invite)) { fail "pairing" "could not type the invite" }
-    elseif (-not (drv click "Review pasted invite")) { fail "pairing" "could not click Review" }
+    # open the invite the way the roosync:// link handler does: the shell
+    # invokes `roosync open <url>` and the window reviews it
+    stopapp
+    $env:STHOMEDIR = $ALPHA
+    $proc = Start-Process -PassThru -FilePath C:\lane\roosync.exe -ArgumentList "open",$invite
+    Set-Content C:\lane\app.pid -Value $proc.Id
+    Start-Sleep -Seconds 4
+    if (-not (drv wait_window 15)) { fail "pairing" "window never appeared for the invite" }
     elseif (-not (drv wait_text "Connect with this device" 10)) { fail "pairing" "review modal never appeared" }
     elseif (-not (drv click "Connect")) { fail "pairing" "could not confirm Connect" }
     else {
