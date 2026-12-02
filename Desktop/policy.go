@@ -3,10 +3,15 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/rooindustries/roosync/core/pairing"
 )
+
+func folderConfigPath(id string) string {
+	return "/rest/config/folders/" + url.PathEscape(id)
+}
 
 type folderConfigEntry struct {
 	ID     string `json:"id"`
@@ -41,7 +46,7 @@ func applyPowerPolicy(client *restClient, now time.Time) error {
 			if err != nil {
 				return err
 			}
-			if _, err := client.do("PATCH", "/rest/config/folders/"+folder.ID, body); err != nil {
+			if _, err := client.do("PATCH", folderConfigPath(folder.ID), body); err != nil {
 				return err
 			}
 			policyPaused[folder.ID] = true
@@ -60,7 +65,7 @@ func applyPowerPolicy(client *restClient, now time.Time) error {
 			if err != nil {
 				return err
 			}
-			if _, err := client.do("PATCH", "/rest/config/folders/"+folder.ID, body); err != nil {
+			if _, err := client.do("PATCH", folderConfigPath(folder.ID), body); err != nil {
 				return err
 			}
 			delete(policyPaused, folder.ID)

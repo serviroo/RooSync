@@ -84,10 +84,6 @@ func settingsGUI(client *restClient) error {
 			if err := patchOptions(client, map[string]any{"localAnnounceEnabled": !options.LocalAnnounceEnabled}); err != nil {
 				return err
 			}
-		case selection == rowRelay && !settings.LANOnly:
-			if err := patchOptions(client, map[string]any{"relaysEnabled": !options.RelaysEnabled}); err != nil {
-				return err
-			}
 		case selection == rowRelay:
 			if err := patchOptions(client, map[string]any{"relaysEnabled": !options.RelaysEnabled}); err != nil {
 				return err
@@ -160,7 +156,7 @@ func editSchedule(client *restClient) error {
 	start := settings.WindowStartMinutes
 	end := settings.WindowEndMinutes
 	for {
-		raw, err := entryDialog("From (24-hour, for example 23:00)", "When to sync", formatClock(start))
+		raw, err := entryDialog("From (24-hour, for example 23:00)", "Start time", formatClock(start))
 		if err != nil {
 			return nil
 		}
@@ -172,7 +168,7 @@ func editSchedule(client *restClient) error {
 		break
 	}
 	for {
-		raw, err := entryDialog("Until (24-hour, for example 07:00)", "When to sync", formatClock(end))
+		raw, err := entryDialog("Until (24-hour, for example 07:00)", "End time", formatClock(end))
 		if err != nil {
 			return nil
 		}
@@ -216,7 +212,7 @@ func editSpeed(client *restClient, upload bool, current int) error {
 		value = 5120
 	case customRow:
 		for {
-			raw, err := entryDialog("Limit in KB/s, a whole number:", title, strconv.Itoa(current))
+			raw, err := entryDialog("Limit in KB/s, a whole number:", "Custom speed", strconv.Itoa(current))
 			if err != nil {
 				return nil
 			}

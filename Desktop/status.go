@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -119,7 +120,7 @@ type folderStatus struct {
 
 func fetchFolderStatus(client *restClient, folderID string) (folderStatus, error) {
 	var status folderStatus
-	data, err := client.do("GET", "/rest/db/status?folder="+folderID, nil)
+	data, err := client.do("GET", "/rest/db/status?folder="+url.QueryEscape(folderID), nil)
 	if err != nil {
 		return status, err
 	}
@@ -357,7 +358,7 @@ func renameDeviceGUI(client *restClient) error {
 	for {
 		name, entryErr := entryDialog(
 			"Name for this device:",
-			"Rename a device",
+			"Rename "+device.Name,
 			device.Name,
 		)
 		if entryErr != nil {

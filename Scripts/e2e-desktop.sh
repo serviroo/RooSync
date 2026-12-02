@@ -374,13 +374,17 @@ click_frac "Rename a device" 6 35
 sleep 1
 click_frac "Rename a device" 71 87
 sleep 2
-window_wait "Rename a device" || fail "rename entry never appeared"
+for _ in $(seq 1 40); do
+	xdotool search --name "^Rename a device$" >/dev/null 2>&1 || break
+	sleep 0.5
+done
+window_wait "Rename Never Box" || fail "rename entry never appeared"
 shot 33-rename-entry.png
-keys "Rename a device" ctrl+a
+keys "Rename Never Box" ctrl+a
 sleep 1
 xdotool type --delay 30 "Bench Box"
 sleep 1
-keys "Rename a device" Return
+keys "Rename Never Box" Return
 sleep 4
 NEWNAME="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$NEVER_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
 [ "$NEWNAME" = "Bench Box" ] || fail "device rename did not land in the config (got: $NEWNAME)"
@@ -1136,12 +1140,12 @@ click_frac "Upload speed" 6 57
 sleep 1
 click_frac "Upload speed" 71 87
 sleep 2
-window_wait "Upload speed" || fail "custom entry never appeared"
-keys "Upload speed" ctrl+a
+window_wait "Custom speed" || fail "custom entry never appeared"
+keys "Custom speed" ctrl+a
 sleep 1
 xdotool type --delay 30 "2048"
 sleep 1
-keys "Upload speed" Return
+keys "Custom speed" Return
 sleep 3
 SENDKBPS="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
 [ "$SENDKBPS" = "2048" ] || fail "custom upload did not set maxSendKbps=2048 (got $SENDKBPS)"
@@ -1196,7 +1200,7 @@ click_frac "When to sync" 6 42
 sleep 1
 click_frac "When to sync" 71 87
 sleep 2
-window_wait "When to sync" || fail "from-entry never appeared"
+window_wait "Start time" || fail "from-entry never appeared"
 STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=2)).strftime("%H:%M"))')"
 ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=3)).strftime("%H:%M"))')"
 CROSS="$(python3 -c 'import datetime; n=datetime.datetime.now(); print("yes" if (n+datetime.timedelta(hours=3)).day != n.day or (n+datetime.timedelta(hours=2)).hour > n.hour and (n+datetime.timedelta(hours=2)).day == n.day and n.hour >= 21 else "no")')"
@@ -1204,18 +1208,18 @@ if [ "$CROSS" = "yes" ]; then
 	STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=3)).strftime("%H:%M"))')"
 	ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=2)).strftime("%H:%M"))')"
 fi
-keys "When to sync" ctrl+a
+keys "Start time" ctrl+a
 sleep 1
 xdotool type --delay 30 "$STARTHOUR"
 sleep 1
-keys "When to sync" Return
+keys "Start time" Return
 sleep 2
-window_wait "When to sync" || fail "until-entry never appeared"
-keys "When to sync" ctrl+a
+window_wait "End time" || fail "until-entry never appeared"
+keys "End time" ctrl+a
 sleep 1
 xdotool type --delay 30 "$ENDHOUR"
 sleep 1
-keys "When to sync" Return
+keys "End time" Return
 sleep 5
 curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-scheduled.json"
 python3 - "$WORK/folders-scheduled.json" <<'INNEREOF' || fail "schedule did not pause the folders"
