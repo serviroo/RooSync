@@ -865,7 +865,8 @@ impl RoosyncApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Paste invite");
-            ui.add(egui::TextEdit::singleline(&mut self.paste_buffer).desired_width(220.0));
+            let paste_response = ui.add(egui::TextEdit::singleline(&mut self.paste_buffer).desired_width(220.0));
+            access_label(ui.ctx(), paste_response.id, "Paste invite link");
             if ui.button("Review").clicked() && !self.paste_buffer.trim().is_empty() {
                 match roosync::invite::parse_invite(self.paste_buffer.trim()) {
                     Ok(invite) => {
@@ -1079,7 +1080,8 @@ impl RoosyncApp {
                             ui.add_space(20.0);
                             ui.label("Folder password");
                             let edit = egui::TextEdit::singleline(&mut self.share_rows[idx].password).password(true).desired_width(180.0);
-                            ui.add(edit);
+                            let password_response = ui.add(edit);
+                            access_label(ui.ctx(), password_response.id, "Folder password");
                         });
                     }
                     idx += 1;
@@ -1106,7 +1108,8 @@ impl RoosyncApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("Folder path");
-                    ui.add(egui::TextEdit::singleline(&mut self.browse_buffer).desired_width(260.0));
+                    let browse_response = ui.add(egui::TextEdit::singleline(&mut self.browse_buffer).desired_width(260.0));
+                    access_label(ui.ctx(), browse_response.id, "Folder path");
                     if ui.button("Browse").clicked() {
                         outcome = Some("pick".to_string());
                     }
@@ -1124,7 +1127,8 @@ impl RoosyncApp {
             Modal::Rename { original, .. } | Modal::RenameSelf { original } => {
                 ui.label(egui::RichText::new("Rename this device").strong());
                 ui.add_space(8.0);
-                ui.add(egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0));
+                let rename_response = ui.add(egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0));
+                access_label(ui.ctx(), rename_response.id, "Device name");
                 ui.add_space(8.0);
                 let unchanged = self.rename_buffer.trim().is_empty() || self.rename_buffer.trim() == original.trim();
                 ui.horizontal(|ui| {
@@ -1144,11 +1148,13 @@ impl RoosyncApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("From (24-hour, for example 23:00)");
-                    ui.add(egui::TextEdit::singleline(start).desired_width(60.0));
+                    let start_response = ui.add(egui::TextEdit::singleline(start).desired_width(60.0));
+                    access_label(ui.ctx(), start_response.id, "From, 24-hour, for example 23:00");
                 });
                 ui.horizontal(|ui| {
                     ui.label("Until");
-                    ui.add(egui::TextEdit::singleline(end).desired_width(60.0));
+                    let end_response = ui.add(egui::TextEdit::singleline(end).desired_width(60.0));
+                    access_label(ui.ctx(), end_response.id, "Until");
                 });
                 ui.small("Start equal to end means all day. Windows may cross midnight.");
                 ui.add_space(8.0);
@@ -1173,7 +1179,8 @@ impl RoosyncApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Custom, KB/s");
-                    ui.add(egui::TextEdit::singleline(custom).desired_width(80.0));
+                    let custom_response = ui.add(egui::TextEdit::singleline(custom).desired_width(80.0));
+                    access_label(ui.ctx(), custom_response.id, "Custom speed in KB/s");
                     if ui.button("Set").clicked() {
                         outcome = Some(format!("speed-custom:{}", upload));
                     }
@@ -1312,6 +1319,13 @@ impl RoosyncApp {
     }
 }
 
+
+fn access_label(ctx: &egui::Context, id: egui::Id, label: &str) {
+    ctx.accesskit_node_builder(id, |node| {
+        node.set_label(label.to_string());
+    });
+}
+
 fn parse_hhmm(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     let (h, m) = trimmed.split_once(':')?;
@@ -1326,58 +1340,9 @@ fn parse_hhmm(raw: &str) -> Option<i64> {
     Some(hour * 60 + minute)
 }
 
-#[cfg(target_os = "linux")]
 fn pick_folder_dialog() -> Option<String> {
-    for binary in ["zenity", "kdialog"] {
-        let output = if binary == "zenity" {
-            std::process::Command::new(binary)
-                .args(["--file-selection", "--directory", "--title=Choose a folder to share"])
-                .output()
-        } else {
-            std::process::Command::new(binary)
-                .args(["--getexistingdirectory"])
-                .output()
-        };
-        if let Ok(out) = output {
-            if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(path);
-                }
-            }
-            return None;
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn pick_folder_dialog() -> Option<String> {
-    let output = std::process::Command::new("osascript")
-        .args(["-e", "POSIX path of (choose folder with prompt \"Choose a folder to share\")"])
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().trim_end_matches('/').to_string();
-        if !path.is_empty() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "windows")]
-fn pick_folder_dialog() -> Option<String> {
-    let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { $f.SelectedPath }";
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(path);
-        }
-    }
-    None
+    rfd::FileDialog::new()
+        .set_title("Choose a folder to share")
+        .pick_folder()
+        .map(|p| p.to_string_lossy().to_string())
 }
