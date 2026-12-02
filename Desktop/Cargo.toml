@@ -12,6 +12,9 @@ name = "roosync"
 path = "src/main.rs"
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+
 eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "accesskit"], optional = true }
 
 serde = { version = "1", features = ["derive"] }

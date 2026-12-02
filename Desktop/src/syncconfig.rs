@@ -208,6 +208,9 @@ impl RestClient {
         if let Some(socket) = &self.unix_socket {
             return self.do_unix(socket, method, path, body);
         }
+        if self.base.starts_with("https://") {
+            return self.do_tls(method, path, body);
+        }
         let url = format!("{}{}", self.base, path);
         let agent = ureq::agent();
         let result = match (method, body) {
@@ -283,6 +286,157 @@ impl RestClient {
     #[cfg(not(unix))]
     fn do_unix(&self, _socket: &str, _method: &str, _path: &str, _body: Option<&[u8]>) -> RestOutcome {
         RestOutcome::Failed("unix sockets are not supported on this platform".into())
+    }
+}
+
+#[derive(Debug)]
+struct PinnedLeafVerifier {
+    leaf: Vec<u8>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.leaf.as_slice() {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "the Syncthing GUI presented a different certificate than the one in its configuration directory".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA384,
+            rustls::SignatureScheme::RSA_PKCS1_SHA512,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA512,
+            rustls::SignatureScheme::ED25519,
+        ]
+    }
+}
+
+pub fn pinned_leaf_der(config_dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    let cert_path = config_dir.join("https-cert.pem");
+    let data = match std::fs::read(&cert_path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read the Syncthing GUI certificate: {}", e)),
+    };
+    let mut cursor = std::io::Cursor::new(data);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cursor).filter_map(|c| c.ok()).collect();
+    match certs.first() {
+        Some(cert) => Ok(Some(cert.as_ref().to_vec())),
+        None => Err(format!("the Syncthing GUI certificate {} is not valid PEM", cert_path.display())),
+    }
+}
+
+impl RestClient {
+    fn do_tls(&self, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
+        use std::io::Write;
+        let leaf = match pinned_leaf_der(&self.config_dir) {
+            Ok(Some(leaf)) => leaf,
+            Ok(None) => return RestOutcome::Failed("the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into()),
+            Err(e) => return RestOutcome::Failed(e),
+        };
+        let hostport = self.base.trim_start_matches("https://").to_string();
+        let stream = std::net::TcpStream::connect(&hostport);
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let verifier = PinnedLeafVerifier { leaf };
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string());
+        let config = match config {
+            Ok(c) => c,
+            Err(e) => return RestOutcome::Failed(e),
+        };
+        let config = config
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+            .with_no_client_auth();
+        let server_name = match rustls::pki_types::ServerName::try_from("localhost") {
+            Ok(n) => n.to_owned(),
+            Err(_) => return RestOutcome::Failed("invalid server name".into()),
+        };
+        let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name);
+        let mut conn = match conn {
+            Ok(c) => c,
+            Err(e) => return RestOutcome::Failed(format!("TLS setup failed: {}", e)),
+        };
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: close\r\n",
+            method, path, self.api_key
+        );
+        if let Some(data) = body {
+            let _ = write!(request, "Content-Type: application/json\r\nContent-Length: {}\r\n", data.len());
+        }
+        request.push_str("\r\n");
+        if tls.write_all(request.as_bytes()).is_err() {
+            return RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into());
+        }
+        if let Some(data) = body {
+            if tls.write_all(data).is_err() {
+                return RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into());
+            }
+        }
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > 8 << 20 {
+                        return RestOutcome::Failed("the Syncthing GUI response is unreasonably large".into());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    if raw.is_empty() {
+                        return RestOutcome::Failed(format!("could not read the Syncthing GUI response: {}", e));
+                    }
+                    break;
+                }
+            }
+        }
+        parse_raw_http(&raw)
     }
 }
 
