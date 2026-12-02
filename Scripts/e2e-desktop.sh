@@ -197,26 +197,158 @@ PIDS+=($!)
 for _ in $(seq 1 20); do [ -s "$WORK/displaynum" ] && break; sleep 0.3; done
 [ -s "$WORK/displaynum" ] || fail "Xvfb did not report a display number"
 export DISPLAY=":$(tr -d '[:space:]' < "$WORK/displaynum")"
+export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
 echo "xvfb display: $DISPLAY"
+
+/usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
+PIDS+=($!)
+sleep 1
+
+cat > "$WORK/pick-row.py" <<'PICKEOF'
+import sys, time, subprocess, gi
+gi.require_version('Atspi', '2.0')
+from gi.repository import Atspi
+
+def xdo(*args):
+    subprocess.run(["xdotool"] + list(args), check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def zenity_window(title):
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if (app.get_name() or "") != "zenity":
+            continue
+        for j in range(app.get_child_count()):
+            win = app.get_child_at_index(j)
+            try:
+                if (win.get_name() or "") == title:
+                    return win
+            except Exception:
+                pass
+    return None
+
+def walk(acc):
+    yield acc
+    for k in range(acc.get_child_count()):
+        c = acc.get_child_at_index(k)
+        if c is not None:
+            yield from walk(c)
+
+def rows_of(win):
+    rows = []
+    try:
+        for acc in walk(win):
+            try:
+                if acc.get_role_name() == "table row" and acc.get_name():
+                    rows.append(acc)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return rows
+
+def focused_row(win):
+    for acc in rows_of(win):
+        try:
+            if acc.get_state_set().contains(Atspi.StateType.FOCUSED):
+                return acc.get_name() or ""
+        except Exception:
+            pass
+    return None
+
+def checked_rows(win):
+    out = []
+    for acc in rows_of(win):
+        try:
+            for sub in walk(acc):
+                if sub.get_role_name() == "check box" and sub.get_state_set().contains(Atspi.StateType.CHECKED):
+                    out.append(acc.get_name() or "")
+                    break
+        except Exception:
+            pass
+    return out
+
+title, text = sys.argv[1], sys.argv[2]
+
+win = None
+for _ in range(40):
+    win = zenity_window(title)
+    if win is not None:
+        break
+    time.sleep(0.25)
+if win is None:
+    print("no zenity window titled", title, file=sys.stderr)
+    sys.exit(1)
+
+wids = subprocess.run(["xdotool", "search", "--name", title], capture_output=True, text=True).stdout.split()
+if wids:
+    xdo("windowactivate", "--sync", wids[0])
+time.sleep(0.4)
+
+for _ in range(40):
+    xdo("key", "Up")
+    time.sleep(0.05)
+time.sleep(0.3)
+
+target = None
+for _ in range(60):
+    rows = rows_of(win)
+    names = []
+    for r in rows:
+        try:
+            names.append(r.get_name() or "")
+        except Exception:
+            names.append("")
+    matches = [n for n in names if n.startswith(text)]
+    if not matches:
+        print("no row starts with", text, "- rows:", names, file=sys.stderr)
+        sys.exit(1)
+    cur = focused_row(win)
+    if cur and cur.startswith(text):
+        target = cur
+        break
+    xdo("key", "Down")
+    time.sleep(0.12)
+
+if target is None:
+    print("could not focus a row matching", text, file=sys.stderr)
+    sys.exit(1)
+
+xdo("key", "Return")
+time.sleep(0.4)
+if target not in checked_rows(win):
+    xdo("key", "Return")
+    time.sleep(0.4)
+if target not in checked_rows(win):
+    print("row did not check:", target, file=sys.stderr)
+    sys.exit(1)
+sys.exit(0)
+PICKEOF
 
 shot() { import -window root "$EVIDENCE/$1" 2>/dev/null || true; }
 
 PAIR_PID=""
 pick_row() {
 	local title=$1 text=$2
-	click_frac "$title" 30 40
-	sleep 1
-	xdotool type --delay 40 "$text"
-	sleep 1
+	python3 "$WORK/pick-row.py" "$title" "$text" || return 1
+	sleep 0.5
 	click_frac "$title" 71 87
 	sleep 1
 }
 
 dismiss_share_prompts() {
-	for _ in $(seq 1 12); do
-		xdotool search --name "Choose folders" >/dev/null 2>&1 || break
-		keys "Choose folders" Escape
-		sleep 2
+	local quiet=0
+	for _ in $(seq 1 40); do
+		if xdotool search --name "Choose folders" >/dev/null 2>&1; then
+			keys "Choose folders" Escape
+			quiet=0
+			sleep 1.5
+		else
+			quiet=$((quiet + 1))
+			[ "$quiet" -ge 4 ] && return 0
+			sleep 0.75
+		fi
 	done
 	! xdotool search --name "Choose folders" >/dev/null 2>&1
 }
@@ -1079,11 +1211,7 @@ pick_row "Choose devices" "Rename a device"
 sleep 2
 window_wait "Rename a device" || { shot 32-no-rename-list.png; fail "rename device list never appeared"; }
 shot 32-rename-list.png
-click_frac "Rename a device" 30 40
-sleep 1
-xdotool type --delay 40 "Never"
-sleep 1
-click_frac "Rename a device" 71 87
+pick_row "Rename a device" "Never" || fail "could not pick the never-connected device in the rename list"
 sleep 2
 for _ in $(seq 1 40); do
 	xdotool search --name "^Rename a device$" >/dev/null 2>&1 || break
