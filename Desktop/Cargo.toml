@@ -12,6 +12,9 @@ name = "roosync"
 path = "src/main.rs"
 
 [dependencies]
+sha2 = "0.10"
+base32 = "0.5"
+
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 
