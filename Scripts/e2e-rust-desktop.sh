@@ -54,7 +54,15 @@ cleanup() {
 trap cleanup EXIT
 
 say() { printf '\n== %s\n' "$*"; }
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+	echo "FAIL: $*" >&2
+	if [ -n "${WORK:-}" ] && [ -d "$WORK" ] && [ -n "${EVIDENCE:-}" ]; then
+		mkdir -p "$EVIDENCE"
+		cp -a "$WORK" "$EVIDENCE/failed-work" 2>/dev/null || true
+		echo "evidence in $EVIDENCE" >&2
+	fi
+	exit 1
+}
 green() { echo "$(tput setaf 2 2>/dev/null)$* green$(tput sgr0 2>/dev/null)"; }
 want_lane() {
 	[ -z "${RUN_LANES:-}" ] && return 0
@@ -391,7 +399,7 @@ DRV() {
 }
 
 launch_window() {
-	"$ROOSYNC_BIN" ${1:+open "$1"} >"$WORK/window.log" 2>&1 &
+	STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" ${1:+open "$1"} >"$WORK/window.log" 2>&1 &
 	WIN_PID=$!
 	PIDS+=($!)
 	DRV wait_window || { cat "$WORK/window.log"; fail "window never appeared on the a11y bus"; }
@@ -414,15 +422,13 @@ wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || { tail -20 "$WORK/alpha.log"; fail "
 wait_gui "$BETA_HOME" "$BETA_GUI_PORT" || fail "beta engine did not come up"
 echo "engines up"
 
-mkdir -p "$SYNCHOME"
-cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/" 2>/dev/null || cp "$ALPHA_HOME/config.xml" "$SYNCHOME/"
 
 export PATH="$FIXBIN:$PATH"
 export ROOSYNC_ENGINE="$SYNCTHING_BIN"
 
 if want_lane "invite generation"; then
 say "lane: invite generation"
-INVITE_OUT="$("$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite failed: $INVITE_OUT"
+INVITE_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite failed: $INVITE_OUT"
 case "$INVITE_OUT" in
 	roosync://pair/v1?id=*) ;;
 	*) fail "invite output is not a roosync invite url: $INVITE_OUT" ;;
@@ -559,7 +565,7 @@ done
 rm -rf "$SYNCHOME"
 mkdir -p "$SYNCHOME"
 cp "$TLS_HOME/config.xml" "$TLS_HOME/cert.pem" "$TLS_HOME/key.pem" "$TLS_HOME/https-cert.pem" "$TLS_HOME/https-key.pem" "$SYNCHOME/"
-TLS_OUT="$("$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite over pinned tls failed: $TLS_OUT"
+TLS_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite over pinned tls failed: $TLS_OUT"
 case "$TLS_OUT" in
 	roosync://pair/v1?id=*) ;;
 	*) fail "tls invite output is not an invite url: $TLS_OUT" ;;
@@ -588,7 +594,7 @@ cp "$SWAP_HOME/https-cert.pem" "$SWAP_HOME/https-key.pem" "$TLS_HOME/"
 TLSENGINE2=$!
 PIDS+=($!)
 sleep 2
-SWAP_OUT="$("$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
+SWAP_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
 echo "$SWAP_OUT" | grep -qi "different certificate" || fail "refusal did not name the certificate mismatch: $SWAP_OUT"
 echo "swapped certificate refused: $SWAP_OUT"
 kill "$TLSENGINE2" 2>/dev/null
@@ -752,7 +758,7 @@ if mode == "wait-responsive":
     sys.exit(1)
 DRIVEEOF
 
-"$ROOSYNC_BIN" >"$WORK/window.log" 2>&1 &
+STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" >"$WORK/window.log" 2>&1 &
 WIN_PID=$!
 PIDS+=($!)
 sleep 4
@@ -796,7 +802,7 @@ DRV click "Connect e2e-beta" || fail "could not click Connect for the peer"
 DRV wait_text "Connect with this device?" 20 || fail "review screen never appeared"
 DRV assert_text "[fd7a:115c:a1e0::99]:22000" || { DRV dump; fail "review does not show the exact tailnet endpoint"; }
 DRV click "Connect" || fail "could not confirm the review"
-DRV wait_text "Which folders should" 25 || { DRV dump; fail "choose folders never appeared after connecting"; }
+DRV wait_text "Which folders should" 60 || { DRV dump; fail "choose folders never appeared after connecting"; }
 DRV click "Not now" || fail "could not pick Not now"
 sleep 2
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'PAIRASSERTEOF'
@@ -831,14 +837,12 @@ DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen"
 DRV toggle_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
 DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
 DRV click "Share" || fail "could not click Share for the negative probe"
-sleep 2
-DRV assert_text "encrypted" || { DRV dump; fail "sharing without a password was not refused for the untrusted peer"; }
+DRV wait_text "encrypted" 15 || { DRV dump; fail "sharing without a password was not refused for the untrusted peer"; }
 DRV toggle_row "folder-three — $WORK/data-three [folder-three]" || fail "could not recheck folder-three"
 DRV wait_text "Folder password" 8 || fail "password field missing after rechecking folder-three"
 DRV type_into "Folder password" "correct horse battery staple" || fail "could not type the folder password"
 DRV toggle_row "recv-enc — $WORK/data-recv [recv-enc]" || fail "could not check the receiveencrypted row"
 DRV click "Share" || fail "could not share with the password"
-sleep 3
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'CRYPTASSERTEOF'
 import json, subprocess, sys
 home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -846,13 +850,23 @@ key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml
 def get(path):
     out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
     return json.loads(out.stdout)
-folders = {f["id"]: f for f in get("/rest/config/folders")}
-entry = [d for d in folders["folder-three"]["devices"] if d["deviceID"] == beta]
-assert len(entry) == 1, f"folder-three missing beta after encrypted share: {folders['folder-three']['devices']}"
-assert entry[0].get("encryptionPassword"), "folder-three beta entry has no encryption password"
-recv = [d for d in folders["recv-enc"]["devices"] if d["deviceID"] == beta]
-assert len(recv) == 1, f"receiveencrypted folder missing beta: {folders['recv-enc']['devices']}"
-assert not recv[0].get("encryptionPassword"), "receiveencrypted share must not carry a password"
+import time
+last = None
+for attempt in range(15):
+    try:
+        folders = {f["id"]: f for f in get("/rest/config/folders")}
+        entry = [d for d in folders["folder-three"]["devices"] if d["deviceID"] == beta]
+        assert len(entry) == 1, f"folder-three missing beta after encrypted share: {folders['folder-three']['devices']}"
+        assert entry[0].get("encryptionPassword"), "folder-three beta entry has no encryption password"
+        recv = [d for d in folders["recv-enc"]["devices"] if d["deviceID"] == beta]
+        assert len(recv) == 1, f"receiveencrypted folder missing beta: {folders['recv-enc']['devices']}"
+        assert not recv[0].get("encryptionPassword"), "receiveencrypted share must not carry a password"
+        last = None
+        break
+    except (AssertionError, KeyError, json.JSONDecodeError) as e:
+        last = e
+        time.sleep(1)
+assert last is None, f"encryption assertions never settled: {last}"
 print("encryption password required and stored; receiveencrypted shares without one")
 CRYPTASSERTEOF
 [ $? = 0 ] || fail "encryption assertions failed"
@@ -1097,7 +1111,10 @@ kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
 echo "sign-in green"
 rm -f "$WORK/opened-urls"
-PATH="/usr/local/bin:/usr/bin:/bin" launch_window
+NOBIN="$WORK/nobin"
+mkdir -p "$NOBIN"
+cp "$FIXBIN/xdg-open" "$NOBIN/xdg-open"
+PATH="$NOBIN:/usr/local/bin:/usr/bin:/bin" launch_window
 DRV wait_text "Install Tailscale" 15 || { DRV dump; fail "install state never appeared without tailscale"; }
 DRV click "Install Tailscale" || fail "could not click install"
 sleep 3

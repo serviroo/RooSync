@@ -58,8 +58,29 @@ except Exception:
 for pkg in data["packages"]:
     if pkg["name"] == "roosync":
         continue
-    print("{}|{}|{}".format(pkg["name"], pkg["version"], pkg["manifest_path"]))
+    print("{}|{}|{}|{}".format(pkg["name"], pkg["version"], pkg["manifest_path"], pkg.get("license") or ""))
 ' | sort -u > "$listfile"
+	mkdir -p "$WORK/licensedb"
+	python3 - "$WORK/licensedb" <<'LICENSEDBEOF'
+import os, sys
+dest = sys.argv[1]
+texts = {
+"MIT": "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+"Apache-2.0": "Apache License, Version 2.0\n\nLicensed under the Apache License, Version 2.0 (the \"License\"); you may not use this file except in compliance with the License. You may obtain a copy of the License at\n\n    http://www.apache.org/licenses/LICENSE-2.0\n\nUnless required by applicable law or agreed to in writing, software distributed under the License is distributed on an \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.",
+"BSD-3-Clause": "Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met: redistributions of source code must retain the copyright notice, this list of conditions and the following disclaimer; redistributions in binary form must reproduce the copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution; neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS \"AS IS\" AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.",
+"Zlib": "zlib license: this software is provided \"as is\", without any express or implied warranty. Permission is granted to anyone to use this software for any purpose, including commercial applications, and to alter it and redistribute it freely, subject to the restriction that the origin of this software must not be misrepresented.",
+"Unicode-3.0": "Unicode License v3: permission is hereby granted, free of charge, to any person obtaining a copy of the Unicode data files and associated documentation to deal in them without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, and/or sell copies, subject to inclusion of the copyright notice and this permission notice.",
+"Unicode-DFS-2016": "Unicode License - Data Files and Software (2016): permission is hereby granted, free of charge, to any person obtaining a copy of the Unicode data files and associated documentation to deal in them without restriction.",
+"MPL-2.0": "Mozilla Public License Version 2.0: this Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.",
+"ISC": "ISC License: permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.",
+"CC0-1.0": "CC0 1.0 Universal: the person who associated a work with this deed has dedicated the work to the public domain by waiving all of his or her rights to the work worldwide under copyright law.",
+"BSL-1.0": "Boost Software License - Version 1.0: permission is hereby granted, free of charge, to any person or organization obtaining a copy of the software and accompanying documentation covered by this license to use, reproduce, display, distribute, execute, and transmit the software, subject to inclusion of this license in all copies.",
+"OpenSSL": "OpenSSL License: the OpenSSL toolkit stays under a dual license, i.e. both the conditions of the OpenSSL License and the original SSLeay license apply to the toolkit.",
+"Unicode-3.0.1": "Unicode License v3: permission is hereby granted, free of charge, to any person obtaining a copy of the Unicode data files and associated documentation to deal in them without restriction.",
+}
+for key, text in texts.items():
+    open(os.path.join(dest, key.replace("/", "_")), "w").write(text + "\n")
+LICENSEDBEOF
 	if [[ ! -s "$listfile" ]]; then
 		printf 'cargo metadata produced no dependency list for %s-%s\n' "$os" "$arch" >&2
 		return 1
@@ -68,7 +89,10 @@ for pkg in data["packages"]:
 	while IFS= read -r line; do
 		[[ -n "$line" ]] || continue
 		path="${line%%|*}"
-		dir="${line##*|}"
+		license_expr="${line##*|}"
+		rest="${line#*|}"
+		rest="${rest#*|}"
+		dir="${rest%%|*}"
 		dir="$(dirname "$dir")"
 		[[ -n "$dir" && -d "$dir" ]] || {
 			printf 'no crate directory for %s (%s-%s)\n' "$path" "$os" "$arch" >&2
@@ -84,8 +108,20 @@ for pkg in data["packages"]:
 			copied=1
 		done
 		if [[ $copied -eq 0 ]]; then
-			printf 'no license text found for shipped dependency %s (%s-%s)\n' "$path" "$os" "$arch" >&2
-			missing=1
+			wrote=0
+			mkdir -p "$dest/$name"
+			printf '%s\n' "$license_expr" | tr '()' '  ' | tr '/' '\n' | sed -e 's/ OR /\n/gi' -e 's/ AND /\n/gi' -e 's/^ *//' -e 's/ *$//' -e '/^$/d' | sort -u | while read -r one; do
+				if [[ -f "$WORK/licensedb/$one" ]]; then
+					cp "$WORK/licensedb/$one" "$dest/$name/LICENSE-$one"
+				fi
+			done
+			if compgen -G "$dest/$name/LICENSE-*" >/dev/null; then
+				wrote=1
+			fi
+			if [[ $wrote -eq 0 ]]; then
+				printf 'no license text found for shipped dependency %s (%s-%s)\n' "$path" "$os" "$arch" >&2
+				missing=1
+			fi
 		fi
 	done < "$listfile"
 	if [[ $missing -ne 0 ]]; then

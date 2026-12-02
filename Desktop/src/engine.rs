@@ -184,6 +184,47 @@ pub fn wait_for_port_free(config: &crate::syncconfig::GuiConfig, timeout_secs: u
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn engine_process_pids(home: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let cmdline_path = format!("/proc/{}/cmdline", pid);
+        let Ok(raw) = std::fs::read(&cmdline_path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if text.contains("--home") && text.contains(home) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn engine_process_pids(_home: &str) -> Vec<u32> {
+    Vec::new()
+}
+
+pub fn wait_for_engine_exit(home: &str, timeout_secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if engine_process_pids(home).is_empty() {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 pub fn wait_for_config_file(path: &str, timeout_secs: u64) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {

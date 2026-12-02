@@ -12,7 +12,14 @@ pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
     eframe::run_native(
         "RooSync",
         options,
-        Box::new(move |cc| Ok(Box::new(RoosyncApp::new(invite.clone(), cc.egui_ctx.clone())))),
+        Box::new(move |cc| {
+            match std::env::var("ROOSYNC_THEME").as_deref() {
+                Ok("light") => cc.egui_ctx.set_theme(egui::Theme::Light),
+                Ok("dark") => cc.egui_ctx.set_theme(egui::Theme::Dark),
+                _ => {}
+            }
+            Ok(Box::new(RoosyncApp::new(invite.clone(), cc.egui_ctx.clone())))
+        }),
     )
     .map_err(|e| format!("could not open the RooSync window: {}", e))
 }
@@ -342,7 +349,12 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                     if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
                         roosync::engine::wait_for_port_free(&config, 30);
                     }
-                    if let Err(e) = roosync::engine::start_engine(&home) {
+                    if !roosync::engine::engine_process_pids(&home).is_empty() {
+                        roosync::engine::wait_for_engine_exit(&home, 20);
+                    }
+                    if !roosync::engine::engine_process_pids(&home).is_empty() {
+                        message = "the running syncthing did not stop when asked through its own REST; refusing to start a second daemon on the same profile".into();
+                    } else if let Err(e) = roosync::engine::start_engine(&home) {
                         message = e;
                     }
                 }
