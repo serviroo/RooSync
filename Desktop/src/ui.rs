@@ -167,7 +167,8 @@ fn load_system_fonts(ctx: egui::Context) {
         let mut loaded_any = false;
         for (family, paths) in font_candidates() {
             for path in paths {
-                if let Ok(bytes) = std::fs::read(&path) {
+                let bytes = std::fs::metadata(&path).ok().filter(|m| m.len() < 4 * 1024 * 1024).and_then(|_| std::fs::read(&path).ok());
+                if let Some(bytes) = bytes {
                     fonts.font_data.insert(family.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
                     loaded_any = true;
                     break;
@@ -1044,6 +1045,12 @@ fn apply_shell_style(ctx: &egui::Context, dark: bool) {
     style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
     style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
     style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    let primary_text = if dark {
+        egui::Color32::from_rgb(0xF2, 0xF2, 0xF7)
+    } else {
+        egui::Color32::from_rgb(0x1D, 0x1D, 0x1F)
+    };
+    style.visuals.override_text_color = Some(primary_text);
     ctx.set_style(style);
 }
 
@@ -1108,6 +1115,43 @@ fn primary_button_enabled(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui:
 
 fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(egui::RichText::new(text).size(14.0)))
+}
+
+fn square_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    let desired = egui::vec2(18.0, 18.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    let label_owned = label.to_string();
+    let is_checked = *checked;
+    response.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, is_checked, label_owned.clone()));
+    if ui.is_rect_visible(rect) {
+        let dark = ui.visuals().dark_mode;
+        let border = if dark {
+            egui::Color32::from_rgb(0x98, 0x98, 0x9D)
+        } else {
+            egui::Color32::from_rgb(0x8E, 0x8E, 0x93)
+        };
+        let radius = egui::CornerRadius::same(4);
+        if *checked {
+            ui.painter().rect_filled(rect, radius, accent(dark));
+            let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
+            let points = vec![
+                egui::pos2(l + 4.0, rect.center().y + 0.5),
+                egui::pos2(l + 7.5, b - 4.5),
+                egui::pos2(r - 4.0, t + 4.5),
+            ];
+            ui.painter().add(egui::Shape::line(points, egui::Stroke::new(1.8_f32, egui::Color32::WHITE)));
+        } else {
+            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.5_f32, border), egui::StrokeKind::Inside);
+        }
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
 }
 
 fn switch_widget(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
@@ -1469,7 +1513,7 @@ impl RoosyncApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(36.0);
-                ui.label(egui::RichText::new("Syncing").size(14.0));
+                ui.label(egui::RichText::new("Sync").size(14.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let enabled = self.state.settings.schedule_enabled;
                     let current = if enabled {
@@ -1808,8 +1852,7 @@ impl RoosyncApp {
                         let path_caption = home_relative(&self.share_rows[idx].row.folder.path);
                         let mut checked = self.share_rows[idx].checked;
                         ui.horizontal(|ui| {
-                            let checkbox = ui.checkbox(&mut checked, "");
-                            access_label(ui.ctx(), checkbox.id, &format!("Share {}", name));
+                            square_checkbox(ui, &mut checked, &format!("Share {}", name));
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(&name).size(14.0));
                                 ui.label(egui::RichText::new(path_caption).size(12.5).color(caption_color(dark)));
@@ -1834,7 +1877,7 @@ impl RoosyncApp {
                         ui.label(egui::RichText::new(format!("Already shared: {}", already.join(", "))).size(12.5).color(caption_color(dark)));
                     }
                     ui.add_space(8.0);
-                    let add_button = ui.add(egui::Button::new(egui::RichText::new("Add another folder").size(14.0)).frame(false));
+                    let add_button = secondary_button(ui, "Add another folder");
                     access_label(ui.ctx(), add_button.id, "Add another folder");
                     if add_button.clicked() {
                         outcome = Some("pick-add".to_string());
