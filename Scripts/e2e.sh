@@ -1297,9 +1297,12 @@ filter_fixture_snapshot() {
 	printf '== filter fixtures %s\n' "$1" >&2
 	find "$APP_FOLDER" -maxdepth 2 -name '*sync-conflict*' -print >&2 || true
 	find "$DESKTOP_FOLDER" -maxdepth 2 -name '*sync-conflict*' -print >&2 || true
+	grep -o '<folder id="roosync-e2e-vault"[^>]*>' "$APP_DATA/Library/Application Support/RooSync/config/config.xml" >&2 || true
 }
 filter_fixture_snapshot "before the UI test"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+sleep 5
+filter_fixture_snapshot "after the app was stopped"
 APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
