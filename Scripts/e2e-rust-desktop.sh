@@ -773,6 +773,165 @@ rm -f "$WORK/stall-flag"
 green "window responsive under a stalled engine"
 fi
 
+if want_lane "portal theme never blocks the window"; then
+say "lane: portal theme never blocks the window"
+start_ui_stack
+cat > "$WORK/fake-portal.py" <<'PORTALEOF'
+import sys, signal, os
+import gi
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+scheme_file = sys.argv[1]
+
+SETTINGS_XML = """
+<node>
+  <interface name="org.freedesktop.portal.Settings">
+    <method name="Read">
+      <arg type="s" name="namespace" direction="in"/>
+      <arg type="s" name="key" direction="in"/>
+      <arg type="v" name="value" direction="out"/>
+    </method>
+    <method name="ReadAll">
+      <arg type="as" name="namespaces" direction="in"/>
+      <arg type="a{sa{sv}}" name="value" direction="out"/>
+    </method>
+    <signal name="SettingChanged">
+      <arg type="s" name="namespace"/>
+      <arg type="s" name="key"/>
+      <arg type="v" name="value"/>
+    </signal>
+    <property name="version" type="u" access="read"/>
+  </interface>
+</node>
+"""
+
+def current_scheme():
+    try:
+        return int(open(scheme_file).read().strip())
+    except Exception:
+        return 0
+
+def main():
+    connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    node = Gio.DBusNodeInfo.new_for_xml(SETTINGS_XML)
+
+    def on_method_call(conn, sender, path, iface, method, params, invocation):
+        scheme = current_scheme()
+        if method == "Read":
+            namespace, key = params.unpack()
+            if namespace == "org.freedesktop.appearance" and key == "color-scheme":
+                invocation.return_value(GLib.Variant("(v)", (GLib.Variant("u", scheme),)))
+                return
+            invocation.return_dbus_error("org.freedesktop.portal.Error.NotFound", "unknown setting")
+            return
+        if method == "ReadAll":
+            invocation.return_value(GLib.Variant("(a{sa{sv}})", ({"org.freedesktop.appearance": {"color-scheme": GLib.Variant("u", scheme)}},)))
+            return
+        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    connection.register_object(
+        "/org/freedesktop/portal/desktop",
+        node.interfaces[0],
+        on_method_call,
+        None, None)
+    Gio.bus_own_name_on_connection(
+        connection,
+        "org.freedesktop.portal.Desktop",
+        Gio.BusNameOwnerFlags.NONE,
+        None, None)
+
+    state = {"scheme": current_scheme()}
+
+    def poll():
+        scheme = current_scheme()
+        if scheme != state["scheme"]:
+            state["scheme"] = scheme
+            connection.emit_signal(
+                None,
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+                "SettingChanged",
+                GLib.Variant("(ssv)", ("org.freedesktop.appearance", "color-scheme", GLib.Variant("u", scheme))))
+        return True
+
+    GLib.timeout_add(200, poll)
+    loop = GLib.MainLoop()
+    signal.signal(signal.SIGTERM, lambda *a: loop.quit())
+    loop.run()
+
+main()
+PORTALEOF
+
+cat > "$WORK/atspi-timer.py" <<'TIMEREOF'
+import gi, time, sys
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+def noop(*args):
+    return True
+
+listener = Atspi.EventListener.new(noop)
+listener.register("object:state-changed")
+start = time.time()
+while time.time() - start < 30:
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if (app.get_name() or "") in ("Helium", "xdg-desktop-portal-gtk", "zenity"):
+            continue
+        for w in range(app.get_child_count()):
+            win = app.get_child_at_index(w)
+            if win.get_role_name() == "frame":
+                print("TIMER: registered in %.2fs" % (time.time() - start))
+                sys.exit(0)
+    time.sleep(0.1)
+print("TIMER: never registered")
+sys.exit(1)
+TIMEREOF
+
+echo "part A: no portal in the session"
+STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" >"$WORK/window-a.log" 2>&1 &
+WIN_PID=$!
+PIDS+=($!)
+python3 "$WORK/atspi-timer.py" | tee "$WORK/timer-a.out" || fail "window never registered on the a11y bus without a portal"
+ELAPSED="$(sed 's/.*in //;s/s//' "$WORK/timer-a.out")"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null
+python3 -c "import sys; sys.exit(0 if float('$ELAPSED') < 2.0 else 1)" || fail "window took ${ELAPSED}s to register without a portal (limit 2s)"
+echo "registered in ${ELAPSED}s with no portal running"
+
+echo "part B: fake portal, light then dark"
+echo 2 > "$WORK/portal-scheme"
+python3 "$WORK/fake-portal.py" "$WORK/portal-scheme" >"$WORK/portal.log" 2>&1 &
+PIDS+=($!)
+sleep 1
+STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" >"$WORK/window-b.log" 2>&1 &
+WIN_PID=$!
+PIDS+=($!)
+DRV wait_window || { cat "$WORK/window-b.log"; fail "window never appeared with the fake portal"; }
+sleep 3
+WNODE="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
+[ -n "$WNODE" ] || fail "could not find the RooSync window on X"
+import -window "$WNODE" "$WORK/shot-light.png" 2>/dev/null || fail "could not capture the window"
+MEAN_LIGHT="$(convert "$WORK/shot-light.png" -colorspace Gray -format "%[fx:mean]" info:)"
+echo "light capture mean brightness: $MEAN_LIGHT"
+python3 -c "import sys; sys.exit(0 if float('$MEAN_LIGHT') > 0.5 else 1)" || fail "window did not follow the portal light scheme (mean $MEAN_LIGHT)"
+echo 1 > "$WORK/portal-scheme"
+sleep 3
+import -window "$WNODE" "$WORK/shot-dark.png" 2>/dev/null || fail "could not capture the window after the scheme change"
+MEAN_DARK="$(convert "$WORK/shot-dark.png" -colorspace Gray -format "%[fx:mean]" info:)"
+echo "dark capture mean brightness: $MEAN_DARK"
+python3 -c "import sys; sys.exit(0 if float('$MEAN_DARK') < 0.4 else 1)" || fail "window did not follow the portal switch to dark (mean $MEAN_DARK)"
+cp "$WORK/shot-light.png" "$WORK/shot-dark.png" "$EVIDENCE/" 2>/dev/null
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null
+PORTAL_PIDS="$(pgrep -f fake-portal.py 2>/dev/null)"
+[ -n "$PORTAL_PIDS" ] && kill $PORTAL_PIDS 2>/dev/null
+green "portal theme never blocks the window"
+fi
+
 if want_lane "invite parse validation"; then
 say "lane: invite parse validation"
 BAD_OUT="$("$ROOSYNC_BIN" invite extra-args 2>&1 || true)"
@@ -1176,6 +1335,28 @@ ROOT_OUTER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/go/bin:$PATH"
 BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"
 [ -n "$CARGO_BUILD_BUILD_DIR" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
+command -v cargo-zigbuild >/dev/null 2>&1 || ls "$HOME/.cargo/bin/cargo-zigbuild" >/dev/null 2>&1 || { echo "FAIL: cargo-zigbuild is required for the cross-compile preflight" >&2; exit 1; }
+printf '#!/bin/sh\nexec zig ar "$@"\n' > "$OUTER_TMP/zig-ar"
+chmod +x "$OUTER_TMP/zig-ar"
+zigcc_shim() {
+	printf '#!/bin/sh\nexec "$HOME/.cargo/bin/cargo-zigbuild" zig cc -- -fno-sanitize=all -target %s "$@"\n' "$2" > "$OUTER_TMP/zigcc-$1"
+	chmod +x "$OUTER_TMP/zigcc-$1"
+}
+zigcc_shim x86_64-pc-windows-gnu x86_64-windows-gnu
+zigcc_shim x86_64-apple-darwin x86_64-macos-none
+zigcc_shim aarch64-apple-darwin aarch64-macos-none
+for check_target in x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+	rustup target list --installed 2>/dev/null | grep -qx "$check_target" || rustup target add "$check_target" >/dev/null 2>&1 || { echo "FAIL: could not add the rust target $check_target" >&2; exit 1; }
+	cc_var="CC_$(printf '%s' "$check_target" | tr '-' '_')"
+	ar_var="AR_$(printf '%s' "$check_target" | tr '-' '_')"
+	if (cd "$ROOT_OUTER/Desktop" && env RUSTFLAGS="-D warnings" "$cc_var=$OUTER_TMP/zigcc-$check_target" "$ar_var=$OUTER_TMP/zig-ar" cargo check --target "$check_target" >"$OUTER_TMP/check-$check_target.log" 2>&1); then
+		echo "preflight: cargo check $check_target ok"
+	else
+		tail -5 "$OUTER_TMP/check-$check_target.log" >&2
+		echo "FAIL: cross-compile preflight failed for $check_target" >&2
+		exit 1
+	fi
+done
 (cd "$ROOT_OUTER/Desktop" && cargo build 2>&1 | tail -2) || { echo "FAIL: rust build failed" >&2; exit 1; }
 if [ -n "$CARGO_BUILD_BUILD_DIR" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && [ "$CARGO_BUILD_BUILD_DIR/debug/roosync" -nt "$ROOT_OUTER/Desktop/target/debug/roosync" ]; then
 	BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"

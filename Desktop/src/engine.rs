@@ -86,7 +86,6 @@ pub fn process_matches(pid: u32, binary: &str) -> bool {
 
 #[cfg(windows)]
 pub fn process_matches(pid: u32, binary: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;

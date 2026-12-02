@@ -3,33 +3,63 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 
 #[cfg(all(target_os = "linux", feature = "ui"))]
-fn portal_color_scheme() -> Option<egui::Theme> {
-    let connection = zbus::blocking::Connection::session().ok()?;
-    let proxy = zbus::blocking::Proxy::new(
-        &connection,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-    )
-    .ok()?;
-    let reply: zbus::zvariant::OwnedValue = proxy
-        .call(
-            "Read",
-            &("org.freedesktop.appearance", "color-scheme"),
-        )
-        .ok()?;
-    let scheme: u32 = reply.try_into().ok()?;
-    match scheme {
-        1 => Some(egui::Theme::Dark),
-        2 => Some(egui::Theme::Light),
-        _ => None,
-    }
+fn watch_portal_theme(ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let scheme_theme = |scheme: u32| match scheme {
+            1 => Some(egui::Theme::Dark),
+            2 => Some(egui::Theme::Light),
+            _ => None,
+        };
+        let connection = match zbus::blocking::Connection::session() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let proxy = match zbus::blocking::Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+        ) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let read_scheme = || -> Option<egui::Theme> {
+            let reply: zbus::zvariant::OwnedValue = proxy
+                .call(
+                    "Read",
+                    &("org.freedesktop.appearance", "color-scheme"),
+                )
+                .ok()?;
+            let scheme: u32 = reply.try_into().ok()?;
+            scheme_theme(scheme)
+        };
+        if let Some(theme) = read_scheme() {
+            ctx.set_theme(theme);
+            ctx.request_repaint();
+        }
+        let mut signals = match proxy.receive_signal("SettingChanged") {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        while let Some(signal) = signals.next() {
+            let body = signal.body();
+            let parsed = body.deserialize::<(String, String, zbus::zvariant::OwnedValue)>();
+            if let Ok((namespace, key, value)) = parsed {
+                if namespace == "org.freedesktop.appearance" && key == "color-scheme" {
+                    if let Ok(scheme) = u32::try_from(value) {
+                        if let Some(theme) = scheme_theme(scheme) {
+                            ctx.set_theme(theme);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(not(all(target_os = "linux", feature = "ui")))]
-fn portal_color_scheme() -> Option<egui::Theme> {
-    None
-}
+fn watch_portal_theme(_ctx: egui::Context) {}
 
 pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
     let options = eframe::NativeOptions {
@@ -42,9 +72,7 @@ pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
         "RooSync",
         options,
         Box::new(move |cc| {
-            if let Some(theme) = portal_color_scheme() {
-                cc.egui_ctx.set_theme(theme);
-            }
+            watch_portal_theme(cc.egui_ctx.clone());
             Ok(Box::new(RoosyncApp::new(invite.clone(), cc.egui_ctx.clone())))
         }),
     )

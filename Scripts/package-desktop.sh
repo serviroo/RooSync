@@ -146,6 +146,17 @@ rust_target_for() {
 
 cd "$ROOT/Desktop"
 
+have_zigbuild=0
+cargo zigbuild --version >/dev/null 2>&1 && have_zigbuild=1
+
+rustbuild() {
+	if [[ $have_zigbuild -eq 1 ]]; then
+		cargo zigbuild --release --target "$1"
+	else
+		cargo build --release --target "$1"
+	fi
+}
+
 for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
 	os=${target%/*}
 	arch=${target#*/}
@@ -153,10 +164,26 @@ for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
 	mkdir -p "$stage_dir"
 	suffix=""
 	[[ $os == windows ]] && suffix=".exe"
+	if [[ $have_zigbuild -ne 1 ]]; then
+		native_ok=0
+		[[ "$(uname -sm)" == "Linux x86_64" && $target == linux/amd64 ]] && native_ok=1
+		if [[ $native_ok -ne 1 ]]; then
+			printf 'skipping %s-%s: cargo-zigbuild is not installed on this host\n' "$os" "$arch" >&2
+			continue
+		fi
+	fi
 	rls_target="$(rust_target_for "$os" "$arch")"
 	rustup target add "$rls_target" >/dev/null 2>&1 || true
-	(cd "$ROOT/Desktop" && cargo zigbuild --release --target "$rls_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$rls_target" >&2; exit 1; }
-	cp "$ROOT/Desktop/target/$rls_target/release/roosync$suffix" "$stage_dir/roosync$suffix"
+	build_target="$rls_target"
+	out_target="$rls_target"
+	if [[ $os == linux && $have_zigbuild -eq 1 ]]; then
+		build_target="$rls_target.2.31"
+		out_target="$rls_target.2.31"
+	fi
+	(cd "$ROOT/Desktop" && rustbuild "$build_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$build_target" >&2; exit 1; }
+	built_bin="$ROOT/Desktop/target/$out_target/release/roosync$suffix"
+	[ -x "$built_bin" ] || built_bin="$ROOT/Desktop/target/$rls_target/release/roosync$suffix"
+	cp "$built_bin" "$stage_dir/roosync$suffix"
 	"$ROOT/Scripts/build-desktop-engine.sh" "$stage_dir/roosync-engine$suffix" "$os" "$arch"
 	collect_notices_for "$os" "$arch" "$stage_dir/third-party-notices"
 	if [[ $os == windows ]]; then
@@ -171,7 +198,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
 	for arch in amd64 arm64; do
 		helper="$WORK/helper-darwin-$arch"
 		rls_target="$(rust_target_for darwin "$arch")"
-		(cd "$ROOT/Desktop" && cargo zigbuild --release --target "$rls_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$rls_target" >&2; exit 1; }
+		(cd "$ROOT/Desktop" && rustbuild "$rls_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$rls_target" >&2; exit 1; }
 		cp "$ROOT/Desktop/target/$rls_target/release/roosync" "$helper"
 		applet="$WORK/RooSync Pair.app"
 		rm -rf "$applet"
@@ -186,7 +213,7 @@ on open location inviteURL
 end open location
 APPLESCRIPT
 		cp "$helper" "$applet/Contents/Resources/roosync"
-		chmod +x "$applet/Contents/Resources/roosync-pair"
+		chmod +x "$applet/Contents/Resources/roosync"
 		"$ROOT/Scripts/build-desktop-engine.sh" "$WORK/engine-darwin-$arch" darwin "$arch"
 		cp "$WORK/engine-darwin-$arch" "$applet/Contents/Resources/roosync-engine"
 		chmod +x "$applet/Contents/Resources/roosync-engine"

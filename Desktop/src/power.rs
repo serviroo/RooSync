@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 fn power_supply_root() -> String {
     std::env::var("ROOSYNC_POWER_ROOT").unwrap_or_else(|_| "/sys/class/power_supply".into())
 }
