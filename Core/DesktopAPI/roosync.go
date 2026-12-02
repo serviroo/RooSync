@@ -29,6 +29,36 @@ func (c *configMuxBuilder) registerRooSync() {
 	c.HandlerFunc(http.MethodGet, "/rest/roosync/v1/folders", c.getRooSyncFolders)
 	c.HandlerFunc(http.MethodPost, "/rest/roosync/v1/device", c.postRooSyncDevice)
 	c.HandlerFunc(http.MethodPost, "/rest/roosync/v1/share", c.postRooSyncShare)
+	c.HandlerFunc(http.MethodPost, "/rest/roosync/v1/pause", c.postRooSyncPause)
+}
+
+type rooSyncPauseRequest struct {
+	Folder string `json:"folder"`
+	Paused bool   `json:"paused"`
+}
+
+func (c *configMuxBuilder) postRooSyncPause(w http.ResponseWriter, r *http.Request) {
+	var request rooSyncPauseRequest
+	if !readRooSyncBody(w, r, &request) {
+		return
+	}
+	if strings.TrimSpace(request.Folder) == "" {
+		http.Error(w, "the folder ID is missing", http.StatusBadRequest)
+		return
+	}
+	if !c.editRooSync(w, func(cfg *config.Configuration) error {
+		folder, _, ok := cfg.Folder(request.Folder)
+		if !ok {
+			return errors.New("no folder with the given ID")
+		}
+		updated := folder.Copy()
+		updated.Paused = request.Paused
+		cfg.SetFolder(updated)
+		return nil
+	}) {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (c *configMuxBuilder) editRooSync(w http.ResponseWriter, change func(*config.Configuration) error) bool {

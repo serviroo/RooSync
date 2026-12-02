@@ -3,14 +3,18 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"time"
 
 	"github.com/rooindustries/roosync/core/pairing"
 )
 
-func folderConfigPath(id string) string {
-	return "/rest/config/folders/" + url.PathEscape(id)
+func pauseFolder(client *restClient, id string, paused bool) error {
+	body, err := json.Marshal(map[string]any{"folder": id, "paused": paused})
+	if err != nil {
+		return err
+	}
+	_, err = client.do("POST", "/rest/roosync/v1/pause", body)
+	return err
 }
 
 type folderConfigEntry struct {
@@ -42,11 +46,7 @@ func applyPowerPolicy(client *restClient, now time.Time) error {
 			if folder.Paused || policyPaused[folder.ID] {
 				continue
 			}
-			body, err := json.Marshal(map[string]bool{"paused": true})
-			if err != nil {
-				return err
-			}
-			if _, err := client.do("PATCH", folderConfigPath(folder.ID), body); err != nil {
+			if err := pauseFolder(client, folder.ID, true); err != nil {
 				return err
 			}
 			policyPaused[folder.ID] = true
@@ -61,11 +61,7 @@ func applyPowerPolicy(client *restClient, now time.Time) error {
 			if !policyPaused[folder.ID] || !folder.Paused {
 				continue
 			}
-			body, err := json.Marshal(map[string]bool{"paused": false})
-			if err != nil {
-				return err
-			}
-			if _, err := client.do("PATCH", folderConfigPath(folder.ID), body); err != nil {
+			if err := pauseFolder(client, folder.ID, false); err != nil {
 				return err
 			}
 			delete(policyPaused, folder.ID)
