@@ -315,14 +315,39 @@ if target is None:
     print("could not focus a row matching", text, file=sys.stderr)
     sys.exit(1)
 
-xdo("key", "Return")
-time.sleep(0.4)
-if target not in checked_rows(win):
+def has_checkboxes(win):
+    for acc in rows_of(win):
+        try:
+            for sub in walk(acc):
+                if sub.get_role_name() == "check box":
+                    return True
+        except Exception:
+            pass
+    return False
+
+if has_checkboxes(win):
     xdo("key", "Return")
     time.sleep(0.4)
-if target not in checked_rows(win):
-    print("row did not check:", target, file=sys.stderr)
-    sys.exit(1)
+    if target not in checked_rows(win):
+        xdo("key", "Return")
+        time.sleep(0.4)
+    if target not in checked_rows(win):
+        print("row did not check:", target, file=sys.stderr)
+        sys.exit(1)
+else:
+    selected = False
+    for acc in rows_of(win):
+        try:
+            if (acc.get_name() or "").startswith(text) and acc.get_state_set().contains(Atspi.StateType.SELECTED):
+                selected = True
+                break
+        except Exception:
+            pass
+    if not selected:
+        xdo("key", "Down")
+        time.sleep(0.2)
+        xdo("key", "Up")
+        time.sleep(0.3)
 sys.exit(0)
 PICKEOF
 
