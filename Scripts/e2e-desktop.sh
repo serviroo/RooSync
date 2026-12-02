@@ -370,7 +370,9 @@ click_frac "Choose devices" 71 87
 sleep 2
 window_wait "Rename a device" || { shot 32-no-rename-list.png; fail "rename device list never appeared"; }
 shot 32-rename-list.png
-click_frac "Rename a device" 6 35
+click_frac "Rename a device" 30 40
+sleep 1
+xdotool type --delay 40 "Never"
 sleep 1
 click_frac "Rename a device" 71 87
 sleep 2
