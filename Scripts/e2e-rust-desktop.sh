@@ -897,36 +897,54 @@ WIN_PID=$!
 PIDS+=($!)
 python3 "$WORK/atspi-timer.py" | tee "$WORK/timer-a.out" || fail "window never registered on the a11y bus without a portal"
 ELAPSED="$(sed 's/.*in //;s/s//' "$WORK/timer-a.out")"
-kill "$WIN_PID" 2>/dev/null
-wait "$WIN_PID" 2>/dev/null
+WNODE_A="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
+[ -n "$WNODE_A" ] && xdotool windowclose "$WNODE_A" 2>/dev/null
+DEATH_DEADLINE=$(( $(date +%s) + 5 ))
+while kill -0 "$WIN_PID" 2>/dev/null; do
+	[ "$(date +%s)" -ge "$DEATH_DEADLINE" ] && { kill -9 "$WIN_PID" 2>/dev/null; break; }
+	sleep 0.2
+done
+wait "$WIN_PID" 2>/dev/null || true
 python3 -c "import sys; sys.exit(0 if float('$ELAPSED') < 2.0 else 1)" || fail "window took ${ELAPSED}s to register without a portal (limit 2s)"
 echo "registered in ${ELAPSED}s with no portal running"
 
 echo "part B: fake portal, light then dark"
+BUS_KEY="$(printf '%s' "$DBUS_SESSION_BUS_ADDRESS" | sed -n 's/.*path=\([^,]*\).*/\1/p')"
+for portal_pid in $(pgrep -f xdg-desktop-portal 2>/dev/null || true); do
+	if [ -n "$BUS_KEY" ] && tr '\0' '\n' < "/proc/$portal_pid/environ" 2>/dev/null | grep -q "$BUS_KEY"; then
+		kill "$portal_pid" 2>/dev/null || true
+	fi
+done
+sleep 1
 echo 2 > "$WORK/portal-scheme"
 python3 "$WORK/fake-portal.py" "$WORK/portal-scheme" >"$WORK/portal.log" 2>&1 &
 PIDS+=($!)
 sleep 1
-STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" >"$WORK/window-b.log" 2>&1 &
+echo "portal process in lane: $(pgrep -fc 'fake-portal.py' 2>/dev/null || echo 0) running"
+echo "portal log in lane: $(cat "$WORK/portal.log" 2>/dev/null | head -2)"
+PORTAL_ANSWER="$(gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme 2>&1 | head -1 || true)"
+echo "portal probe in lane: $PORTAL_ANSWER"
+case "$PORTAL_ANSWER" in *uint32*) ;; *) fail "fake portal does not answer in the lane session: $PORTAL_ANSWER" ;; esac
+STHOMEDIR="$ALPHA_HOME" ROOSYNC_DEBUG_PORTAL=1 "$ROOSYNC_BIN" >"$WORK/window-b.log" 2>&1 &
 WIN_PID=$!
 PIDS+=($!)
 DRV wait_window || { cat "$WORK/window-b.log"; fail "window never appeared with the fake portal"; }
-sleep 3
+sleep 5
 WNODE="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
 [ -n "$WNODE" ] || fail "could not find the RooSync window on X"
 import -window "$WNODE" "$WORK/shot-light.png" 2>/dev/null || fail "could not capture the window"
 MEAN_LIGHT="$(convert "$WORK/shot-light.png" -colorspace Gray -format "%[fx:mean]" info:)"
 echo "light capture mean brightness: $MEAN_LIGHT"
-python3 -c "import sys; sys.exit(0 if float('$MEAN_LIGHT') > 0.5 else 1)" || fail "window did not follow the portal light scheme (mean $MEAN_LIGHT)"
+python3 -c "import sys; sys.exit(0 if float('$MEAN_LIGHT') > 0.5 else 1)" || { grep -v xkb "$WORK/window-b.log" | head -6; fail "window did not follow the portal light scheme (mean $MEAN_LIGHT)"; }
 echo 1 > "$WORK/portal-scheme"
-sleep 3
+sleep 4
 import -window "$WNODE" "$WORK/shot-dark.png" 2>/dev/null || fail "could not capture the window after the scheme change"
 MEAN_DARK="$(convert "$WORK/shot-dark.png" -colorspace Gray -format "%[fx:mean]" info:)"
 echo "dark capture mean brightness: $MEAN_DARK"
 python3 -c "import sys; sys.exit(0 if float('$MEAN_DARK') < 0.4 else 1)" || fail "window did not follow the portal switch to dark (mean $MEAN_DARK)"
 cp "$WORK/shot-light.png" "$WORK/shot-dark.png" "$EVIDENCE/" 2>/dev/null
 kill "$WIN_PID" 2>/dev/null
-wait "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
 PORTAL_PIDS="$(pgrep -f fake-portal.py 2>/dev/null)"
 [ -n "$PORTAL_PIDS" ] && kill $PORTAL_PIDS 2>/dev/null
 green "portal theme never blocks the window"
@@ -1334,7 +1352,7 @@ trap outer_cleanup EXIT
 ROOT_OUTER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/go/bin:$PATH"
 BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"
-[ -n "$CARGO_BUILD_BUILD_DIR" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
+[ -n "${CARGO_BUILD_BUILD_DIR:-}" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
 command -v cargo-zigbuild >/dev/null 2>&1 || ls "$HOME/.cargo/bin/cargo-zigbuild" >/dev/null 2>&1 || { echo "FAIL: cargo-zigbuild is required for the cross-compile preflight" >&2; exit 1; }
 printf '#!/bin/sh\nexec zig ar "$@"\n' > "$OUTER_TMP/zig-ar"
 chmod +x "$OUTER_TMP/zig-ar"
@@ -1358,7 +1376,7 @@ for check_target in x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darw
 	fi
 done
 (cd "$ROOT_OUTER/Desktop" && cargo build 2>&1 | tail -2) || { echo "FAIL: rust build failed" >&2; exit 1; }
-if [ -n "$CARGO_BUILD_BUILD_DIR" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && [ "$CARGO_BUILD_BUILD_DIR/debug/roosync" -nt "$ROOT_OUTER/Desktop/target/debug/roosync" ]; then
+if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && [ "$CARGO_BUILD_BUILD_DIR/debug/roosync" -nt "$ROOT_OUTER/Desktop/target/debug/roosync" ]; then
 	BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
 else
 	BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"

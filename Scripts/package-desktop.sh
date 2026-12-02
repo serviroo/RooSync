@@ -183,6 +183,11 @@ for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
 	(cd "$ROOT/Desktop" && rustbuild "$build_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$build_target" >&2; exit 1; }
 	built_bin="$ROOT/Desktop/target/$out_target/release/roosync$suffix"
 	[ -x "$built_bin" ] || built_bin="$ROOT/Desktop/target/$rls_target/release/roosync$suffix"
+	if [ ! -x "$built_bin" ]; then
+		built_bin="$(ls -t "$ROOT"/Desktop/target/$rls_target/release/deps/roosync-* 2>/dev/null | grep -v '\.d$' | head -1)"
+	fi
+	[ -n "$built_bin" ] && [ -x "$built_bin" ] || { printf 'no built roosync binary found for %s
+' "$build_target" >&2; exit 1; }
 	cp "$built_bin" "$stage_dir/roosync$suffix"
 	"$ROOT/Scripts/build-desktop-engine.sh" "$stage_dir/roosync-engine$suffix" "$os" "$arch"
 	collect_notices_for "$os" "$arch" "$stage_dir/third-party-notices"
