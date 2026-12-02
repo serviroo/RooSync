@@ -874,15 +874,16 @@ xml = open(path).read()
 xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', '<address>127.0.0.1:18501</address>', xml, count=1)
 open(path, 'w').write(xml)
 INNEREOF
+mkdir -p "$WORK/agent-config"
 env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="$FIXBIN:$HOST_HOME/.local/bin:/usr/bin:/bin" \
-	STHOMEDIR="$AGENT_HOME" XDG_CONFIG_HOME="$WORK/home/.config" \
+	STHOMEDIR="$AGENT_HOME" XDG_CONFIG_HOME="$WORK/agent-config" \
 	"$WORK/roosync-pair" agent >"$WORK/agent.log" 2>&1 &
 AGENT_PID=$!
 PIDS+=($!)
 AGENT_KEY="$(apikey_of "$AGENT_HOME")"
 printf 'header = "X-API-Key: %s"\n-s\n-f\n' "$AGENT_KEY" > "$WORK/agent.curlrc"
 wait_gui 18501 "$WORK/agent.curlrc" || { cat "$WORK/agent.log"; fail "agent did not start the downed engine"; }
-ENGINE_PID="$(cat "$WORK/home/.config/RooSync/engine.pid" 2>/dev/null || true)"
+ENGINE_PID="$(cat "$WORK/agent-config/RooSync/engine.pid" 2>/dev/null || true)"
 [ -n "$ENGINE_PID" ] || fail "no engine pid recorded by the agent"
 kill "$ENGINE_PID" 2>/dev/null || fail "could not kill the fixture engine"
 sleep 1
@@ -891,10 +892,10 @@ for _ in $(seq 1 30); do
 	sleep 1
 done
 curl --config "$WORK/agent.curlrc" --max-time 2 "http://127.0.0.1:18501/rest/system/status" >/dev/null 2>&1 || fail "agent did not restart the killed engine"
-NEW_ENGINE_PID="$(cat "$WORK/home/.config/RooSync/engine.pid" 2>/dev/null || true)"
+NEW_ENGINE_PID="$(cat "$WORK/agent-config/RooSync/engine.pid" 2>/dev/null || true)"
 [ -n "$NEW_ENGINE_PID" ] && [ "$NEW_ENGINE_PID" != "$ENGINE_PID" ] || fail "engine pid did not change after the restart"
 env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="$FIXBIN:/usr/bin:/bin" \
-	STHOMEDIR="$AGENT_HOME" XDG_CONFIG_HOME="$WORK/home/.config" \
+	STHOMEDIR="$AGENT_HOME" XDG_CONFIG_HOME="$WORK/agent-config" \
 	"$WORK/roosync-pair" agent >"$WORK/agent-second.log" 2>&1 && fail "a second agent run did not refuse to start"
 grep -q "already running" "$WORK/agent-second.log" || { cat "$WORK/agent-second.log"; fail "second agent refusal message missing"; }
 kill "$AGENT_PID" 2>/dev/null || true
