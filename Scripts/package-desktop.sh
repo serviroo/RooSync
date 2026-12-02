@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+export PATH="$HOME/.local/go/bin:$PATH"
+
 if [[ $# -gt 1 ]]; then
 	printf 'usage: %s [fresh-output-dir]\n' "$0" >&2
 	exit 2
