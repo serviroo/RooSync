@@ -1,13 +1,6 @@
-mod agent;
-mod engine;
-mod invite;
-mod pair;
-mod policy;
-mod power;
-mod register;
-mod settings;
-mod syncconfig;
-mod tailscale;
+use roosync::agent;
+use roosync::pair;
+use roosync::register;
 
 fn usage() {
     eprintln!("roosync - RooSync Tailscale pairing companion\n\nUsage:\n  roosync                 open the RooSync window\n  roosync invite          print this device's pairing invite link\n  roosync open <url>      review a pairing invite, then connect on approval\n  roosync register        register the roosync:// link handler for this user\n  roosync agent           keep the RooSync engine running in the background");

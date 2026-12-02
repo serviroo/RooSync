@@ -79,16 +79,13 @@ pub fn valid_node_addr(ip: &std::net::IpAddr) -> Result<(), String> {
             if !in_range {
                 return Err(format!("{} is not inside the Tailscale IPv4 range 100.64.0.0/10", ip));
             }
-            if oct[0] == 100 && oct[1] == 100 {
+            if oct[0] == 100 && oct[1] == 100 && oct[2] == 0 {
                 return Err(format!("{} is inside the Tailscale service range 100.100.0.0/24, not a device", ip));
             }
             if oct[0] == 100 && oct[1] == 100 && oct[2] == 100 {
                 return Err(format!("{} is inside the Tailscale service range 100.100.100.0/24, not a device", ip));
             }
-            if oct[0] == 100 && oct[1] == 115 && oct[2] == 92 {
-                return Err(format!("{} is inside the Tailscale service range 100.115.92.0/23, not a device", ip));
-            }
-            if oct[0] == 100 && oct[1] == 115 && oct[2] == 93 {
+            if oct[0] == 100 && oct[1] == 115 && (oct[2] == 92 || oct[2] == 93) {
                 return Err(format!("{} is inside the Tailscale service range 100.115.92.0/23, not a device", ip));
             }
             if *v4 == Ipv4Addr::new(100, 101, 102, 103) {
@@ -97,7 +94,7 @@ pub fn valid_node_addr(ip: &std::net::IpAddr) -> Result<(), String> {
         }
         std::net::IpAddr::V6(v6) => {
             let segments = v6.segments();
-            let in_range = segments[0] == 0xfd7a && segments[1] == 0x0115 && segments[2] == 0xa1e0;
+            let in_range = segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0;
             if !in_range {
                 return Err(format!("{} is not inside the Tailscale IPv6 range fd7a:115c:a1e0::/48", ip));
             }
