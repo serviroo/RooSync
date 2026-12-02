@@ -1121,6 +1121,12 @@ pick_row() {
 }
 PAIR_POWER_ROOT="$POWER_FIXTURE" run_pair
 sleep 3
+for _ in 1 2 3; do
+	if xdotool search --name "Choose folders" >/dev/null 2>&1; then
+		click_frac "Choose folders" 50 89
+		sleep 2
+	fi
+done
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the settings lane"; }
 pick_row "Choose devices" "Settings"
 sleep 2
