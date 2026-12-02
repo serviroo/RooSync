@@ -56,6 +56,14 @@ trap cleanup EXIT
 say() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 green() { echo "$(tput setaf 2 2>/dev/null)$* green$(tput sgr0 2>/dev/null)"; }
+want_lane() {
+	[ -z "${RUN_LANES:-}" ] && return 0
+	case " $RUN_LANES " in
+		*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+skip_lane() { echo "skipping lane: $1"; }
 
 FIXBIN="$WORK/fixbin"
 mkdir -p "$FIXBIN"
@@ -143,16 +151,205 @@ wait_gui() {
 seed_folder() {
 	local id="$1" path="$2"
 	mkdir -p "$path"
-	python3 - "$ALPHA_HOME/config.xml" "$id" "$path" <<'PYEOF'
-import sys
-config, fid, path = sys.argv[1], sys.argv[2], sys.argv[3]
-xml = open(config).read()
-block = f'<folder id="{fid}" label="{fid}" path="{path}" type="sendreceive" rescanIntervalS="3600" fsWatcherEnabled="false" fsWatcherDelayS="10" ignorePerms="false" autoNormalize="false"><filesystemType>basic</filesystemType><device id=""><encryptionPassword></encryptionPassword></device><minDiskFree unit="%">1</minDiskFree></folder>'
-xml = xml.replace('<device id="', '<device id="PLACEHOLDERNEVER', 0) if False else xml
-if '</configuration>' in xml:
-    xml = xml.replace('</configuration>', block + '</configuration>')
-open(config, 'w').write(xml)
-PYEOF
+	curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+		"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+		-d "{\"id\":\"$id\",\"label\":\"$id\",\"path\":\"$path\",\"devices\":[]}" >/dev/null
+}
+
+start_ui_stack() {
+	[ -n "${UI_STACK_UP:-}" ] && return 0
+	UI_STACK_UP=1
+	DBUS_OUT="$(dbus-daemon --session --print-address=1 --print-pid=1 --fork 2>/dev/null || true)"
+	DBUS_ADDR="$(printf '%s\n' "$DBUS_OUT" | head -1)"
+	DBUS_PID="$(printf '%s\n' "$DBUS_OUT" | tail -1)"
+	[ -n "$DBUS_ADDR" ] || fail "could not start a private dbus session"
+	PIDS+=("$DBUS_PID")
+	Xvfb -displayfd 3 -screen 0 1280x900x24 3>"$WORK/displaynum" >"$WORK/xvfb.log" 2>&1 &
+	PIDS+=($!)
+	for _ in $(seq 1 20); do [ -s "$WORK/displaynum" ] && break; sleep 0.3; done
+	[ -s "$WORK/displaynum" ] || fail "Xvfb did not report a display number"
+	export DISPLAY=":$(tr -d '[:space:]' < "$WORK/displaynum")"
+	export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
+	echo "xvfb display: $DISPLAY"
+	/usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
+	PIDS+=($!)
+	sleep 1
+	cat > "$WORK/atspi_lib.py" <<'LIBEOF'
+import gi, time, sys, subprocess, os
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+_listener = None
+
+def init():
+    global _listener
+    def noop(*args):
+        return True
+    _listener = Atspi.EventListener.new(noop)
+    _listener.register("object:state-changed")
+
+def find_window(timeout=20):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        desktop = Atspi.get_desktop(0)
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            if (app.get_name() or "") in ("zenity",):
+                continue
+            for w in range(app.get_child_count()):
+                win = app.get_child_at_index(w)
+                try:
+                    if win.get_role_name() == "frame":
+                        return win
+                except Exception:
+                    pass
+        time.sleep(0.4)
+    return None
+
+def walk(node):
+    yield node
+    try:
+        for c in range(node.get_child_count()):
+            yield from walk(node.get_child_at_index(c))
+    except Exception:
+        pass
+
+def widgets(win):
+    out = []
+    for acc in walk(win):
+        try:
+            out.append((acc.get_role_name(), acc.get_name() or "", acc))
+        except Exception:
+            pass
+    return out
+
+def texts(win):
+    return [name for _, name, _ in widgets(win) if name]
+
+def find_widget(win, name, roles=None):
+    for role, wname, acc in widgets(win):
+        if wname == name and (roles is None or any(r in role for r in roles)):
+            return acc
+    return None
+
+def click_acc(acc):
+    try:
+        for a in range(acc.get_n_actions()):
+            if acc.get_action_name(a) == "click":
+                acc.do_action(a)
+                return True
+    except Exception:
+        pass
+    return False
+
+def xdotool(*args):
+    subprocess.run(["xdotool"] + [str(a) for a in args], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def click_at(acc):
+    try:
+        extents = acc.get_extents(Atspi.CoordType.SCREEN)
+        x = extents.x + int(extents.width / 2)
+        y = extents.y + int(extents.height / 2)
+        xdotool("mousemove", x, y, "click", 1)
+        return True
+    except Exception:
+        return False
+
+def main():
+    init()
+    cmd = sys.argv[1]
+    if cmd == "wait_window":
+        sys.exit(0 if find_window() is not None else 1)
+    win = find_window()
+    if win is None:
+        print("DRIVER: no window")
+        sys.exit(1)
+    if cmd == "click":
+        name = sys.argv[2]
+        acc = find_widget(win, name, roles=["button", "check"])
+        if acc is None:
+            acc = find_widget(win, name)
+        if acc is not None and click_acc(acc):
+            sys.exit(0)
+        print("DRIVER: nothing clickable named", repr(name))
+        sys.exit(1)
+    if cmd == "wait_text":
+        needle = sys.argv[2]
+        timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 15
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if any(needle in t for t in texts(win)):
+                sys.exit(0)
+            time.sleep(0.4)
+        print("DRIVER: text never appeared:", repr(needle), "have:", texts(win)[:16])
+        sys.exit(1)
+    if cmd == "assert_text":
+        needle = sys.argv[2]
+        sys.exit(0 if any(needle in t for t in texts(win)) else 1)
+    if cmd == "assert_no_text":
+        needle = sys.argv[2]
+        sys.exit(0 if not any(needle in t for t in texts(win)) else 1)
+    if cmd == "type_into":
+        label = sys.argv[2]
+        text = sys.argv[3]
+        acc = find_widget(win, label, roles=["entry", "text"])
+        if acc is None:
+            print("DRIVER: no entry named", repr(label))
+            sys.exit(1)
+        focused = False
+        try:
+            comp = acc.get_component_iface()
+            if comp is not None and comp.grab_focus():
+                focused = True
+        except Exception:
+            pass
+        if not focused:
+            try:
+                acc.set_focus(True)
+                focused = True
+            except Exception:
+                pass
+        if not focused:
+            click_acc(acc)
+            time.sleep(0.3)
+        xids = subprocess.run(["xdotool", "search", "--name", "RooSync"], capture_output=True, text=True).stdout.split()
+        if xids:
+            subprocess.run(["xdotool", "windowfocus", xids[0]], capture_output=True)
+        time.sleep(0.4)
+        xdotool("type", "--delay", "25", "--clearmodifiers", text)
+        time.sleep(0.3)
+        sys.exit(0)
+    if cmd == "key":
+        xdotool("key", sys.argv[2])
+        sys.exit(0)
+    if cmd == "check_row":
+        rowname = sys.argv[2]
+        acc = find_widget(win, rowname, roles=["check"])
+        if acc is not None and click_acc(acc):
+            sys.exit(0)
+        print("DRIVER: no checkbox row", repr(rowname))
+        sys.exit(1)
+    if cmd == "dump":
+        for role, name, _ in widgets(win):
+            print("DUMP:", role, repr(name))
+        sys.exit(0)
+    print("DRIVER: unknown command", cmd)
+    sys.exit(1)
+
+main()
+LIBEOF
+}
+
+DRV() {
+	python3 "$WORK/atspi_lib.py" "$@"
+}
+
+launch_window() {
+	"$ROOSYNC_BIN" ${1:+open "$1"} >"$WORK/window.log" 2>&1 &
+	WIN_PID=$!
+	PIDS+=($!)
+	DRV wait_window || { cat "$WORK/window.log"; fail "window never appeared on the a11y bus"; }
 }
 
 ALPHA_HOME="$WORK/alpha"
@@ -178,6 +375,7 @@ cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCH
 export PATH="$FIXBIN:$PATH"
 export ROOSYNC_ENGINE="$SYNCTHING_BIN"
 
+if want_lane "invite generation"; then
 say "lane: invite generation"
 INVITE_OUT="$("$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite failed: $INVITE_OUT"
 case "$INVITE_OUT" in
@@ -196,7 +394,9 @@ if not (endpoint.startswith("[fd7a:115c:a1e0::10]:") or endpoint.startswith("100
 print("invite endpoint:", endpoint)
 PYEOF
 green "invite generation"
+fi
 
+if want_lane "agent lifecycle"; then
 say "lane: agent lifecycle"
 cp -r "$ALPHA_HOME" "$WORK/agenthome"
 STATEDIR="$XDG_CONFIG_HOME/RooSync"
@@ -262,7 +462,9 @@ kill "$AGENT3" 2>/dev/null
 kill "$NEW_ENGINE_PID" 2>/dev/null
 sleep 1
 green "agent lifecycle"
+fi
 
+if want_lane "fresh profile generation"; then
 say "lane: fresh profile generation"
 rm -rf "$SYNCHOME"
 "$ROOSYNC_BIN" agent >"$WORK/agentfresh.log" 2>&1 &
@@ -281,8 +483,10 @@ done
 curl -sS --max-time 3 -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:8384/rest/system/status" | grep -q myID || fail "fresh profile REST never answered on the default port"
 kill "$AGENTF" 2>/dev/null
 green "fresh profile generation"
+fi
 
 
+if want_lane "tls pinned gui"; then
 say "lane: tls pinned gui"
 TLS_HOME="$WORK/tlshome"
 TLS_GUI_PORT=18494
@@ -347,8 +551,10 @@ rm -rf "$SYNCHOME"
 mkdir -p "$SYNCHOME"
 cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$SYNCHOME/"
 green "tls pinning"
+fi
 
 
+if want_lane "window stays responsive while the engine stalls"; then
 say "lane: window stays responsive while the engine stalls"
 STALL_PORT=18497
 cat > "$WORK/stallproxy.py" <<'PROXYEOF'
@@ -521,11 +727,106 @@ CLOSE_END=$(date +%s%N)
 echo "window closed in $(( (CLOSE_END - CLOSE_START) / 1000000 ))ms with the engine stalled"
 rm -f "$WORK/stall-flag"
 green "window responsive under a stalled engine"
+fi
 
+if want_lane "invite parse validation"; then
 say "lane: invite parse validation"
 BAD_OUT="$("$ROOSYNC_BIN" invite extra-args 2>&1 || true)"
 "$ROOSYNC_BIN" help >/dev/null 2>&1 || fail "roosync help failed"
 green "cli surface"
+fi
+
+
+if want_lane "pairing and folder sharing"; then
+say "lane: pairing and folder sharing"
+seed_folder "team/notes-one" "$WORK/data-one"
+seed_folder "folder-two" "$WORK/data-two"
+seed_folder "folder-three" "$WORK/data-three"
+BETA_ID="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$BETA_HOME")" "http://127.0.0.1:$BETA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+echo "beta id: $BETA_ID"
+start_ui_stack
+launch_window
+DRV wait_text "e2e-beta" 20 || fail "tailnet peer e2e-beta never appeared in the roster"
+DRV click "Connect" || fail "could not click Connect for the peer"
+DRV wait_text "Connect with this device?" 20 || fail "review screen never appeared"
+DRV assert_text "[fd7a:115c:a1e0::99]:22000" || { DRV dump; fail "review does not show the exact tailnet endpoint"; }
+DRV click "Connect" || fail "could not confirm the review"
+DRV wait_text "Which folders should" 25 || { DRV dump; fail "choose folders never appeared after connecting"; }
+DRV click "Not now" || fail "could not pick Not now"
+sleep 2
+python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'PAIRASSERTEOF'
+import json, subprocess, sys
+home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
+key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
+def get(path):
+    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
+    return json.loads(out.stdout)
+devices = get("/rest/config/devices")
+match = [d for d in devices if d["deviceID"] == beta]
+assert len(match) == 1, f"beta missing from alpha config: {[d['deviceID'] for d in devices]}"
+device = match[0]
+assert device["addresses"] == ["tcp://[fd7a:115c:a1e0::99]:22000"], f"addresses not the exact pin: {device['addresses']}"
+assert device["allowedNetworks"] == ["fd7a:115c:a1e0::99/128"], f"allowedNetworks wrong: {device['allowedNetworks']}"
+assert device.get("autoAcceptFolders") in (False, None), f"autoAcceptFolders must be false: {device.get('autoAcceptFolders')}"
+assert device.get("introducer") in (False, None), f"introducer must be false: {device.get('introducer')}"
+print("device pinned exactly: addresses, network, autoAccept and introducer all correct")
+PAIRASSERTEOF
+[ $? = 0 ] || fail "device config assertions failed"
+DRV wait_text "e2e-beta" 10 || fail "roster did not rebuild after pairing"
+DRV click "Choose folders" || fail "could not open the folder list from the roster"
+DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen"
+DRV click "team/notes-one — $WORK/data-one [team/notes-one]" || DRV check_row "team/notes-one — $WORK/data-one [team/notes-one]" || { DRV dump; fail "could not check the slash folder row"; }
+DRV click "folder-two — $WORK/data-two [folder-two]" || DRV check_row "folder-two — $WORK/data-two [folder-two]" || fail "could not check folder-two"
+DRV click "Share" || fail "could not click Share"
+sleep 3
+python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'SHAREASSERTEOF'
+import json, subprocess, sys
+home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
+key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
+def get(path):
+    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
+    return json.loads(out.stdout)
+folders = {f["id"]: f for f in get("/rest/config/folders")}
+assert "team/notes-one" in folders, f"slash folder missing: {sorted(folders)}"
+ids1 = [d["deviceID"] for d in folders["team/notes-one"]["devices"]]
+assert beta in ids1, f"team/notes-one missing beta: {ids1}"
+assert len([x for x in ids1 if x == beta]) == 1, f"team/notes-one duplicates beta: {ids1}"
+ids2 = [d["deviceID"] for d in folders["folder-two"]["devices"]]
+assert beta in ids2, f"folder-two missing beta: {ids2}"
+ids3 = [d["deviceID"] for d in folders["folder-three"]["devices"]]
+assert beta not in ids3, f"folder-three should not have beta: {ids3}"
+print("exact folder membership: slash folder and folder-two shared, folder-three untouched")
+SHAREASSERTEOF
+[ $? = 0 ] || fail "folder membership assertions failed"
+echo "now the encryption password flow: marking beta untrusted"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" -d '{"untrusted":true}' >/dev/null
+DRV click "Choose folders" || fail "could not reopen the folder list for the encryption step"
+DRV wait_text "Which folders should" 15 || fail "folder list did not reopen for encryption"
+DRV click "folder-three — $WORK/data-three [folder-three]" || DRV check_row "folder-three — $WORK/data-three [folder-three]" || fail "could not check folder-three"
+DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
+DRV type_into "Folder password" "correct horse battery staple" || fail "could not type the folder password"
+DRV click "Share" || fail "could not share with the password"
+sleep 3
+python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'CRYPTASSERTEOF'
+import json, subprocess, sys
+home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
+key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
+def get(path):
+    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
+    return json.loads(out.stdout)
+folders = {f["id"]: f for f in get("/rest/config/folders")}
+entry = [d for d in folders["folder-three"]["devices"] if d["deviceID"] == beta]
+assert len(entry) == 1, "folder-three missing beta after encrypted share"
+assert entry[0].get("encryptionPassword"), "folder-three beta entry has no encryption password"
+other = [d for d in folders["folder-two"]["devices"] if d["deviceID"] == beta]
+assert other and not other[0].get("encryptionPassword"), "folder-two must stay unencrypted"
+print("encryption password stored only on the newly shared folder")
+CRYPTASSERTEOF
+[ $? = 0 ] || fail "encryption assertions failed"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "pairing and folder sharing"
+fi
 
 say "rust desktop e2e core lanes green"
 echo "evidence in $EVIDENCE"

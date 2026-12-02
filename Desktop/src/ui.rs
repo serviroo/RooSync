@@ -70,7 +70,6 @@ enum Command {
     LoadFolderStatus,
     OpenAdvanced,
     PickFolder,
-    Stop,
 }
 
 enum Event {
@@ -314,7 +313,6 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
     };
     while let Ok(command) = rx.recv() {
         match command {
-            Command::Stop => return,
             Command::Refresh => {
                 send(&tx, Event::State(Box::new(build_state())));
             }
@@ -808,7 +806,7 @@ impl RoosyncApp {
                                 self.rename_buffer = row.name.clone();
                                 self.modal = Modal::Rename { canonical: row.id.clone(), original: row.name.clone() };
                             }
-                            if ui.small_button("Folders").clicked() {
+                            if ui.small_button("Choose folders").clicked() {
                                 actions.push(Command::LoadFolderRows { canonical: row.id.clone(), display: row.name.clone() });
                             }
                         });

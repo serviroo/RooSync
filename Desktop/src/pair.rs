@@ -333,8 +333,6 @@ pub fn resolve_tailnet_peer(client: &crate::syncconfig::RestClient, endpoint: st
     let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
         .map_err(|e| format!("the listener at {} did not complete the Syncthing TLS handshake: {}", endpoint, e))?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
-    use std::io::Read;
-    let mut buf = [0u8; 1];
     loop {
         if tls.conn.is_handshaking() {
             match tls.conn.complete_io(&mut tls.sock) {
@@ -355,7 +353,6 @@ pub fn resolve_tailnet_peer(client: &crate::syncconfig::RestClient, endpoint: st
     if certs.len() != 1 {
         return Err(format!("the listener at {} presented {} certificates instead of one", endpoint, certs.len()));
     }
-    let _ = buf;
     let sum = sha2::Sha256::digest(certs[0].as_ref());
     let raw_id = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &sum);
     let data = client.do_request("GET", &format!("/rest/svc/deviceid?id={}", raw_id), None)?;
