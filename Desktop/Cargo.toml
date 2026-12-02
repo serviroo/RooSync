@@ -37,3 +37,6 @@ ui = ["eframe", "rfd", "zbus"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "4", default-features = false, features = ["blocking"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.52"

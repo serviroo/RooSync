@@ -41,6 +41,7 @@ fn unit_dir() -> Result<PathBuf, String> {
     Ok(config_home()?.join("systemd").join("user"))
 }
 
+#[cfg(target_os = "linux")]
 pub fn register_agent() -> Result<(), String> {
     let exe = exe_path()?;
     if systemd_reachable() {
@@ -78,6 +79,7 @@ fn run_systemctl(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub fn agent_registered() -> bool {
     if systemd_reachable() {
         if let Ok(dir) = unit_dir() {
@@ -90,6 +92,7 @@ pub fn agent_registered() -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
 pub fn unregister_agent() -> Result<(), String> {
     let mut removed = false;
     if systemd_reachable() {
@@ -195,4 +198,87 @@ pub fn tailscale_login_url(binary: &str, args: &[&str]) -> Result<String, String
         }
     }
     Ok(String::new())
+}
+
+#[cfg(target_os = "windows")]
+fn run_key() -> Result<winreg::RegKey, String> {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey_with_flags("Software\\Microsoft\\Windows\\CurrentVersion\\Run", winreg::enums::KEY_ALL_ACCESS)
+        .map_err(|e| format!("could not open the Run key: {}", e))
+}
+
+#[cfg(target_os = "windows")]
+pub fn register_agent() -> Result<(), String> {
+    let exe = exe_path()?;
+    run_key()?
+        .set_value("RooSync", &format!("\"{}\" agent", exe))
+        .map_err(|e| format!("could not write the Run key: {}", e))
+}
+
+#[cfg(target_os = "windows")]
+pub fn agent_registered() -> bool {
+    run_key()
+        .and_then(|key| key.get_value::<String, _>("RooSync").map_err(|e| e.to_string()))
+        .map(|value| value.contains("roosync"))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn unregister_agent() -> Result<(), String> {
+    if !agent_registered() {
+        return Err("RooSync was not registered to start at sign-in".into());
+    }
+    run_key()?
+        .delete_value("RooSync")
+        .map_err(|e| format!("could not remove the Run key value: {}", e))
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_path() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or("no home directory")?;
+    Ok(home.join("Library").join("LaunchAgents").join("com.roosync.agent.plist"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn register_agent() -> Result<(), String> {
+    let exe = exe_path()?;
+    let path = launch_agent_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.roosync.agent</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>agent</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n",
+        exe
+    );
+    std::fs::write(&path, plist).map_err(|e| e.to_string())?;
+    let _ = Command::new("launchctl")
+        .args(["bootstrap", &format!("gui/{}", unsafe { libc_getuid() }), &path.to_string_lossy()])
+        .output();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn libc_getuid() -> u32 {
+    let output = Command::new("id").args(["-u"]).output();
+    output
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+        .unwrap_or(501)
+}
+
+#[cfg(target_os = "macos")]
+pub fn agent_registered() -> bool {
+    launch_agent_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn unregister_agent() -> Result<(), String> {
+    let path = launch_agent_path()?;
+    if !path.exists() {
+        return Err("RooSync was not registered to start at sign-in".into());
+    }
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{}/com.roosync.agent", libc_getuid())])
+        .output();
+    std::fs::remove_file(&path).map_err(|e| e.to_string())
 }
