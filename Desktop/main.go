@@ -19,6 +19,9 @@ Usage:
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 {
+		attachConsoleForCLI()
+	}
 	if len(args) == 0 {
 		if err := guiEntry(); err != nil {
 			fatal(err)

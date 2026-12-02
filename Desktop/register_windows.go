@@ -67,3 +67,18 @@ func tailscaleSignIn() error {
 	go cmd.Wait()
 	return nil
 }
+
+func agentRegistered() bool {
+	return exec.Command("reg", "query", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "RooSyncAgent").Run() == nil
+}
+
+func unregisterAgent() error {
+	if !agentRegistered() {
+		return fmt.Errorf("RooSync was not registered to start at sign-in")
+	}
+	output, err := exec.Command("reg", "delete", `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, "/v", "RooSyncAgent", "/f").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("could not remove the sign-in entry: %w (%s)", err, output)
+	}
+	return nil
+}

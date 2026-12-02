@@ -180,3 +180,65 @@ func tailscaleSignIn() error {
 	}
 	return openURL(url)
 }
+
+func agentRegistered() bool {
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		if err := exec.Command("systemctl", "--user", "list-units").Run(); err == nil {
+			unitDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "systemd", "user")
+			if os.Getenv("XDG_CONFIG_HOME") == "" {
+				home, err := os.UserHomeDir()
+				if err != nil {
+					return false
+				}
+				unitDir = filepath.Join(home, ".config", "systemd", "user")
+			}
+			_, err := os.Stat(filepath.Join(unitDir, "roosync-agent.service"))
+			return err == nil
+		}
+	}
+	dir, err := autostartFileDir()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, "roosync-agent.desktop"))
+	return err == nil
+}
+
+func unregisterAgent() error {
+	removed := false
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		if err := exec.Command("systemctl", "--user", "list-units").Run(); err == nil {
+			unitDir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "systemd", "user")
+			if os.Getenv("XDG_CONFIG_HOME") == "" {
+				home, err := os.UserHomeDir()
+				if err != nil {
+					return err
+				}
+				unitDir = filepath.Join(home, ".config", "systemd", "user")
+			}
+			unitPath := filepath.Join(unitDir, "roosync-agent.service")
+			if _, err := os.Stat(unitPath); err == nil {
+				exec.Command("systemctl", "--user", "disable", "--now", "roosync-agent.service").Run()
+				if err := os.Remove(unitPath); err != nil {
+					return err
+				}
+				exec.Command("systemctl", "--user", "daemon-reload").Run()
+				removed = true
+			}
+		}
+	}
+	dir, err := autostartFileDir()
+	if err == nil {
+		path := filepath.Join(dir, "roosync-agent.desktop")
+		if _, statErr := os.Stat(path); statErr == nil {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			removed = true
+		}
+	}
+	if !removed {
+		return fmt.Errorf("RooSync was not registered to start at sign-in")
+	}
+	return nil
+}

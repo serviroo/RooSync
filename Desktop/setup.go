@@ -125,6 +125,7 @@ const (
 	actionStartSync    = "Start sync"
 	actionSwitchEngine = "Switch this profile to RooSync"
 	actionLoginItem    = "Start RooSync when I sign in"
+	actionLoginItemActive = "RooSync starts when you sign in"
 	actionInstallTS    = "Install Tailscale"
 	actionSigninTS     = "Sign in to Tailscale"
 )
@@ -174,9 +175,20 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 		rosterEntry{row: actionShare, action: actionShare},
 		rosterEntry{row: actionOpen, action: actionOpen},
 		rosterEntry{row: actionRegister, action: actionRegister},
-		rosterEntry{row: actionLoginItem, action: actionLoginItem},
 	)
+	if agentRegistered() {
+		entries = append(entries, rosterEntry{row: actionLoginItemActive, action: actionLoginItemActive})
+	} else {
+		entries = append(entries, rosterEntry{row: actionLoginItem, action: actionLoginItem})
+	}
 	return entries, nil
+}
+
+func loginItemEntry() rosterEntry {
+	if agentRegistered() {
+		return rosterEntry{row: actionLoginItemActive, action: actionLoginItemActive}
+	}
+	return rosterEntry{row: actionLoginItem, action: actionLoginItem}
 }
 
 func restReachableNow(client *restClient) bool {
@@ -198,6 +210,11 @@ func chooseDevicesGUI() error {
 		state := "ok"
 		if clientErr != nil {
 			state = "noconfig"
+			if configPath, pathErr := syncthingConfigPath(); pathErr == nil {
+				if _, statErr := os.Stat(configPath); statErr != nil {
+					state = "down"
+				}
+			}
 		} else if !restReachableNow(client) {
 			state = "down"
 		} else if err := requireRooSync(client); err != nil {
@@ -222,14 +239,14 @@ func chooseDevicesGUI() error {
 			intro = "Sync is not running on this device. Pick an action, then Continue."
 			entries = []rosterEntry{
 				{row: actionStartSync, action: actionStartSync},
-				{row: actionLoginItem, action: actionLoginItem},
+				loginItemEntry(),
 				{row: actionRegister, action: actionRegister},
 			}
 		case "stock":
 			intro = "This device runs a plain syncthing on the existing profile. RooSync pairing needs the RooSync engine on the same profile."
 			entries = []rosterEntry{
 				{row: actionSwitchEngine, action: actionSwitchEngine},
-				{row: actionLoginItem, action: actionLoginItem},
+				loginItemEntry(),
 				{row: actionRegister, action: actionRegister},
 			}
 		default:
@@ -356,6 +373,24 @@ func dispatchRosterRow(client *restClient, entry rosterEntry) error {
 			return err
 		}
 		zenity.Info("RooSync now starts when you sign in, and keeps sync running in the background.", zenity.Title("RooSync Pairing"))
+		return nil
+	case actionLoginItemActive:
+		confirm := zenity.Question(
+			"RooSync currently starts when you sign in and keeps sync running in the background. Turn this off?",
+			zenity.Title("RooSync Pairing"),
+			zenity.OKLabel("Turn off"),
+			zenity.Width(480),
+		)
+		if confirm != nil {
+			if errors.Is(confirm, zenity.ErrCanceled) {
+				return nil
+			}
+			return confirm
+		}
+		if err := unregisterAgent(); err != nil {
+			return err
+		}
+		zenity.Info("RooSync no longer starts when you sign in.", zenity.Title("RooSync Pairing"))
 		return nil
 	case actionInstallTS:
 		if err := openURL(tailscaleDownloadURL()); err != nil {

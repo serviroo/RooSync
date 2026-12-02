@@ -89,6 +89,19 @@ echo "fixture tailscale: unsupported args \$*" >&2; exit 1
 EOF
 chmod +x "$FIXBIN/tailscale"
 
+cat > "$FIXBIN/systemctl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$WORK/systemctl-calls"
+if [ "\$1" = "--user" ]; then shift; fi
+case "\$1" in
+	list-units|daemon-reload) exit 0 ;;
+	enable) touch "$WORK/systemctl-enabled" ; exit 0 ;;
+	disable) rm -f "$WORK/systemctl-enabled" ; exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x "$FIXBIN/systemctl"
+
 cat > "$FIXBIN/xdg-open" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$1" >> "$WORK/opened-urls"
@@ -884,7 +897,11 @@ xml = open(path).read()
 xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', '<address>127.0.0.1:18501</address>', xml, count=1)
 open(path, 'w').write(xml)
 INNEREOF
-mkdir -p "$WORK/agent-config"
+mkdir -p "$WORK/agent-config/RooSync"
+sleep 600 &
+STALE_PID=$!
+PIDS+=($STALE_PID)
+printf '%s' "$STALE_PID" > "$WORK/agent-config/RooSync/engine.pid"
 env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="$FIXBIN:$HOST_HOME/.local/bin:/usr/bin:/bin" \
 	STHOMEDIR="$AGENT_HOME" XDG_CONFIG_HOME="$WORK/agent-config" \
 	"$WORK/roosync-pair" agent >"$WORK/agent.log" 2>&1 &
@@ -910,6 +927,74 @@ env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="$FIXBIN:/usr/bin:/bin" \
 grep -q "already running" "$WORK/agent-second.log" || { cat "$WORK/agent-second.log"; fail "second agent refusal message missing"; }
 kill "$AGENT_PID" 2>/dev/null || true
 echo "agent lifecycle: green"
+
+say "TEST login item: register and unregister through the roster row"
+LOGIN_HOME="$WORK/login-home"
+cp -r "$ALPHA_HOME" "$LOGIN_HOME"
+python3 - "$LOGIN_HOME/config.xml" <<'INNEREOF'
+import re, sys
+path = sys.argv[1]
+xml = open(path).read()
+xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', '<address>127.0.0.1:18502</address>', xml, count=1)
+open(path, 'w').write(xml)
+INNEREOF
+mkdir -p "$WORK/login-config"
+PAIR_XDG="$WORK/login-config" PAIR_STHOME="$LOGIN_HOME" run_pair
+sleep 3
+window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the login-item lane"; }
+click_frac "Choose devices" 6 40
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 3
+if xdotool search --name "RooSync Pairing" >/dev/null 2>&1; then
+	keys "RooSync Pairing" Return
+	sleep 1
+fi
+UNIT_FILE="$WORK/login-config/systemd/user/roosync-agent.service"
+[ -f "$UNIT_FILE" ] || { ls -la "$WORK/login-config" 2>/dev/null; fail "systemd unit file missing after the roster registration"; }
+[ -f "$WORK/systemctl-enabled" ] || fail "systemctl enable was not called for the agent unit"
+shot 25-login-registered.png
+window_wait "Choose devices" || fail "roster did not rebuild after registration"
+click_frac "Choose devices" 6 40
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 2
+window_wait "RooSync Pairing" || fail "no turn-off confirmation for the active login item"
+shot 26-login-turnoff.png
+click_frac "RooSync Pairing" 78 89
+sleep 2
+if xdotool search --name "RooSync Pairing" >/dev/null 2>&1; then
+	keys "RooSync Pairing" Return
+	sleep 1
+fi
+[ ! -f "$UNIT_FILE" ] || fail "systemd unit file still present after the turn-off"
+[ ! -f "$WORK/systemctl-enabled" ] || fail "systemctl disable was not called for the agent unit"
+dismiss_roster
+echo "login item on/off through the roster: green"
+
+say "TEST fresh profile: empty home generates a working profile through Start sync"
+FRESH_HOME="$WORK/fresh-home"
+mkdir -p "$FRESH_HOME" "$WORK/fresh-config"
+PAIR_XDG="$WORK/fresh-config" PAIR_STHOME="$FRESH_HOME" run_pair
+sleep 3
+window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the fresh profile lane"; }
+shot 27-fresh-roster.png
+click_frac "Choose devices" 6 33
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 10
+[ -f "$FRESH_HOME/config.xml" ] || { cat "$WORK/pair-out.log"; ls -la "$WORK/fresh-config/RooSync" 2>/dev/null; cat "$WORK/fresh-config/RooSync/engine.log" 2>/dev/null | tail -5; fail "the engine never generated the fresh profile"; }
+FRESH_KEY="$(apikey_of "$FRESH_HOME")"
+printf 'header = "X-API-Key: %s"\n-s\n-f\n' "$FRESH_KEY" > "$WORK/fresh.curlrc"
+FRESH_PORT="$(grep -oPm1 '(?<=<address>127.0.0.1:)[0-9]+' "$FRESH_HOME/config.xml" | head -1)"
+[ -n "$FRESH_PORT" ] || fail "no GUI port in the generated profile"
+wait_gui "$FRESH_PORT" "$WORK/fresh.curlrc" || fail "the generated profile never answered on REST"
+FRESH_ID="$(curl --config "$WORK/fresh.curlrc" "http://127.0.0.1:$FRESH_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+[ -n "$FRESH_ID" ] || fail "the generated profile has no device ID"
+window_wait "Choose devices" || fail "roster did not rebuild on the generated profile"
+shot 28-fresh-activated.png
+dismiss_roster
+echo "fresh profile generated and serving: green (device $FRESH_ID)"
 
 say "desktop e2e green"
 echo "evidence in $EVIDENCE"

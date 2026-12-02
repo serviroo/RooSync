@@ -102,3 +102,33 @@ func tailscaleSignIn() error {
 	}
 	return nil
 }
+
+func agentPlistPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", "com.rooindustries.roosync-agent.plist"), nil
+}
+
+func agentRegistered() bool {
+	path, err := agentPlistPath()
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
+	return err == nil
+}
+
+func unregisterAgent() error {
+	path, err := agentPlistPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("RooSync was not registered to start at sign-in")
+	}
+	target := fmt.Sprintf("gui/%d/com.rooindustries.roosync-agent", os.Getuid())
+	exec.Command("launchctl", "bootout", target).Run()
+	return os.Remove(path)
+}

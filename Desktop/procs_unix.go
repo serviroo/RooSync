@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -15,16 +18,41 @@ func processAlive(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-func spawnDetached(binary string, args []string, logFile *os.File) (int, error) {
-	cmd := exec.Command(binary, args...)
+func processMatches(pid int, binary string) bool {
+	if !processAlive(pid) {
+		return false
+	}
+	want, err := filepath.EvalSymlinks(binary)
+	if err != nil {
+		want = binary
+	}
+	if runtime.GOOS == "linux" {
+		exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		if err != nil {
+			return false
+		}
+		return exe == want
+	}
+	out, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+	got := strings.TrimSpace(string(out))
+	if resolved, err := filepath.EvalSymlinks(got); err == nil {
+		got = resolved
+	}
+	return got == want
+}
+
+func spawnEngineCmd(binary, home string, logFile *os.File) (*exec.Cmd, error) {
+	cmd := exec.Command(binary, "serve", "--home", home, "--no-browser")
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	go cmd.Wait()
-	return cmd.Process.Pid, nil
+	return cmd, nil
 }
 
 func openURL(url string) error {

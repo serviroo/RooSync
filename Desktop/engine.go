@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -89,28 +90,12 @@ func loadLocalGUIConfig() (guiConfig, error) {
 }
 
 func startEngine(home string) (int, error) {
-	binary, err := engineBinary()
+	cmd, err := startEngineWithCmd(home)
 	if err != nil {
 		return 0, err
 	}
-	dir, err := stateDir()
-	if err != nil {
-		return 0, err
-	}
-	logPath := filepath.Join(dir, "engine.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return 0, err
-	}
-	pid, err := spawnDetached(binary, []string{"serve", "--home", home, "--no-browser"}, logFile)
-	logFile.Close()
-	if err != nil {
-		return 0, fmt.Errorf("could not start the RooSync engine: %w", err)
-	}
-	if err := writePIDFile(filepath.Join(dir, "engine.pid"), pid); err != nil {
-		return pid, err
-	}
-	return pid, nil
+	go cmd.Wait()
+	return cmd.Process.Pid, nil
 }
 
 func engineRunning() bool {
@@ -122,7 +107,36 @@ func engineRunning() bool {
 	if !ok {
 		return false
 	}
-	return processAlive(pid)
+	binary, err := engineBinary()
+	if err != nil {
+		return false
+	}
+	return processMatches(pid, binary)
+}
+
+func startEngineWithCmd(home string) (*exec.Cmd, error) {
+	binary, err := engineBinary()
+	if err != nil {
+		return nil, err
+	}
+	dir, err := stateDir()
+	if err != nil {
+		return nil, err
+	}
+	logPath := filepath.Join(dir, "engine.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	cmd, err := spawnEngineCmd(binary, home, logFile)
+	if err != nil {
+		logFile.Close()
+		return nil, fmt.Errorf("could not start the RooSync engine: %w", err)
+	}
+	if err := writePIDFile(filepath.Join(dir, "engine.pid"), cmd.Process.Pid); err != nil {
+		return cmd, err
+	}
+	return cmd, nil
 }
 
 func waitForREST(config guiConfig, timeout time.Duration) error {
@@ -148,8 +162,36 @@ func waitForPortFree(config guiConfig, timeout time.Duration) {
 	}
 }
 
+func waitForConfigFile(path string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the engine did not write its configuration within %s", timeout.Round(time.Second))
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 func ensureEngineRunning() error {
-	config, err := loadLocalGUIConfig()
+	configPath, err := syncthingConfigPath()
+	if err != nil {
+		return err
+	}
+	home := filepath.Dir(configPath)
+	if _, statErr := os.Stat(configPath); statErr != nil {
+		if !engineRunning() {
+			if _, err := startEngine(home); err != nil {
+				return err
+			}
+		}
+		if err := waitForConfigFile(configPath, 30*time.Second); err != nil {
+			return err
+		}
+	}
+	config, err := loadGUIConfig(configPath)
 	if err != nil {
 		return err
 	}
@@ -159,7 +201,7 @@ func ensureEngineRunning() error {
 	if engineRunning() {
 		return waitForREST(config, 30*time.Second)
 	}
-	if _, err := startEngine(config.ConfigDir); err != nil {
+	if _, err := startEngine(home); err != nil {
 		return err
 	}
 	return waitForREST(config, 30*time.Second)

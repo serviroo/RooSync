@@ -96,7 +96,9 @@ for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
 	mkdir -p "$stage_dir"
 	suffix=""
 	[[ $os == windows ]] && suffix=".exe"
-	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -o "$stage_dir/roosync-pair$suffix" .
+	build_flags=()
+	[[ $os == windows ]] && build_flags=(-ldflags=-H=windowsgui)
+	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath "${build_flags[@]}" -o "$stage_dir/roosync-pair$suffix" .
 	"$ROOT/Scripts/build-desktop-engine.sh" "$stage_dir/roosync-engine$suffix" "$os" "$arch"
 	collect_notices_for "$os" "$arch" "$stage_dir/third-party-notices"
 	if [[ $os == windows ]]; then

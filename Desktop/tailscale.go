@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"sync/atomic"
 	"fmt"
 	"net/netip"
 	"os/exec"
@@ -142,37 +145,47 @@ func tailscaleReady() bool {
 }
 
 func pollTailscaleReady(text string) error {
-	dialog, err := zenity.Progress(
-		zenity.Title("RooSync Pairing"),
-		zenity.Pulsate(),
-		zenity.Width(480),
-	)
-	if err == nil {
-		dialog.Text(text)
-	}
-	closeDialog := func() {
-		if err == nil {
-			dialog.Complete()
-		}
-	}
-	deadline := time.Now().Add(10 * time.Minute)
-	for {
-		if err == nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var ready atomic.Bool
+	go func() {
+		deadline := time.Now().Add(10 * time.Minute)
+		for {
 			select {
-			case <-dialog.Done():
-				closeDialog()
-				return fmt.Errorf("cancelled")
+			case <-ctx.Done():
+				return
 			default:
 			}
+			if tailscaleReady() {
+				ready.Store(true)
+				cancel()
+				return
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				return
+			}
+			time.Sleep(2 * time.Second)
 		}
-		if tailscaleReady() {
-			closeDialog()
-			return nil
-		}
-		if time.Now().After(deadline) {
-			closeDialog()
-			return fmt.Errorf("Tailscale was not connected after 10 minutes")
-		}
-		time.Sleep(2 * time.Second)
+	}()
+	err := zenity.Info(
+		text,
+		zenity.Title("RooSync Pairing"),
+		zenity.OKLabel("Stop waiting"),
+		zenity.Width(480),
+		zenity.Context(ctx),
+	)
+	if ready.Load() {
+		return nil
 	}
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("Tailscale was not connected after 10 minutes")
+	}
+	if err == nil {
+		return fmt.Errorf("cancelled")
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("Tailscale was not connected after 10 minutes")
+	}
+	return err
 }
