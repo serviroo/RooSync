@@ -61,8 +61,37 @@ enum SetupState {
     NoApi(String),
 }
 
+enum Modal {
+    None,
+    Review {
+        invite: roosync::invite::Invite,
+        warning: String,
+    },
+    ChooseFolders {
+        canonical: String,
+        display: String,
+    },
+    Rename {
+        canonical: String,
+        original: String,
+    },
+}
+
+struct FolderShareRow {
+    row: roosync::pair::FolderRow,
+    checked: bool,
+    needs_password: bool,
+    password: String,
+}
+
 struct RoosyncApp {
     invite: Option<String>,
+    modal: Modal,
+    paste_buffer: String,
+    rename_buffer: String,
+    share_rows: Vec<FolderShareRow>,
+    share_message: String,
+    unshared_devices: Vec<(String, String)>,
     rows: Vec<DeviceRow>,
     tailscale_peers: Vec<(String, bool)>,
     setup: SetupState,
@@ -84,6 +113,12 @@ impl RoosyncApp {
     fn new(invite: Option<String>) -> Self {
         let mut app = RoosyncApp {
             invite,
+            modal: Modal::None,
+            paste_buffer: String::new(),
+            rename_buffer: String::new(),
+            share_rows: Vec::new(),
+            share_message: String::new(),
+            unshared_devices: Vec::new(),
             rows: Vec::new(),
             tailscale_peers: Vec::new(),
             setup: SetupState::NoApi("loading".into()),
@@ -195,6 +230,80 @@ impl RoosyncApp {
                 paired: true,
             });
         }
+        self.unshared_devices.clear();
+        if let Ok(folders) = roosync::pair::list_folders(&client) {
+            for row in &self.rows {
+                let shared_any = folders.iter().any(|f| {
+                    f.devices.iter().any(|d| roosync::pair::canonical_of(d) == row.id)
+                });
+                if !shared_any {
+                    self.unshared_devices.push((row.id.clone(), row.name.clone()));
+                }
+            }
+        }
+    }
+
+    fn open_review(&mut self, invite: roosync::invite::Invite) {
+        let client = match roosync::syncconfig::open_local_syncthing() {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_line = e;
+                return;
+            }
+        };
+        if let Err(e) = roosync::pair::refuse_self_invite(&client, &invite) {
+            self.status_line = e;
+            return;
+        }
+        let mut warning = String::new();
+        if let Ok(existing) = client.do_request("GET", &roosync::pair::device_config_path(&invite.id), None) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&existing) {
+                let mut facts = Vec::new();
+                if value.get("autoAcceptFolders").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    facts.push("auto-accept folders is on for this existing device, so folders it offers may be accepted automatically");
+                }
+                if value.get("introducer").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    facts.push("introducer is on for this existing device, so devices it introduces are added automatically");
+                }
+                if !facts.is_empty() {
+                    warning = format!("Note: {}.", facts.join("; "));
+                }
+            }
+        }
+        self.modal = Modal::Review { invite, warning };
+    }
+
+    fn open_choose_folders(&mut self, canonical: String, display: String) {
+        let client = match roosync::syncconfig::open_local_syncthing() {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_line = e;
+                return;
+            }
+        };
+        let folders = match roosync::pair::list_folders(&client) {
+            Ok(f) => f,
+            Err(e) => {
+                self.status_line = e;
+                return;
+            }
+        };
+        let rows = roosync::pair::folder_rows(&folders, &canonical);
+        let device = roosync::pair::get_device_config(&client, &canonical).ok();
+        let untrusted = device.map(|d| d.untrusted).unwrap_or(false);
+        let chosen_probe: Vec<roosync::pair::FolderRow> = rows.iter().filter(|r| !r.shared).cloned().collect();
+        let needing = roosync::pair::folders_needing_passwords(&client, &chosen_probe).unwrap_or_default();
+        self.share_rows = rows
+            .into_iter()
+            .map(|r| FolderShareRow {
+                needs_password: untrusted && needing.contains(&r.key),
+                row: r,
+                checked: false,
+                password: String::new(),
+            })
+            .collect();
+        self.share_message.clear();
+        self.modal = Modal::ChooseFolders { canonical, display };
     }
 }
 
@@ -285,6 +394,10 @@ impl eframe::App for RoosyncApp {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
+            if !matches!(self.modal, Modal::None) {
+                self.modal_screen(ui);
+                return;
+            }
             match self.screen {
                 Screen::Devices => self.devices_screen(ui),
                 Screen::Folders => self.folders_screen(ui),
@@ -368,6 +481,12 @@ impl RoosyncApp {
                         ui.label(egui::RichText::new(&row.name).size(13.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(egui::RichText::new(&row.presence).size(13.0).weak());
+                            if ui.small_button("Rename").clicked() {
+                                actions.push(format!("rename:{}", row.id));
+                            }
+                            if ui.small_button("Folders").clicked() {
+                                actions.push(format!("folders:{}", row.id));
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -398,13 +517,33 @@ impl RoosyncApp {
                 ui.label("No devices yet. Share an invite with another device, or paste its invite link.");
             }
         });
+        if !self.unshared_devices.is_empty() && matches!(self.setup, SetupState::Ready) {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("These devices have no shared folders yet").weak());
+            let unshared: Vec<(String, String)> = self.unshared_devices.clone();
+            for (id, name) in unshared {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&name).size(13.0));
+                    if ui.small_button("Choose folders").clicked() {
+                        actions.push(format!("folders:{}", id));
+                    }
+                });
+            }
+            ui.add_space(4.0);
+        }
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Share invite").clicked() {
                 actions.push("share".to_string());
             }
-            if ui.button("Paste invite").clicked() {
-                actions.push("paste".to_string());
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Paste invite");
+            let response = ui.add(egui::TextEdit::singleline(&mut self.paste_buffer).desired_width(220.0));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Paste invite link"));
+            if ui.button("Review").clicked() && !self.paste_buffer.trim().is_empty() {
+                actions.push("review-paste".to_string());
             }
         });
         for action in actions {
@@ -417,7 +556,209 @@ impl RoosyncApp {
                     }
                     Err(e) => self.status_line = e,
                 }
+            } else if action == "review-paste" {
+                match roosync::invite::parse_invite(self.paste_buffer.trim()) {
+                    Ok(invite) => {
+                        self.paste_buffer.clear();
+                        self.open_review(invite);
+                    }
+                    Err(e) => self.status_line = format!("This is not a valid RooSync pairing invite: {}", e),
+                }
+            } else if let Some(id) = action.strip_prefix("folders:") {
+                let name = self.rows.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_else(|| id.to_string());
+                self.open_choose_folders(id.to_string(), name);
+            } else if let Some(name) = action.strip_prefix("connect:") {
+                self.status_line = format!("Looking up {} on the tailnet", name);
+                let client = roosync::syncconfig::open_local_syncthing().ok();
+                if let Some(client) = client {
+                    match roosync::tailscale::tailscale_state() {
+                        Ok(status) => {
+                            let peer = status.peers.values().find(|p| {
+                                let n = if p.host_name.is_empty() { p.dns_name.trim_end_matches('.').to_string() } else { p.host_name.clone() };
+                                n == name
+                            });
+                            if let Some(peer) = peer {
+                                {
+                                        let ips: Vec<std::net::IpAddr> = peer.tailscale_ips.iter().filter_map(|s| s.parse().ok()).collect();
+                                        match roosync::pair::resolve_tailnet_identity(&client, &ips, 22000, true) {
+                                        Ok(invite) => self.open_review(invite),
+                                        Err(e) => self.status_line = e,
+                                        }
+                                    }
+                            }
+                        }
+                        Err(e) => self.status_line = e,
+                    }
+                }
+            } else if let Some(id) = action.strip_prefix("rename:") {
+                if let Some(row) = self.rows.iter().find(|r| r.id == id) {
+                    self.rename_buffer = row.name.clone();
+                    self.modal = Modal::Rename { canonical: id.to_string(), original: row.name.clone() };
+                }
             }
+        }
+    }
+
+    fn modal_screen(&mut self, ui: &mut egui::Ui) {
+        let mut outcome: Option<String> = None;
+        match &self.modal {
+            Modal::Review { invite, warning } => {
+                ui.label(egui::RichText::new("Connect with this device?").strong());
+                ui.add_space(8.0);
+                ui.label("Syncthing ID:");
+                ui.label(egui::RichText::new(&invite.id).monospace().size(13.0));
+                ui.add_space(4.0);
+                ui.label(format!("Fingerprint: {}", invite.fingerprint()));
+                ui.add_space(4.0);
+                ui.label(format!("Tailnet endpoint: {}", invite.endpoint()));
+                ui.add_space(8.0);
+                ui.label("Only continue if you expected this exact invite. The other device still has to approve this one, and folders are shared explicitly.");
+                if !warning.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(warning).weak());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Connect").clicked() {
+                        outcome = Some("connect".to_string());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = Some("cancel".to_string());
+                    }
+                });
+            }
+            Modal::ChooseFolders { canonical: _, display } => {
+                ui.label(egui::RichText::new(format!("Which folders should {} get?", display)).strong());
+                ui.add_space(4.0);
+                ui.label("Check folders to share, then Share.");
+                ui.add_space(8.0);
+                let already: Vec<String> = self.share_rows.iter().filter(|r| r.row.shared).map(|r| r.row.row.clone()).collect();
+                let mut idx = 0;
+                let count = self.share_rows.len();
+                while idx < count {
+                    if self.share_rows[idx].row.shared {
+                        idx += 1;
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        let mut checked = self.share_rows[idx].checked;
+                        if ui.checkbox(&mut checked, &self.share_rows[idx].row.row).changed() {
+                            self.share_rows[idx].checked = checked;
+                        }
+                    });
+                    if self.share_rows[idx].needs_password && self.share_rows[idx].checked {
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            ui.label("Folder password");
+                            let edit = egui::TextEdit::singleline(&mut self.share_rows[idx].password).password(true).desired_width(180.0);
+                            ui.add(edit);
+                        });
+                    }
+                    idx += 1;
+                }
+                if !already.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(format!("Already shared: {}", already.join("; "))).weak());
+                }
+                if !self.share_message.is_empty() {
+                    ui.add_space(4.0);
+                    ui.small(&self.share_message);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Share").clicked() {
+                        outcome = Some("share-folders".to_string());
+                    }
+                    if ui.button("Not now").clicked() {
+                        outcome = Some("cancel".to_string());
+                    }
+                });
+            }
+            Modal::Rename { canonical: _, original } => {
+                ui.label(egui::RichText::new("Rename this device").strong());
+                ui.add_space(8.0);
+                let edit = egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0);
+                ui.add(edit);
+                ui.add_space(8.0);
+                let unchanged = self.rename_buffer.trim().is_empty() || self.rename_buffer.trim() == original.trim();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!unchanged, egui::Button::new("Save")).clicked() {
+                        outcome = Some("save-rename".to_string());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        outcome = Some("cancel".to_string());
+                    }
+                });
+                if unchanged {
+                    ui.small("Enter a new name to save.");
+                }
+            }
+            Modal::None => {}
+        }
+        match outcome.as_deref() {
+            Some("cancel") => self.modal = Modal::None,
+            Some("connect") => {
+                if let Modal::Review { invite, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                    if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
+                        match roosync::pair::apply_invite(&client, &invite, false, false) {
+                            Ok(()) => {
+                                let fingerprint = invite.fingerprint();
+                                self.refresh();
+                                self.open_choose_folders(invite.id.clone(), fingerprint);
+                            }
+                            Err(e) => self.status_line = e,
+                        }
+                    }
+                }
+            }
+            Some("share-folders") => {
+                if let Modal::ChooseFolders { canonical, display } = std::mem::replace(&mut self.modal, Modal::None) {
+                    if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
+                        let chosen: Vec<roosync::pair::FolderRow> = self
+                            .share_rows
+                            .iter()
+                            .filter(|r| r.checked && !r.row.shared)
+                            .map(|r| r.row.clone())
+                            .collect();
+                        if chosen.is_empty() {
+                            self.modal = Modal::ChooseFolders { canonical, display };
+                            self.share_message = "No folders checked.".to_string();
+                        } else {
+                            let passwords: std::collections::HashMap<String, String> = self
+                                .share_rows
+                                .iter()
+                                .filter(|r| r.checked)
+                                .map(|r| (r.row.key.clone(), r.password.clone()))
+                                .collect();
+                            match roosync::pair::share_chosen_folders(&client, &canonical, &display, &chosen, &passwords) {
+                                Ok(shared) => {
+                                    self.status_line = format!("Shared {} folder(s) with {}.", shared.len(), display);
+                                    self.refresh();
+                                }
+                                Err(e) => {
+                                    self.status_line = e;
+                                    self.open_choose_folders(canonical, display);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some("save-rename") => {
+                if let Modal::Rename { canonical, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                    if let Ok(client) = roosync::syncconfig::open_local_syncthing() {
+                        let body = serde_json::json!({ "name": self.rename_buffer.trim() });
+                        match client.do_request("PATCH", &roosync::pair::device_config_path(&canonical), Some(body.to_string().as_bytes())) {
+                            Ok(_) => {
+                                self.status_line = "Name saved.".to_string();
+                                self.refresh();
+                            }
+                            Err(e) => self.status_line = e,
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
