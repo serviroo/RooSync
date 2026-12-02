@@ -212,6 +212,15 @@ pick_row() {
 	sleep 1
 }
 
+dismiss_share_prompts() {
+	for _ in $(seq 1 10); do
+		xdotool search --name "Choose folders" >/dev/null 2>&1 || break
+		click_frac "Choose folders" 26 89
+		sleep 2
+	done
+	! xdotool search --name "Choose folders" >/dev/null 2>&1
+}
+
 run_pair() {
 	env -i HOME="$WORK/home" LANG=C.UTF-8 PATH="${PAIR_PATH:-${PAIR_FIXBIN:-$FIXBIN}:$HOST_HOME/.local/bin:/usr/bin:/bin}" DISPLAY="$DISPLAY" \
 		DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
@@ -1056,6 +1065,7 @@ sleep 4
 
 run_pair
 sleep 3
+dismiss_share_prompts || fail "pending share prompts did not clear for the presence lane"
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the presence lane"; }
 shot 30-presence-roster.png
 pick_row "Choose devices" "See folder"
@@ -1117,12 +1127,7 @@ echo Mains > "$POWER_FIXTURE/AC/type"
 echo 1 > "$POWER_FIXTURE/AC/online"
 PAIR_POWER_ROOT="$POWER_FIXTURE" run_pair
 sleep 3
-for _ in $(seq 1 10); do
-	xdotool search --name "Choose folders" >/dev/null 2>&1 || break
-	click_frac "Choose folders" 26 89
-	sleep 2
-done
-xdotool search --name "Choose folders" >/dev/null 2>&1 && fail "pending share prompts did not clear"
+dismiss_share_prompts || fail "pending share prompts did not clear"
 window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the settings lane"; }
 pick_row "Choose devices" "Settings"
 sleep 2
