@@ -213,9 +213,9 @@ pick_row() {
 }
 
 dismiss_share_prompts() {
-	for _ in $(seq 1 10); do
+	for _ in $(seq 1 12); do
 		xdotool search --name "Choose folders" >/dev/null 2>&1 || break
-		click_frac "Choose folders" 26 89
+		keys "Choose folders" Escape
 		sleep 2
 	done
 	! xdotool search --name "Choose folders" >/dev/null 2>&1
