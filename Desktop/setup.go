@@ -125,6 +125,9 @@ const (
 	actionStartSync    = "Start sync"
 	actionSwitchEngine = "Switch this profile to RooSync"
 	actionLoginItem    = "Start RooSync when I sign in"
+	actionSeeStatus    = "See folder status"
+	actionRenameDevice = "Rename a device"
+	actionNameComputer = "Name this computer"
 	actionLoginItemActive = "RooSync starts when you sign in"
 	actionInstallTS    = "Install Tailscale"
 	actionSigninTS     = "Sign in to Tailscale"
@@ -134,6 +137,14 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 	known, byID, err := knownDeviceEntries(client)
 	if err != nil {
 		return nil, err
+	}
+	connected := fetchConnections(client)
+	lastSeen := fetchLastSeen(client)
+	now := time.Now()
+	for i, entry := range known {
+		if entry.deviceID != "" {
+			known[i].row = entry.row + " — " + devicePresence(entry.deviceID, connected, lastSeen, now)
+		}
 	}
 	var entries []rosterEntry
 	if _, tsErr := tailscaleState(); tsErr != nil {
@@ -174,6 +185,9 @@ func buildRoster(client *restClient) ([]rosterEntry, error) {
 	entries = append(entries,
 		rosterEntry{row: actionShare, action: actionShare},
 		rosterEntry{row: actionOpen, action: actionOpen},
+		rosterEntry{row: actionSeeStatus, action: actionSeeStatus},
+		rosterEntry{row: actionRenameDevice, action: actionRenameDevice},
+		rosterEntry{row: actionNameComputer, action: actionNameComputer},
 		rosterEntry{row: actionRegister, action: actionRegister},
 	)
 	if agentRegistered() {
@@ -360,6 +374,12 @@ func dispatchRosterRow(client *restClient, entry rosterEntry) error {
 	switch entry.action {
 	case actionShare:
 		return guiShareInvite()
+	case actionSeeStatus:
+		return guiFolderStatus(client)
+	case actionRenameDevice:
+		return renameDeviceGUI(client)
+	case actionNameComputer:
+		return nameThisComputerGUI(client)
 	case actionOpen:
 		return guiOpenInvite()
 	case actionRegister:

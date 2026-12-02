@@ -337,6 +337,75 @@ assert beta not in ids3, f"folder-three must stay unshared with beta: {ids3}"
 print("folder sharing exact: green")
 PYEOF
 
+say "TEST presence rows, folder status, rename a device, name this computer"
+NEVER_HOME="$WORK/neverhome"
+mkdir -p "$NEVER_HOME"
+"$SYNCTHING_BIN" generate --home="$NEVER_HOME" >/dev/null 2>&1
+NEVER_ID="$("$SYNCTHING_BIN" device-id --home="$NEVER_HOME" 2>/dev/null | tr -d '[:space:]')"
+[ -n "$NEVER_ID" ] || fail "could not mint a device id for the never-connected fixture"
+curl --config "$WORK/alpha.curlrc" -X POST -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices" \
+	-d "{\"deviceID\":\"$NEVER_ID\",\"name\":\"Never Box\",\"addresses\":[\"tcp://[::1]:1\"]}" >/dev/null || fail "could not seed the never-connected device"
+curl --config "$WORK/alpha.curlrc" -X PATCH -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" \
+	-d "{\"devices\":[{\"deviceID\":\"$NEVER_ID\"}]}" >/dev/null || fail "could not share folder-three with the never-connected device"
+sleep 4
+
+run_pair
+sleep 3
+window_wait "Choose devices" || { cat "$WORK/pair-out.log"; fail "no roster for the presence lane"; }
+shot 30-presence-roster.png
+click_frac "Choose devices" 6 64
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 3
+window_wait "Folder status" || { cat "$WORK/pair-out.log"; shot 31-no-folder-status.png; fail "folder status dialog never appeared"; }
+shot 31-folder-status.png
+click_frac "Folder status" 26 89
+sleep 2
+window_wait "Choose devices" || fail "roster did not return after the folder status dialog"
+click_frac "Choose devices" 6 71
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 2
+window_wait "Rename a device" || { shot 32-no-rename-list.png; fail "rename device list never appeared"; }
+shot 32-rename-list.png
+click_frac "Rename a device" 6 35
+sleep 1
+click_frac "Rename a device" 71 87
+sleep 2
+window_wait "Rename a device" || fail "rename entry never appeared"
+shot 33-rename-entry.png
+keys "Rename a device" ctrl+a
+sleep 1
+xdotool type --delay 30 "Bench Box"
+sleep 1
+keys "Rename a device" Return
+sleep 4
+NEWNAME="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+[ "$NEWNAME" = "Bench Box" ] || fail "device rename did not land in the config (got: $NEWNAME)"
+window_wait "Choose devices" || fail "roster did not rebuild after the rename"
+shot 34-roster-after-rename.png
+click_frac "Choose devices" 6 78
+sleep 1
+click_frac "Choose devices" 71 87
+sleep 2
+window_wait "Name this computer" || { shot 35-no-namecomputer.png; fail "name-this-computer entry never appeared"; }
+shot 35-namecomputer-entry.png
+keys "Name this computer" ctrl+a
+sleep 1
+xdotool type --delay 30 "Alpha Renamed"
+sleep 1
+keys "Name this computer" Return
+sleep 4
+ALPHA_ID="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+SELFNAME="$(curl --config "$WORK/alpha.curlrc" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$ALPHA_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+[ "$SELFNAME" = "Alpha Renamed" ] || fail "computer rename did not land in the config (got: $SELFNAME)"
+window_wait "Choose devices" || fail "roster did not rebuild after naming this computer"
+shot 36-roster-final-names.png
+dismiss_roster
+echo "presence, folder status, rename, computer name: green"
+
 say "TEST encryption: untrusted peer, cancel leaves nothing, password saves encrypted membership"
 curl --config "$WORK/alpha.curlrc" -X PATCH -H 'Content-Type: application/json' \
 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" \
