@@ -256,7 +256,7 @@ pub fn register_agent() -> Result<(), String> {
     );
     std::fs::write(&path, plist).map_err(|e| e.to_string())?;
     let _ = Command::new("launchctl")
-        .args(["bootstrap", &format!("gui/{}", unsafe { libc_getuid() }), &path.to_string_lossy()])
+        .args(["bootstrap", &format!("gui/{}", libc_getuid()), &path.to_string_lossy()])
         .output();
     Ok(())
 }
