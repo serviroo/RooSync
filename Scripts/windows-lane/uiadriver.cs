@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Windows.Automation;
 using System.Runtime.InteropServices;
+using System.IO;
 
 class UiaDriver {
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
@@ -24,20 +25,38 @@ class UiaDriver {
         try {
             var hwnd = new System.IntPtr(win.Current.NativeWindowHandle);
             ShowWindow(hwnd, 9);
-            var fg = GetForegroundWindow();
-            uint fgPid;
-            uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
-            uint self = GetCurrentThreadId();
-            bool attached = false;
-            if (fgThread != 0 && fgThread != self) attached = AttachThreadInput(self, fgThread, true);
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
-            if (attached) AttachThreadInput(self, fgThread, false);
-            Thread.Sleep(250);
+            Thread.Sleep(150);
         } catch { }
     }
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, int data, int extra);
     const uint MOUSEEVENTF_LEFTDOWN = 0x02, MOUSEEVENTF_LEFTUP = 0x04;
+
+    [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
+    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk; public ushort scan; public uint flags; public uint time; public System.IntPtr extra; }
+    const uint INPUT_KEYBOARD = 1, KEYEVENTF_UNICODE = 0x0004, KEYEVENTF_KEYUP = 0x0002;
+
+    static void TypeUnicode(string text) {
+        foreach (var ch in text) {
+            foreach (bool up in new bool[]{false, true}) {
+                var input = new INPUT();
+                input.type = INPUT_KEYBOARD;
+                input.u.ki.vk = 0;
+                input.u.ki.scan = ch;
+                input.u.ki.flags = KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0);
+                input.u.ki.time = 0;
+                input.u.ki.extra = System.IntPtr.Zero;
+                SendInput(1, new INPUT[]{input}, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
+            }
+        }
+    }
+
+    static void Log(string msg) {
+        try { File.AppendAllText("C:\\lane\\steps.log", DateTime.Now.ToString("HH:mm:ss.fff ") + msg + "\n"); } catch { }
+    }
 
     static int TargetPid() {
         try {
@@ -50,18 +69,46 @@ class UiaDriver {
         return 0;
     }
 
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc proc, System.IntPtr lparam);
+    delegate bool EnumWindowsProc(System.IntPtr hwnd, System.IntPtr lparam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(System.IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(System.IntPtr hwnd, System.Text.StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextLengthW(System.IntPtr hwnd);
+
+    static System.IntPtr HwndForPid(int pid, string titlePart) {
+        System.IntPtr found = System.IntPtr.Zero;
+        EnumWindows((hwnd, lp) => {
+            uint wpid;
+            GetWindowThreadProcessId(hwnd, out wpid);
+            if ((int)wpid != pid) return true;
+            if (!IsWindowVisible(hwnd)) return true;
+            int len = GetWindowTextLengthW(hwnd);
+            if (len == 0) return true;
+            var sb = new System.Text.StringBuilder(len + 1);
+            GetWindowTextW(hwnd, sb, len + 1);
+            if (!sb.ToString().Contains(titlePart)) return true;
+            found = hwnd;
+            return false;
+        }, System.IntPtr.Zero);
+        return found;
+    }
+
     static AutomationElement FindWindow(string titlePart) {
+        // The desktop carries hung junk windows whose UIA providers never answer,
+        // and enumerating or even naming them blocks the caller forever. When the
+        // lane pinned the app pid, resolve the window through win32 instead: pid,
+        // visibility and title all come from the window manager, not the provider.
         int pid = TargetPid();
+        if (pid != 0) {
+            var hwnd = HwndForPid(pid, titlePart);
+            if (hwnd != System.IntPtr.Zero) return AutomationElement.FromHandle(hwnd);
+        }
         var root = AutomationElement.RootElement;
         AutomationElement titleMatch = null;
         foreach (AutomationElement win in root.FindAll(TreeScope.Children, Condition.TrueCondition)) {
             try {
                 if (!win.Current.Name.Contains(titlePart)) continue;
-                if (pid != 0) {
-                    if (win.Current.ProcessId == pid) return win;
-                } else if (titleMatch == null) {
-                    titleMatch = win;
-                }
+                if (titleMatch == null) titleMatch = win;
             } catch { }
         }
         return titleMatch;
@@ -103,17 +150,25 @@ class UiaDriver {
     }
 
     static AutomationElement Find(AutomationElement win, string name, bool prefix) {
+        AutomationElement firstMatch = null;
         foreach (var w in Widgets(win)) {
             bool match = prefix ? w.Name.StartsWith(name) : w.Name == name;
-            if (match) return w.El;
+            if (!match) continue;
+            if (firstMatch == null) firstMatch = w.El;
+            var ct = w.El.Current.ControlType;
+            if (ct != ControlType.Text && ct != ControlType.Image && ct != ControlType.Custom) {
+                return w.El;
+            }
         }
-        return null;
+        return firstMatch;
     }
 
     static bool InvokeOrClickAt(AutomationElement el) {
-        // Patterns first: Invoke/Toggle/Select reach the widget without depending on
-        // window focus or cursor position, which coordinate clicks cannot survive.
+        // Combos deadlock on Invoke when the action opens the popup mid-call,
+        // so they always go through coordinates; everything else uses patterns first,
+        // which reach the widget without depending on focus or cursor position.
         object pat;
+        Log("step: invokeorclickat");
         try {
             if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
                 ((InvokePattern)pat).Invoke();
@@ -139,6 +194,13 @@ class UiaDriver {
             }
         } catch { }
         try {
+            Log("step: coordinates");
+            try {
+                var hwnd2 = new System.IntPtr(el.Current.NativeWindowHandle);
+                ShowWindow(hwnd2, 9);
+                BringWindowToTop(hwnd2);
+                Thread.Sleep(120);
+            } catch { }
             var r = el.Current.BoundingRectangle;
             if (r.Width > 0 && r.Height > 0 && r.X >= -32000) {
                 int x = (int)(r.X + r.Width / 2), y = (int)(r.Y + r.Height / 2);
@@ -147,6 +209,7 @@ class UiaDriver {
                 mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
                 Thread.Sleep(60);
                 mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                Log("step: coordinate-click-done");
                 return true;
             }
         } catch { }
@@ -179,13 +242,39 @@ class UiaDriver {
                 case "click":
                 case "clickprefix": {
                     bool prefix = cmd == "clickprefix";
+                    Log("step: findwindow");
+                    var win = FindWindow(titlePart);
+                    if (win == null) { Console.WriteLine("no-window"); return 1; }
+                    Log("step: find-element");
+                    var el = Find(win, args[1], prefix);
+                    Log("step: element " + (el == null ? "null" : "found"));
+                    if (el != null) {
+                        var done = InvokeOrClickAt(el);
+                        Log("step: clickat " + done);
+                        if (done) return 0;
+                    }
+                    Console.WriteLine("nothing clickable named " + args[1]);
+                    return 1;
+                }
+                case "typeinput": {
                     var win = FindWindow(titlePart);
                     if (win == null) { Console.WriteLine("no-window"); return 1; }
                     Foreground(win);
-                    var el = Find(win, args[1], prefix);
-                    if (el != null && InvokeOrClickAt(el)) return 0;
-                    Console.WriteLine("nothing clickable named " + args[1]);
-                    return 1;
+                    var el = Find(win, args[1], false) ?? Find(win, args[1], true);
+                    if (el == null) { Console.WriteLine("no entry named " + args[1]); return 1; }
+                    try {
+                        var r = el.Current.BoundingRectangle;
+                        if (r.Width > 0 && r.Height > 0) {
+                            SetCursorPos((int)(r.X + r.Width / 2), (int)(r.Y + r.Height / 2));
+                            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                            Thread.Sleep(60);
+                            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                            Thread.Sleep(300);
+                        }
+                    } catch { }
+                    TypeUnicode(args[2]);
+                    Thread.Sleep(200);
+                    return 0;
                 }
                 case "type": {
                     var win = FindWindow(titlePart);

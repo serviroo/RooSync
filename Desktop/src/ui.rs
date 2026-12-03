@@ -1421,6 +1421,7 @@ impl RoosyncApp {
                                 .hint_text("roosync://pair/..."),
                         );
                         access_label(ui.ctx(), paste_response.id, "Paste invite link");
+                        access_text_value(ui, paste_response.id, &mut self.paste_buffer);
                         if review_button.clicked() && !self.paste_buffer.trim().is_empty() {
                             match roosync::invite::parse_invite(self.paste_buffer.trim()) {
                                 Ok(invite) => {
@@ -1533,6 +1534,7 @@ impl RoosyncApp {
                             ui.selectable_value(&mut choice, 1, "During set hours");
                         });
                     access_label(ui.ctx(), combo.response.id, &format!("When to sync, currently {}", current));
+                    access_combo(ui, &combo.response);
                     if choice == 0 && enabled {
                         actions.push(Command::ToggleSchedule(false));
                     }
@@ -1605,6 +1607,7 @@ impl RoosyncApp {
                                 }
                             });
                         access_label(ui.ctx(), combo.response.id, &format!("{}, currently {}", speed_label, current));
+                        access_combo(ui, &combo.response);
                         if pick >= 0 {
                             actions.push(Command::SetSpeed { upload: *upload, kbps: pick });
                         } else if pick == -2 {
@@ -1868,6 +1871,7 @@ impl RoosyncApp {
                                 let edit = egui::TextEdit::singleline(&mut self.share_rows[idx].password).password(true).desired_width(180.0);
                                 let password_response = ui.add(edit);
                                 access_label(ui.ctx(), password_response.id, "Folder password");
+                                access_text_value(ui, password_response.id, &mut self.share_rows[idx].password);
                             });
                             ui.add_space(4.0);
                         }
@@ -1912,6 +1916,7 @@ impl RoosyncApp {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Folder path").size(14.0));
                         let browse_response = ui.add(egui::TextEdit::singleline(&mut self.browse_buffer).desired_width(220.0));
+                        access_text_value(ui, browse_response.id, &mut self.browse_buffer);
                         access_label(ui.ctx(), browse_response.id, "Folder path");
                     });
                     ui.add_space(16.0);
@@ -1936,6 +1941,7 @@ impl RoosyncApp {
                     ui.label(egui::RichText::new("Rename this device").size(17.0).family(semibold_family()));
                     ui.add_space(12.0);
                     let rename_response = ui.add(egui::TextEdit::singleline(&mut self.rename_buffer).desired_width(240.0));
+                    access_text_value(ui, rename_response.id, &mut self.rename_buffer);
                     access_label(ui.ctx(), rename_response.id, "Device name");
                     if unchanged_probe {
                         ui.add_space(4.0);
@@ -1965,9 +1971,11 @@ impl RoosyncApp {
                         ui.label(egui::RichText::new("From").size(14.0));
                         let start_response = ui.add(egui::TextEdit::singleline(start).desired_width(60.0).hint_text("23:00"));
                         access_label(ui.ctx(), start_response.id, "From, 24-hour, for example 23:00");
+                        access_text_value(ui, start_response.id, start);
                         ui.label(egui::RichText::new("Until").size(14.0));
                         let end_response = ui.add(egui::TextEdit::singleline(end).desired_width(60.0).hint_text("07:00"));
                         access_label(ui.ctx(), end_response.id, "Until");
+                        access_text_value(ui, end_response.id, end);
                     });
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("24-hour times. Start equal to end means all day. Windows may cross midnight.").size(12.5).color(caption_color(dark)));
@@ -1996,6 +2004,7 @@ impl RoosyncApp {
                         ui.label(egui::RichText::new("Kilobytes per second").size(14.0));
                         let custom_response = ui.add(egui::TextEdit::singleline(custom).desired_width(90.0));
                         access_label(ui.ctx(), custom_response.id, "Custom speed in KB/s");
+                        access_text_value(ui, custom_response.id, custom);
                     });
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
@@ -2123,6 +2132,50 @@ fn access_label(ctx: &egui::Context, id: egui::Id, label: &str) {
     ctx.accesskit_node_builder(id, |node| {
         node.set_label(label.to_string());
     });
+}
+
+// Write AccessKit SetValue requests into the text field's state, the same as
+// if the value had been typed. egui delivers the requests in the input events;
+// nothing in egui applies them for plain text edits.
+fn access_text_value(ui: &egui::Ui, id: egui::Id, target: &mut String) {
+    let values: Vec<String> = ui.input(|input| {
+        input
+            .accesskit_action_requests(id, egui::accesskit::Action::SetValue)
+            .filter_map(|request| match &request.data {
+                Some(egui::accesskit::ActionData::Value(value)) => Some(value.to_string()),
+                _ => None,
+            })
+            .collect()
+    });
+    if let Some(value) = values.into_iter().last() {
+        *target = value;
+    }
+}
+
+// Combos open and close through accessibility: advertise Expand and Collapse
+// on the widget node and treat their requests like the click that toggles the popup.
+fn access_combo(ui: &egui::Ui, response: &egui::Response) {
+    let popup_id = response.id.with("popup");
+    let open = ui.memory(|mem| mem.is_popup_open(popup_id));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.add_action(egui::accesskit::Action::Expand);
+        node.add_action(egui::accesskit::Action::Collapse);
+        node.set_expanded(open);
+    });
+    let expand = ui.input(|input| {
+        input
+            .has_accesskit_action_request(response.id, egui::accesskit::Action::Expand)
+    });
+    let collapse = ui.input(|input| {
+        input
+            .has_accesskit_action_request(response.id, egui::accesskit::Action::Collapse)
+    });
+    if expand {
+        ui.memory_mut(|mem| mem.open_popup(popup_id));
+    }
+    if collapse {
+        ui.memory_mut(|mem| mem.close_popup());
+    }
 }
 
 fn parse_hhmm(raw: &str) -> Option<i64> {

@@ -361,23 +361,39 @@ capture-state "after-loginitem"
 "lane-runner checkpoint-5"
 
 # ---------- lane: agent restarts a killed engine ----------
-if (launchapp $ALPHA) {
-    Start-Sleep 2
-    # the app must be managing alpha through its agent; kill the engine, watch it come back
-    $engineProcs = Get-Process roosync-engine -ErrorAction SilentlyContinue
-    # find the alpha engine by command line
-    $alphaEngine = Get-CimInstance Win32_Process -Filter "Name='roosync-engine.exe'" | Where-Object { $_.CommandLine -match [regex]::escape($ALPHA) }
-    if (-not $alphaEngine) { fail "agent restart" "no alpha engine process found" }
+# like the linux lane: a dedicated home, the agent started explicitly,
+# then the engine is killed and must come back
+$AHOME = "C:\lane\agenthome"
+Remove-Item $AHOME -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $AHOME | Out-Null
+Copy-Item "$ALPHA\*" $AHOME -Recurse -Force
+[xml]$acfg = Get-Content "$AHOME\config.xml"
+$acfg.configuration.gui.address = "127.0.0.1:18514"
+$acfg.Save("$AHOME\config.xml")
+Remove-Item "$AHOME\index-v2" -Recurse -Force -ErrorAction SilentlyContinue
+$env:STHOMEDIR = $AHOME
+$agentProc = Start-Process -PassThru -FilePath C:\lane\roosync.exe -ArgumentList "agent" -WindowStyle Hidden
+$agentUp = $false
+$deadline = (Get-Date).AddSeconds(40)
+while ((Get-Date) -lt $deadline) {
+    try { rest $AHOME 18514 "system/status" | Out-Null; $agentUp = $true; break } catch { Start-Sleep 1 }
+}
+if (-not $agentUp) { fail "agent restart" "agent never brought the engine up on the copied profile" }
+else {
+    $engine = Get-CimInstance Win32_Process -Filter "Name='roosync-engine.exe'" | Where-Object { $_.CommandLine -match [regex]::escape($AHOME) }
+    if (-not $engine) { fail "agent restart" "no engine process found for the agent home" }
     else {
-        foreach ($proc in $alphaEngine) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
+        foreach ($proc in $engine) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
         $back = $false
         $deadline = (Get-Date).AddSeconds(60)
         while ((Get-Date) -lt $deadline) {
-            try { rest $ALPHA $APORT "system/status" | Out-Null; $back = $true; break } catch { Start-Sleep 2 }
+            try { rest $AHOME 18514 "system/status" | Out-Null; $back = $true; break } catch { Start-Sleep 2 }
         }
         if ($back) { green "agent restarts a killed engine" } else { fail "agent restart" "engine never came back after kill" }
     }
-} else { fail "agent restart" "window never appeared" }
+}
+Stop-Process -Id $agentProc.Id -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='roosync-engine.exe'" | Where-Object { $_.CommandLine -match [regex]::escape($AHOME) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 "lane-runner checkpoint-6"
 
 # cleanup engines at the end
