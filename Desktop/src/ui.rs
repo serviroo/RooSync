@@ -225,6 +225,7 @@ struct UiState {
     gui_address: String,
     gui_tls: bool,
     has_battery: bool,
+    firewall_blocked: bool,
 }
 
 enum Command {
@@ -252,6 +253,7 @@ enum Command {
     LoadFolderStatus,
     OpenAdvanced,
     PickFolder,
+    AllowFirewall,
 }
 
 enum Event {
@@ -400,6 +402,11 @@ fn build_state() -> UiState {
     if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
         state.gui_address = config.address.clone();
         state.gui_tls = config.tls;
+    }
+    if state.setup == "ready" {
+        if let Ok(bin) = roosync::engine::engine_binary() {
+            state.firewall_blocked = !roosync::firewall::engine_rule_exists(&bin);
+        }
     }
     state
 }
@@ -570,6 +577,12 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             Command::InstallTailscale => {
                 let _ = roosync::tailscale::open_url(roosync::tailscale::tailscale_download_url());
                 send(&tx, Event::Message("The Tailscale download page is open. This window updates when Tailscale is ready.".into()));
+            }
+            Command::AllowFirewall => {
+                if let Ok(bin) = roosync::engine::engine_binary() {
+                    let _ = roosync::firewall::request_allow_rule(&bin);
+                }
+                send(&tx, Event::State(Box::new(build_state())));
             }
             Command::GenerateInvite => match roosync::pair::generate_invite() {
                 Ok(invite) => send(&tx, Event::InviteCopied(invite.url())),
@@ -1281,6 +1294,20 @@ impl RoosyncApp {
                             _ => Command::SignInTailscale,
                         });
                     }
+                }
+                ui.add_space(8.0);
+            });
+            ui.add_space(16.0);
+        }
+        if setup == "ready" && self.state.firewall_blocked {
+            card(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Allow RooSync through Windows Firewall so your other devices can reach this PC.").size(14.0));
+                ui.add_space(8.0);
+                let response = primary_button(ui, "Allow");
+                access_label(ui.ctx(), response.id, "Allow RooSync through Windows Firewall");
+                if response.clicked() {
+                    actions.push(Command::AllowFirewall);
                 }
                 ui.add_space(8.0);
             });

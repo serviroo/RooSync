@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod engine;
+pub mod firewall;
 pub mod invite;
 pub mod pair;
 pub mod policy;

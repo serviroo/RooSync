@@ -366,6 +366,32 @@ if (launchapp $ALPHA) {
 capture-state "after-loginitem"
 "lane-runner checkpoint-5"
 
+
+# ---------- lane: firewall banner, allow, rule ----------
+if (launchapp $ALPHA) {
+    drv click "Devices" | Out-Null
+    Start-Sleep 2
+    if (-not (drv wait_text "Allow RooSync through Windows Firewall" 15)) { fail "firewall" "banner never appeared with no rule in place" }
+    elseif (-not (drv click "Allow RooSync through Windows Firewall")) { fail "firewall" "could not click Allow" }
+    else {
+        $ruleUp = $false
+        $deadline = (Get-Date).AddSeconds(40)
+        while ((Get-Date) -lt $deadline) {
+            $hit = Get-NetFirewallRule -Direction Inbound -Action Allow -ErrorAction SilentlyContinue | ForEach-Object { $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue } | Where-Object { $_.Program -eq 'C:\lane\roosync-engine.exe' } | Select-Object -First 1
+            if ($hit) { $ruleUp = $true; break }
+            Start-Sleep 2
+        }
+        if (-not $ruleUp) { fail "firewall" "no inbound rule for the engine after Allow" }
+        else {
+            Start-Sleep 3
+            if (drv wait_text "Allow RooSync through Windows Firewall" 6) { fail "firewall" "banner still visible after the rule exists" }
+            else { green "firewall banner and allow" }
+        }
+    }
+} else { fail "firewall" "window never appeared" }
+capture-state "after-firewall"
+"lane-runner checkpoint-5b"
+
 # ---------- lane: agent restarts a killed engine ----------
 # like the linux lane: a dedicated home, the agent started explicitly,
 # then the engine is killed and must come back

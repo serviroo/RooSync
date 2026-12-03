@@ -35,6 +35,9 @@ scp "$EVIDENCE/payload-invoke.ps1" cs2-gen4:C:/lane/payload.ps1 >/dev/null 2>&1
 say "compiling the uia driver"
 ssh cs2-gen4 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\lane\compile-driver.ps1' 2>/dev/null | grep -q compiled || die "driver compile failed"
 
+say "removing any existing firewall rule so the lane starts clean"
+ssh cs2-gen4 'netsh advfirewall firewall delete rule name="RooSync"' >/dev/null 2>&1
+
 say "cleaning and triggering lanes"
 ssh cs2-gen4 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\lane\cleanup.ps1' >/dev/null 2>&1
 ssh cs2-gen4 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\lane\start-lanes.ps1' >/dev/null 2>&1
@@ -57,5 +60,6 @@ else
 	greens="$(echo "$out" | grep -c '^GREEN')"
 	fails="$(echo "$out" | grep -c '^FAIL')"
 fi
+ssh cs2-gen4 'netsh advfirewall firewall delete rule name="RooSync"' >/dev/null 2>&1
 say "lanes: $greens green, $fails failed; evidence in $EVIDENCE"
 [ "$fails" = 0 ] && [ "$greens" -gt 0 ]
