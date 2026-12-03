@@ -263,8 +263,8 @@ if (launchapp $ALPHA) {
     else {
         # speeds: gentle upload
         if (-not (drv clickprefix "Change upload speed")) { fail "settings" "upload combo missing" }
+        elseif (-not (drv wait_text "Gentle, 1 MB/s" 6)) { fail "settings" "upload popup never opened" }
         else {
-            Start-Sleep 1
             if (-not (drv click "Gentle, 1 MB/s")) { fail "settings" "could not pick Gentle" }
             else {
                 Start-Sleep 3
@@ -273,8 +273,8 @@ if (launchapp $ALPHA) {
                 else {
                     # custom download
                     if (-not (drv clickprefix "Change download speed")) { fail "settings" "download combo missing" }
+                    elseif (-not (drv wait_text "Custom..." 6)) { fail "settings" "download popup never opened" }
                     else {
-                        Start-Sleep 1
                         if (-not (drv click "Custom...")) { fail "settings" "no custom entry" }
                         elseif (-not (drv wait_text "Kilobytes" 8)) { fail "settings" "custom modal missing" }
                         elseif (-not (drv type "Custom speed in KB/s" "2048")) { fail "settings" "could not type custom speed" }
@@ -303,31 +303,36 @@ if (launchapp $ALPHA) {
                 if ($opts2.localAnnounceEnabled -eq $true) { green "lan restrict and restore" } else { fail "lan" "local announce did not restore" }
             }
         }
-        # schedule pause
+        # schedule pause: pick during set hours, then edit the window so now falls outside it
         if (-not (drv clickprefix "When to sync")) { fail "schedule" "no when-to-sync combo" }
+        elseif (-not (drv wait_text "During set hours" 6)) { fail "schedule" "schedule popup never opened" }
+        elseif (-not (drv click "During set hours")) { fail "schedule" "could not pick during set hours" }
         else {
-            Start-Sleep 1
-            if (-not (drv click "During set hours")) { fail "schedule" "could not pick during set hours" }
+            Start-Sleep 2
+            if (-not (drv click "Edit hours")) { fail "schedule" "could not open the hours modal" }
+            elseif (-not (drv wait_text "Until" 8)) { fail "schedule" "hours modal never appeared" }
             else {
-                Start-Sleep 3
-                # verify engine paused
-                $paused = $false
-                try {
-                    $st = rest $ALPHA $APORT "system/status"
-                    $sysconns = $true
-                } catch {}
-                # the product-level proof in linux was the folder pause state; check a folder paused flag
-                $folders = rest $ALPHA $APORT "config/folders"
-                $anyPaused = @($folders | Where-Object { $_.paused -eq $true }).Count -gt 0
-                if ($anyPaused) {
-                    green "schedule pause"
-                } else {
-                    # restore anytime and report
-                    drv clickprefix "When to sync" | Out-Null; Start-Sleep 1; drv click "Anytime" | Out-Null
-                    fail "schedule" "folders never paused during set hours"
+                $now = Get-Date
+                $startH = $now.AddHours(2); $endH = $now.AddHours(3)
+                if ($startH.Day -ne $now.Day) { $startH = $now.AddHours(-3); $endH = $now.AddHours(-2) }
+                $STARTHOUR = $startH.ToString("HH:mm"); $ENDHOUR = $endH.ToString("HH:mm")
+                if (-not (drv type "From, 24-hour, for example 23:00" $STARTHOUR)) { fail "schedule" "could not type the start hour" }
+                elseif (-not (drv type "Until" $ENDHOUR)) { fail "schedule" "could not type the end hour" }
+                elseif (-not (drv click "Save")) { fail "schedule" "could not save the hours" }
+                else {
+                    Start-Sleep 6
+                    $folders = rest $ALPHA $APORT "config/folders"
+                    $anyPaused = @($folders | Where-Object { $_.paused -eq $true }).Count -gt 0
+                    if ($anyPaused) {
+                        green "schedule pause"
+                    } else {
+                        fail "schedule" "folders never paused during set hours"
+                    }
+                    # restore anytime
+                    drv clickprefix "When to sync" | Out-Null
+                    if (drv wait_text "Anytime" 5) { drv click "Anytime" | Out-Null }
+                    Start-Sleep 2
                 }
-                # restore
-                drv clickprefix "When to sync" | Out-Null; Start-Sleep 1; drv click "Anytime" | Out-Null; Start-Sleep 2
             }
         }
     }
