@@ -39,18 +39,34 @@ class UiaDriver {
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk; public ushort scan; public uint flags; public uint time; public System.IntPtr extra; }
     const uint INPUT_KEYBOARD = 1, KEYEVENTF_UNICODE = 0x0004, KEYEVENTF_KEYUP = 0x0002;
 
+    [DllImport("user32.dll")] static extern short VkKeyScan(char ch);
+    static void KeyInput(ushort vk, ushort scan, uint flags) {
+        var input = new INPUT();
+        input.type = INPUT_KEYBOARD;
+        input.u.ki.vk = vk;
+        input.u.ki.scan = scan;
+        input.u.ki.flags = flags;
+        input.u.ki.time = 0;
+        input.u.ki.extra = System.IntPtr.Zero;
+        SendInput(1, new INPUT[]{input}, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
+    }
     static void TypeUnicode(string text) {
+        const ushort VK_SHIFT = 0x10;
         foreach (var ch in text) {
-            foreach (bool up in new bool[]{false, true}) {
-                var input = new INPUT();
-                input.type = INPUT_KEYBOARD;
-                input.u.ki.vk = 0;
-                input.u.ki.scan = ch;
-                input.u.ki.flags = KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0);
-                input.u.ki.time = 0;
-                input.u.ki.extra = System.IntPtr.Zero;
-                SendInput(1, new INPUT[]{input}, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
+            if (ch < 128) {
+                short scan = VkKeyScan(ch);
+                if (scan != -1) {
+                    ushort vk = (ushort)(scan & 0xff);
+                    bool shift = (scan >> 8 & 1) != 0;
+                    if (shift) KeyInput(VK_SHIFT, 0, 0);
+                    KeyInput(vk, 0, 0);
+                    KeyInput(vk, 0, KEYEVENTF_KEYUP);
+                    if (shift) KeyInput(VK_SHIFT, 0, KEYEVENTF_KEYUP);
+                    continue;
+                }
             }
+            KeyInput(0, ch, KEYEVENTF_UNICODE);
+            KeyInput(0, ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
         }
     }
 
@@ -256,6 +272,19 @@ class UiaDriver {
                     Console.WriteLine("nothing clickable named " + args[1]);
                     return 1;
                 }
+                case "getvalue": {
+                    var win = FindWindow(titlePart);
+                    if (win == null) { Console.WriteLine("no-window"); return 1; }
+                    var el = Find(win, args[1], false) ?? Find(win, args[1], true);
+                    if (el == null) { Console.WriteLine("nothing named " + args[1]); return 1; }
+                    object vp;
+                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) {
+                        Console.WriteLine("VALUE: " + ((ValuePattern)vp).Current.Value);
+                        return 0;
+                    }
+                    Console.WriteLine("no value pattern");
+                    return 1;
+                }
                 case "typeinput": {
                     var win = FindWindow(titlePart);
                     if (win == null) { Console.WriteLine("no-window"); return 1; }
@@ -272,6 +301,16 @@ class UiaDriver {
                             Thread.Sleep(300);
                         }
                     } catch { }
+                    try { el.SetFocus(); Thread.Sleep(300); } catch (System.Exception ex) { Console.WriteLine("setfocus err: " + ex.Message); }
+                    try {
+                        var focused = AutomationElement.FocusedElement;
+                        Console.WriteLine("focused now: " + (focused == null ? "none" : focused.Current.ControlType.ProgrammaticName + " '" + focused.Current.Name + "'"));
+                    } catch { }
+                    try {
+                        var fg = GetForegroundWindow();
+                        var appHwnd = new System.IntPtr(el.Current.NativeWindowHandle);
+                        Console.WriteLine("foreground hwnd: " + fg + " app hwnd: " + appHwnd + " same: " + (fg == appHwnd));
+                    } catch (System.Exception ex2) { Console.WriteLine("fg err: " + ex2.Message); }
                     TypeUnicode(args[2]);
                     Thread.Sleep(200);
                     return 0;
