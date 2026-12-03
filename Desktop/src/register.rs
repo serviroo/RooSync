@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
 fn config_home() -> Result<PathBuf, String> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
@@ -27,6 +28,7 @@ fn exe_path() -> Result<String, String> {
     Ok(exe.to_string_lossy().to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn systemd_reachable() -> bool {
     Command::new("systemctl")
         .args(["--user", "list-units"])
@@ -37,6 +39,7 @@ fn systemd_reachable() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
 fn unit_dir() -> Result<PathBuf, String> {
     Ok(config_home()?.join("systemd").join("user"))
 }
@@ -67,6 +70,7 @@ pub fn register_agent() -> Result<(), String> {
     std::fs::write(dir.join("roosync-agent.desktop"), content).map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
     let output = Command::new("systemctl").args(args).output().map_err(|e| e.to_string())?;
     if !output.status.success() {
