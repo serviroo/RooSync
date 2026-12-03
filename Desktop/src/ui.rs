@@ -1530,8 +1530,12 @@ impl RoosyncApp {
                     let combo = egui::ComboBox::from_id_salt("when-to-sync")
                         .selected_text(egui::RichText::new(&current).size(14.0))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut choice, 0, "Anytime");
-                            ui.selectable_value(&mut choice, 1, "During set hours");
+                            if ui.selectable_value(&mut choice, 0, "Anytime").clicked() {
+                                ui.close_menu();
+                            }
+                            if ui.selectable_value(&mut choice, 1, "During set hours").clicked() {
+                                ui.close_menu();
+                            }
                         });
                     access_label(ui.ctx(), combo.response.id, &format!("When to sync, currently {}", current));
                     access_combo(ui, &combo.response);
@@ -1600,10 +1604,12 @@ impl RoosyncApp {
                                 for (label, value) in [("No limit", 0i64), ("Gentle, 1 MB/s", 1024), ("Balanced, 5 MB/s", 5120)] {
                                     if ui.selectable_label(kbps == value, label).clicked() {
                                         pick = value;
+                                        ui.close_menu();
                                     }
                                 }
                                 if ui.selectable_label(false, "Custom...").clicked() {
                                     pick = -2;
+                                    ui.close_menu();
                                 }
                             });
                         access_label(ui.ctx(), combo.response.id, &format!("{}, currently {}", speed_label, current));
