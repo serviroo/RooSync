@@ -2,6 +2,7 @@
 # Every lane writes "GREEN <name>" or "FAIL <name>: <why>" lines.
 $ErrorActionPreference = "Continue"
 $script:failures = @()
+Remove-Item C:\lane\results.txt -ErrorAction SilentlyContinue
 function green($name) { "GREEN $name"; Add-Content C:\lane\results.txt "GREEN $name" }
 function fail($name, $why) { "FAIL ${name}: $why"; $script:failures += $name; Add-Content C:\lane\results.txt "FAIL ${name}: $why" }
 function drv {
