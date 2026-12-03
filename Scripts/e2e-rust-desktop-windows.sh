@@ -41,13 +41,21 @@ ssh cs2-gen4 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\lane\start-
 
 say "waiting for lanes"
 deadline=$(( $(date +%s) + 900 ))
+out=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
-	out="$(ssh cs2-gen4 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\lane\poll-bridge.ps1' 2>/dev/null | grep -vE '^\*\*|upgraded')"
-	echo "$out" | grep -q "==LANES-DONE==" && break
+	chunk="$(ssh cs2-gen4 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\lane\poll-bridge.ps1' 2>/dev/null | grep -vE '^\*\*|upgraded')"
+	out="$out$chunk"
+	echo "$chunk" | grep -q "==LANES-DONE==" && break
 	sleep 20
 done
-echo "$out" | tail -60 | tee "$EVIDENCE/lanes.txt"
-greens="$(echo "$out" | grep -c '^GREEN')"
-fails="$(echo "$out" | grep -c '^FAIL')"
+echo "$out" | tail -120 | tee "$EVIDENCE/lanes.txt"
+scp cs2-gen4:C:/lane/results.txt "$EVIDENCE/results.txt" >/dev/null 2>&1
+if [ -s "$EVIDENCE/results.txt" ]; then
+	greens="$(grep -c '^GREEN' "$EVIDENCE/results.txt")"
+	fails="$(grep -c '^FAIL' "$EVIDENCE/results.txt")"
+else
+	greens="$(echo "$out" | grep -c '^GREEN')"
+	fails="$(echo "$out" | grep -c '^FAIL')"
+fi
 say "lanes: $greens green, $fails failed; evidence in $EVIDENCE"
 [ "$fails" = 0 ] && [ "$greens" -gt 0 ]

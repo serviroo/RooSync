@@ -2,8 +2,8 @@
 # Every lane writes "GREEN <name>" or "FAIL <name>: <why>" lines.
 $ErrorActionPreference = "Continue"
 $script:failures = @()
-function green($name) { "GREEN $name" }
-function fail($name, $why) { "FAIL ${name}: $why"; $script:failures += $name }
+function green($name) { "GREEN $name"; Add-Content C:\lane\results.txt "GREEN $name" }
+function fail($name, $why) { "FAIL ${name}: $why"; $script:failures += $name; Add-Content C:\lane\results.txt "FAIL ${name}: $why" }
 function drv {
     param([Parameter(ValueFromRemainingArguments=$true)]$rest)
     $out = & C:\lane\uiadriver.exe @rest 2>&1 | Out-String
