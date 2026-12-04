@@ -1075,6 +1075,19 @@ cp "$APP_FOLDER/$DELETE_FIXTURE_NAME" "$DELETE_ORIGINAL_SNAPSHOT"
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The Delete fixture original differs between peers before resolution."
 set_folder_paused "$PEER_REST" "$PEER_API_KEY" true
 
+DECOY_DIR_NAME="notes.sync-conflict-20260101-120000-ABCDEFG"
+DECOY_GARBAGE_NAME="notes.sync-conflict-garbage.md"
+DECOY_PLANS_NAME="notes.sync-conflict-20260101-120000-plans.md"
+DECOY_LINK_NAME="linked.sync-conflict-20260101-120000-ABCDEFG.md"
+DECOY_SENTINEL_CONTENT="keep directory contents"
+DECOY_GARBAGE_CONTENT="malformed garbage decoy contents"
+DECOY_PLANS_CONTENT="malformed plans decoy contents"
+mkdir -p "$APP_FOLDER/$DECOY_DIR_NAME"
+printf '%s\n' "$DECOY_SENTINEL_CONTENT" > "$APP_FOLDER/$DECOY_DIR_NAME/inner.md"
+printf '%s\n' "$DECOY_GARBAGE_CONTENT" > "$APP_FOLDER/$DECOY_GARBAGE_NAME"
+printf '%s\n' "$DECOY_PLANS_CONTENT" > "$APP_FOLDER/$DECOY_PLANS_NAME"
+ln -s "$DECOY_DIR_NAME/inner.md" "$APP_FOLDER/$DECOY_LINK_NAME"
+
 UNNAMED_FOLDER_PATH="$APP_DATA/Documents/Vaults/Unnamed E2E Folder"
 mkdir -p "$UNNAMED_FOLDER_PATH"
 add_folder_config "$APP_REST" "$APP_API_KEY" roosync-e2e-unnamed-folder "" "$UNNAMED_FOLDER_PATH" ""
@@ -1282,6 +1295,12 @@ DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Delete
 [[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] || fail "A Delete fixture conflict reappeared on one or both peers."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the Docker peer."
+
+[[ -d "$APP_FOLDER/$DECOY_DIR_NAME" ]] || fail "The Delete action removed the conflict-named directory."
+grep -Fxq "$DECOY_SENTINEL_CONTENT" "$APP_FOLDER/$DECOY_DIR_NAME/inner.md" || fail "The Delete action altered the directory sentinel contents."
+grep -Fxq "$DECOY_GARBAGE_CONTENT" "$APP_FOLDER/$DECOY_GARBAGE_NAME" || fail "The Delete action altered the malformed garbage decoy."
+grep -Fxq "$DECOY_PLANS_CONTENT" "$APP_FOLDER/$DECOY_PLANS_NAME" || fail "The Delete action altered the malformed plans decoy."
+[[ -L "$APP_FOLDER/$DECOY_LINK_NAME" && "$(readlink "$APP_FOLDER/$DECOY_LINK_NAME")" == "$DECOY_DIR_NAME/inner.md" ]] || fail "The Delete action removed or altered the valid-looking conflict symlink."
 
 run_pending_folder_collision_test
 

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Combine
 import Network
 import Security
@@ -458,22 +459,26 @@ final class SyncStore: ObservableObject {
     }
 
     func conflicts(in folder: SyncthingFolder) -> [ConflictFile] {
-        guard let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: folder.path), includingPropertiesForKeys: nil) else {
+        let root = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
             return []
         }
         return enumerator.compactMap { $0 as? URL }
-            .filter { $0.lastPathComponent.contains(".sync-conflict-") }
+            .filter { conflictParts(at: $0, in: root) != nil }
             .map(ConflictFile.init(url:))
             .sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
     }
 
     func resolve(_ conflict: ConflictFile, keep: Bool, folderID: String) async throws {
         let fileManager = FileManager.default
+        guard let folder = folders.first(where: { $0.id.utf8.elementsEqual(folderID.utf8) }) else {
+            throw SyncStoreError.invalidConflictName
+        }
+        let root = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL
+        guard let (originalName, extensionSuffix) = conflictParts(at: conflict.url, in: root) else {
+            throw SyncStoreError.invalidConflictName
+        }
         if keep {
-            let name = conflict.url.lastPathComponent
-            guard let (originalName, extensionSuffix) = conflictNameParts(name) else {
-                throw SyncStoreError.invalidConflictName
-            }
             let parent = conflict.url.deletingLastPathComponent()
             var candidate = parent.appendingPathComponent("\(originalName) (conflict copy)\(extensionSuffix)")
             var suffix = 2
@@ -483,9 +488,24 @@ final class SyncStore: ObservableObject {
             }
             try fileManager.moveItem(at: conflict.url, to: candidate)
         } else {
-            try fileManager.removeItem(at: conflict.url)
+            guard Darwin.unlink(conflict.url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
         try await api.scan(folderID)
+    }
+
+    private func conflictParts(at url: URL, in root: URL) -> (String, String)? {
+        guard let parts = conflictNameParts(url.lastPathComponent) else { return nil }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        guard resolved.pathComponents.starts(with: root.pathComponents),
+              resolved.pathComponents.count > root.pathComponents.count,
+              let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true,
+              values.isSymbolicLink != true else {
+            return nil
+        }
+        return parts
     }
 
     private func conflictNameParts(_ name: String) -> (String, String)? {
@@ -493,7 +513,7 @@ final class SyncStore: ObservableObject {
         let suffix = String(name[marker.upperBound...])
         let extensionStart = suffix.firstIndex(of: ".")
         let metadata = extensionStart.map { String(suffix[..<$0]) } ?? suffix
-        guard metadata.range(of: #"^\d{8}-\d{6}(?:-.+)?$"#, options: .regularExpression) != nil else {
+        guard metadata.range(of: #"^[0-9]{8}-[0-9]{6}(?:-[A-Z2-7]{7})?\z"#, options: .regularExpression) != nil else {
             return nil
         }
         let fileExtension = extensionStart.map { String(suffix[$0...]) } ?? ""

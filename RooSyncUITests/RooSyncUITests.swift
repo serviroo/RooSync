@@ -769,6 +769,14 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("The distinct Delete conflict fixture did not appear.")
             return
         }
+        for decoy in [
+            "notes.sync-conflict-20260101-120000-ABCDEFG",
+            "notes.sync-conflict-garbage.md",
+            "notes.sync-conflict-20260101-120000-plans.md",
+            "linked.sync-conflict-20260101-120000-ABCDEFG.md",
+        ] {
+            XCTAssertFalse(app.staticTexts[decoy].exists, "Conflict list must not offer \(decoy)")
+        }
         let deleteButtons = app.buttons.matching(NSPredicate(format: "label == %@", "Delete"))
         guard deleteButtons.count == 1 else {
             XCTFail("Expected one Delete action for the isolated conflict fixture.")
