@@ -906,6 +906,8 @@ LEGACY_MARKDOWN_CONTENT="Legacy timestamp-only conflict copy"
 LEGACY_EXTENSIONLESS_CONTENT="Legacy extensionless timestamp-only conflict copy"
 printf '%s\n' "$LEGACY_MARKDOWN_CONTENT" > "$APP_FOLDER/Legacy note.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.md"
 printf '%s\n' "$LEGACY_EXTENSIONLESS_CONTENT" > "$APP_FOLDER/Legacy extensionless.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP"
+COMBINING_SUFFIX="$(printf '.\314\201txt')"
+printf '%s\n' 'combined extension' > "$APP_FOLDER/Unicode.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP-ABCDEFG$COMBINING_SUFFIX"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
 APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
@@ -987,6 +989,7 @@ grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Conflicted note (conf
 grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Extensionless conflict (conflict copy)" || fail "The kept extensionless conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_MARKDOWN_CONTENT" "$APP_FOLDER/Legacy note (conflict copy).md" || fail "The kept legacy Markdown conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_EXTENSIONLESS_CONTENT" "$APP_FOLDER/Legacy extensionless (conflict copy)" || fail "The kept legacy extensionless conflict copy has unexpected contents."
+grep -Fxq 'combined extension' "$APP_FOLDER/Unicode (conflict copy)$COMBINING_SUFFIX" || fail "The kept combining-extension conflict copy has unexpected contents."
 if find "$APP_FOLDER" -type f -name '*sync-conflict-*' -print -quit | grep -q .; then
 	fail "A conflict file remained after choosing Keep copy."
 fi
@@ -1087,6 +1090,16 @@ printf '%s\n' "$DECOY_SENTINEL_CONTENT" > "$APP_FOLDER/$DECOY_DIR_NAME/inner.md"
 printf '%s\n' "$DECOY_GARBAGE_CONTENT" > "$APP_FOLDER/$DECOY_GARBAGE_NAME"
 printf '%s\n' "$DECOY_PLANS_CONTENT" > "$APP_FOLDER/$DECOY_PLANS_NAME"
 ln -s "$DECOY_DIR_NAME/inner.md" "$APP_FOLDER/$DECOY_LINK_NAME"
+DECOY_PARSER_NAMES=(
+	'.syncthing.note.sync-conflict-20260101-120000-ABCDEFG.md'
+	'~syncthing~note.sync-conflict-20260101-120000-ABCDEFG.md'
+	'note.sync-conflict-20260101-120000-ABCDEFG.md.bak'
+	'note.sync-conflict-old.sync-conflict-20260101-120000-ABCDEFG.md'
+	'note.sync-conflict-20260230-256199-ABCDEFG.md'
+)
+for decoy_name in "${DECOY_PARSER_NAMES[@]}"; do
+	printf '%s\n' 'not a conflict' > "$APP_FOLDER/$decoy_name"
+done
 
 UNNAMED_FOLDER_PATH="$APP_DATA/Documents/Vaults/Unnamed E2E Folder"
 mkdir -p "$UNNAMED_FOLDER_PATH"
@@ -1301,6 +1314,9 @@ grep -Fxq "$DECOY_SENTINEL_CONTENT" "$APP_FOLDER/$DECOY_DIR_NAME/inner.md" || fa
 grep -Fxq "$DECOY_GARBAGE_CONTENT" "$APP_FOLDER/$DECOY_GARBAGE_NAME" || fail "The Delete action altered the malformed garbage decoy."
 grep -Fxq "$DECOY_PLANS_CONTENT" "$APP_FOLDER/$DECOY_PLANS_NAME" || fail "The Delete action altered the malformed plans decoy."
 [[ -L "$APP_FOLDER/$DECOY_LINK_NAME" && "$(readlink "$APP_FOLDER/$DECOY_LINK_NAME")" == "$DECOY_DIR_NAME/inner.md" ]] || fail "The Delete action removed or altered the valid-looking conflict symlink."
+for decoy_name in "${DECOY_PARSER_NAMES[@]}"; do
+	grep -Fxq 'not a conflict' "$APP_FOLDER/$decoy_name" || fail "The Delete action altered parser decoy $decoy_name."
+done
 
 run_pending_folder_collision_test
 

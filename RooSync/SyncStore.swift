@@ -508,16 +508,28 @@ final class SyncStore: ObservableObject {
         return parts
     }
 
+    private static let conflictPattern = try! NSRegularExpression(pattern: #"\A(.*?)\.sync-conflict-([0-9]{8}-[0-9]{6})(?:-(?:[A-Z2-7]{7})?)?(\.[^.]*)?\z"#, options: [.dotMatchesLineSeparators])
+    private static let conflictTimestamp: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.calendar = Calendar(identifier: .gregorian)
+        format.timeZone = TimeZone(secondsFromGMT: 0)
+        format.dateFormat = "yyyyMMdd-HHmmss"
+        format.isLenient = false
+        return format
+    }()
+
     private func conflictNameParts(_ name: String) -> (String, String)? {
-        guard let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
-        let suffix = String(name[marker.upperBound...])
-        let extensionStart = suffix.firstIndex(of: ".")
-        let metadata = extensionStart.map { String(suffix[..<$0]) } ?? suffix
-        guard metadata.range(of: #"^[0-9]{8}-[0-9]{6}(?:-[A-Z2-7]{7})?\z"#, options: .regularExpression) != nil else {
-            return nil
-        }
-        let fileExtension = extensionStart.map { String(suffix[$0...]) } ?? ""
-        return (String(name[..<marker.lowerBound]), fileExtension)
+        guard !name.hasPrefix(".syncthing."), !name.hasPrefix("~syncthing~"), name.contains(".sync-conflict-") else { return nil }
+        let raw = name as NSString
+        guard let match = Self.conflictPattern.firstMatch(in: name, range: NSRange(location: 0, length: raw.length)) else { return nil }
+        let prefix = raw.substring(with: match.range(at: 1))
+        guard !prefix.contains(".sync-conflict-") else { return nil }
+        let stamp = raw.substring(with: match.range(at: 2))
+        guard let date = Self.conflictTimestamp.date(from: stamp), Self.conflictTimestamp.string(from: date) == stamp else { return nil }
+        let extensionRange = match.range(at: 3)
+        guard !prefix.isEmpty || extensionRange.location != NSNotFound else { return nil }
+        return (prefix, extensionRange.location == NSNotFound ? "" : raw.substring(with: extensionRange))
     }
 
     func logs() async throws -> String {

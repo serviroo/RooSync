@@ -733,7 +733,7 @@ final class RooSyncUITests: XCTestCase {
         guard conflicts.isHittable else { return }
         conflicts.tap()
 
-        for _ in 0..<4 {
+        for _ in 0..<5 {
             let keepCopy = app.buttons["Keep copy"].firstMatch
             XCTAssertTrue(keepCopy.waitForExistence(timeout: 30))
             keepCopy.tap()
@@ -774,6 +774,11 @@ final class RooSyncUITests: XCTestCase {
             "notes.sync-conflict-garbage.md",
             "notes.sync-conflict-20260101-120000-plans.md",
             "linked.sync-conflict-20260101-120000-ABCDEFG.md",
+            ".syncthing.note.sync-conflict-20260101-120000-ABCDEFG.md",
+            "~syncthing~note.sync-conflict-20260101-120000-ABCDEFG.md",
+            "note.sync-conflict-20260101-120000-ABCDEFG.md.bak",
+            "note.sync-conflict-old.sync-conflict-20260101-120000-ABCDEFG.md",
+            "note.sync-conflict-20260230-256199-ABCDEFG.md",
         ] {
             XCTAssertFalse(app.staticTexts[decoy].exists, "Conflict list must not offer \(decoy)")
         }
