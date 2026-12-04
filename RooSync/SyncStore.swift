@@ -520,11 +520,15 @@ final class SyncStore: ObservableObject {
     }()
 
     private func conflictNameParts(_ name: String) -> (String, String)? {
-        guard !name.hasPrefix(".syncthing."), !name.hasPrefix("~syncthing~"), name.contains(".sync-conflict-") else { return nil }
+        let bytes = name.utf8
+        guard !bytes.starts(with: ".syncthing.".utf8), !bytes.starts(with: "~syncthing~".utf8) else { return nil }
         let raw = name as NSString
-        guard let match = Self.conflictPattern.firstMatch(in: name, range: NSRange(location: 0, length: raw.length)) else { return nil }
+        let marker = ".sync-conflict-"
+        let first = raw.range(of: marker, options: .literal)
+        guard first.location != NSNotFound,
+              first == raw.range(of: marker, options: [.literal, .backwards]),
+              let match = Self.conflictPattern.firstMatch(in: name, range: NSRange(location: 0, length: raw.length)) else { return nil }
         let prefix = raw.substring(with: match.range(at: 1))
-        guard !prefix.contains(".sync-conflict-") else { return nil }
         let stamp = raw.substring(with: match.range(at: 2))
         guard let date = Self.conflictTimestamp.date(from: stamp), Self.conflictTimestamp.string(from: date) == stamp else { return nil }
         let extensionRange = match.range(at: 3)

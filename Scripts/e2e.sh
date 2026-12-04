@@ -1096,6 +1096,9 @@ DECOY_PARSER_NAMES=(
 	'note.sync-conflict-20260101-120000-ABCDEFG.md.bak'
 	'note.sync-conflict-old.sync-conflict-20260101-120000-ABCDEFG.md'
 	'note.sync-conflict-20260230-256199-ABCDEFG.md'
+	".syncthing.$(printf '\314\201')note.sync-conflict-20260101-120000-ABCDEFG.md"
+	"~syncthing~$(printf '\314\201')note.sync-conflict-20260101-120000-ABCDEFG.md"
+	'note.sync-conflict-20260101-120000-ABCDEFG.sync-conflict-old'
 )
 for decoy_name in "${DECOY_PARSER_NAMES[@]}"; do
 	printf '%s\n' 'not a conflict' > "$APP_FOLDER/$decoy_name"

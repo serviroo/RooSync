@@ -779,6 +779,9 @@ final class RooSyncUITests: XCTestCase {
             "note.sync-conflict-20260101-120000-ABCDEFG.md.bak",
             "note.sync-conflict-old.sync-conflict-20260101-120000-ABCDEFG.md",
             "note.sync-conflict-20260230-256199-ABCDEFG.md",
+            ".syncthing.\u{301}note.sync-conflict-20260101-120000-ABCDEFG.md",
+            "~syncthing~\u{301}note.sync-conflict-20260101-120000-ABCDEFG.md",
+            "note.sync-conflict-20260101-120000-ABCDEFG.sync-conflict-old",
         ] {
             XCTAssertFalse(app.staticTexts[decoy].exists, "Conflict list must not offer \(decoy)")
         }
