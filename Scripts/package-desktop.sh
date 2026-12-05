@@ -210,11 +210,11 @@ if [[ "$(uname -s)" == Darwin ]]; then
 		osacompile -o "$applet" <<'APPLESCRIPT'
 on run
 	set helper to POSIX path of (path to resource "roosync")
-	do shell script quoted form of helper
+	do shell script quoted form of helper & " </dev/null >/dev/null 2>&1 &"
 end run
 on open location inviteURL
 	set helper to POSIX path of (path to resource "roosync")
-	do shell script quoted form of helper & " open " & quoted form of inviteURL
+	do shell script quoted form of helper & " open " & quoted form of inviteURL & " </dev/null >/dev/null 2>&1 &"
 end open location
 APPLESCRIPT
 		cp "$helper" "$applet/Contents/Resources/roosync"

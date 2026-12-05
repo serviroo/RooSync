@@ -28,25 +28,33 @@ pub struct TailscalePeer {
     pub host_name: String,
     #[serde(rename = "DNSName", default)]
     pub dns_name: String,
-    #[serde(rename = "TailscaleIPs", default)]
+    #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_default")]
     pub tailscale_ips: Vec<String>,
     #[serde(rename = "Online", default)]
     pub online: bool,
+}
+
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct TailscaleStatus {
     #[serde(rename = "BackendState", default)]
     pub backend_state: String,
-    #[serde(rename = "Self", default)]
+    #[serde(rename = "Self", default, deserialize_with = "null_default")]
     pub self_info: TailscaleSelf,
-    #[serde(rename = "Peer", default)]
+    #[serde(rename = "Peer", default, deserialize_with = "null_default")]
     pub peers: std::collections::HashMap<String, TailscalePeer>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct TailscaleSelf {
-    #[serde(rename = "TailscaleIPs", default)]
+    #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_default")]
     pub tailscale_ips: Vec<String>,
 }
 

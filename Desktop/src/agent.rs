@@ -33,7 +33,7 @@ pub fn agent_loop() -> Result<(), String> {
                         .parent()
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    match crate::engine::start_engine_with_cmd(&home) {
+                    match crate::engine::spawn_engine(&home, crate::engine::Supervisor::RooSync) {
                         Err(e) => crate::engine::log_line(&format!("roosync agent: {}", e)),
                         Ok(started) => engine = Some(started),
                     }

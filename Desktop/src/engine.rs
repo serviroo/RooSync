@@ -4,6 +4,17 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub fn state_dir() -> Result<String, String> {
+    if let Ok(explicit) = std::env::var("ROOSYNC_STATE_DIR") {
+        if explicit.is_empty() {
+            return Err("ROOSYNC_STATE_DIR is set but empty".into());
+        }
+        let path = Path::new(&explicit);
+        if !path.is_absolute() {
+            return Err(format!("ROOSYNC_STATE_DIR must be an absolute path, got {}", explicit));
+        }
+        std::fs::create_dir_all(path).map_err(|e| format!("could not create the RooSync state directory: {}", e))?;
+        return Ok(explicit);
+    }
     let base = dirs::config_dir().ok_or("could not find the user config directory")?;
     let dir = base.join("RooSync");
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create the RooSync state directory: {}", e))?;
@@ -105,7 +116,11 @@ pub fn process_matches(pid: u32, binary: &str) -> bool {
             return false;
         }
         let path = String::from_utf16_lossy(&buffer[..size as usize]);
-        path.eq_ignore_ascii_case(binary)
+        let expected = Path::new(binary)
+            .canonicalize()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| binary.to_string());
+        crate::firewall::plain_path(&path).eq_ignore_ascii_case(&crate::firewall::plain_path(&expected))
     }
 }
 
@@ -130,8 +145,13 @@ pub fn engine_running() -> bool {
     process_matches(pid, &binary)
 }
 
+pub(crate) enum Supervisor {
+    RooSync,
+    Syncthing,
+}
+
 pub fn start_engine(home: &str) -> Result<u32, String> {
-    let mut child = start_engine_with_cmd(home)?;
+    let mut child = spawn_engine(home, Supervisor::Syncthing)?;
     let pid = child.id();
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -139,7 +159,7 @@ pub fn start_engine(home: &str) -> Result<u32, String> {
     Ok(pid)
 }
 
-pub fn start_engine_with_cmd(home: &str) -> Result<Child, String> {
+pub(crate) fn spawn_engine(home: &str, supervisor: Supervisor) -> Result<Child, String> {
     let binary = engine_binary()?;
     let dir = state_dir()?;
     let log_path = format!("{}/engine.log", dir);
@@ -149,7 +169,11 @@ pub fn start_engine_with_cmd(home: &str) -> Result<Child, String> {
         .open(&log_path)
         .map_err(|e| e.to_string())?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
-    let child = Command::new(&binary)
+    let mut command = Command::new(&binary);
+    if matches!(supervisor, Supervisor::RooSync) {
+        command.env("STMONITORED", "yes");
+    }
+    let child = command
         .args(["serve", "--home", home, "--no-browser"])
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))

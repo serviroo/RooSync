@@ -242,26 +242,24 @@ signs it in, or enrolls a node for you, and approving an invite is not a
 connection by itself: the other device still approves yours in Syncthing and
 folders are shared explicitly.
 
-- **Linux**: unpack the tarball anywhere and run `roosync`. The native
-  dialogs use [zenity](https://helpmanual.io/packages/zenity/) (`apt`/`dnf`/
-  `pacman` package `zenity`); if it is missing the companion says so. Choose
-  **Open roosync:// links with this app** in its menu to create the per-user
+- **Linux**: unpack the tarball anywhere and run `roosync`. In Settings,
+  under **This computer**, the **Invite links** row creates the per-user
   `.desktop` handler. If another app already owns `x-scheme-handler/roosync`
-  the companion refuses and leaves the existing default alone.
+  the app refuses and leaves the existing default alone.
 - **macOS**: unzip `roosync-darwin-<arch>.zip` and drag **RooSync
   Pair.app** into Applications, then open it once. The app is ad-hoc signed
   and not notarized, so Gatekeeper treats it as an unidentified developer app;
   the bundle is exactly what `Scripts/package-desktop.sh` produces on a Mac,
-  and you can build it from source yourself. Menu option **Open roosync:// links
-  with this app** asks LaunchServices to register the app; it never overwrites
-  another handler you chose. Normal launches open the device roster; incoming
+  and you can build it from source yourself. In Settings, under **This
+  computer**, the **Invite links** row asks LaunchServices to register the
+  app; it never overwrites another handler you chose. Normal launches open the device roster; incoming
   `roosync://` links go straight to the invite review dialog.
 - **Windows**: unpack the zip anywhere and run `roosync.exe`. The builds
   are unsigned, so SmartScreen may warn about an unrecognized app; the binary
-  is exactly what `Scripts/package-desktop.sh` produces, and building from
-  source yourself takes one `go build` in `Desktop/` if you prefer. The menu
-  registration writes only the per-user HKCU class entry and refuses to
-  replace a different existing handler.
+  is exactly what `Scripts/package-desktop.sh` produces. In Settings, under
+  **This computer**, the **Invite links** row writes only the per-user HKCU
+  class entry and refuses to replace a different existing handler or a
+  handler you chose yourself.
 
 Some messengers do not turn custom schemes into clickable links. In that case
 copy the whole `roosync://pair/v1?...` text, open the companion, choose **Open

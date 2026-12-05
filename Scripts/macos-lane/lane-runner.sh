@@ -1,225 +1,261 @@
 #!/bin/bash
-# RooSync macOS lane runner: executes inside the disposable tart VM.
-# Drives the real .app through the AX tree. Disposable homes and ports only.
-set -u
-LANE=/tmp/lane
-APP=/tmp/roosync-app/RooSync\ Pair.app/Contents/Resources/roosync
-ENGINE=/tmp/roosync-app/RooSync\ Pair.app/Contents/Resources/roosync-engine
-AXD="osascript /tmp/axdriver.applescript"
-ALPHA=$LANE/alpha
-BETA=$LANE/beta
-APORT=18511
-BPORT=18512
-failures=""
+set -euo pipefail
 
-green() { echo "GREEN $1"; }
-fail() { echo "FAIL $1: $2"; failures="$failures $1"; }
+SRC="${1:?usage: lane-runner.sh /path/to/RooSync Pair.app}"
+[ -d "$SRC" ] || { echo "no such bundle: $SRC" >&2; exit 2; }
+[ "$(uname -s)" = "Darwin" ] || { echo "not macOS" >&2; exit 2; }
+[ "$(sysctl -n kern.hv_vmm_present 2>/dev/null)" = "1" ] || { echo "refusing to run outside a virtual machine" >&2; exit 2; }
+UID_NUM="$(id -u)"
+! launchctl print "gui/$UID_NUM/com.roosync.agent" >/dev/null 2>&1 || { echo "com.roosync.agent already loaded; refusing" >&2; exit 2; }
+[ ! -e "$HOME/Library/LaunchAgents/com.roosync.agent.plist" ] || { echo "sign-in plist already exists; refusing" >&2; exit 2; }
+[ -z "$(launchctl getenv STHOMEDIR 2>/dev/null)" ] || { echo "GUI-domain STHOMEDIR already set; refusing" >&2; exit 2; }
+[ -z "$(launchctl getenv ROOSYNC_STATE_DIR 2>/dev/null)" ] || { echo "GUI-domain ROOSYNC_STATE_DIR already set; refusing" >&2; exit 2; }
 
-apikey() { python3 -c "import re,sys; print(re.search(r'<apikey>([^<]+)', open('$1/config.xml').read()).group(1))" 2>/dev/null; }
-rest() { # home port path [method] [body]
-	local key; key=$(apikey "$1")
-	curl -sf -X "${4:-GET}" -H "X-API-Key: $key" ${5:+-d "$5"} "http://127.0.0.1:$2/rest/$3" 2>/dev/null
+WORK="$(mktemp -d /tmp/roosync-lane.XXXXXX)"
+mkdir -p "$HOME/Applications"
+INSTALL="$(mktemp -d "$HOME/Applications/RooSyncLane.XXXXXX")"
+ditto "$SRC" "$INSTALL/RooSync Pair.app"
+BUNDLE="$INSTALL/RooSync Pair.app"
+HELPER="$BUNDLE/Contents/Resources/roosync"
+ENGINE="$BUNDLE/Contents/Resources/roosync-engine"
+[ -x "$HELPER" ] && [ -x "$ENGINE" ] || { echo "bundle missing binaries" >&2; exit 2; }
+HELPER_CANON="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$HELPER")"
+ENGINE_CANON="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ENGINE")"
+BUNDLE_CANON="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BUNDLE")"
+APPLET_CANON="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BUNDLE/Contents/MacOS/applet" 2>/dev/null || printf %s "$BUNDLE/Contents/MacOS/applet")"
+ALPHA="$WORK/alpha"; BETA="$WORK/beta"
+APORT=18511; BPORT=18512; FPORT=18513; AGPORT=18514
+GUIENV_SET=""
+
+cleanup() {
+	set +e
+	if launchctl print "gui/$UID_NUM/com.roosync.agent" 2>/dev/null | grep -qF "$HELPER"; then
+		launchctl bootout "gui/$UID_NUM/com.roosync.agent" 2>/dev/null
+	fi
+	if [ -e "$HOME/Library/LaunchAgents/com.roosync.agent.plist" ]; then
+		if grep -qF "$HELPER" "$HOME/Library/LaunchAgents/com.roosync.agent.plist" 2>/dev/null; then
+			launchctl bootout "gui/$UID_NUM/com.roosync.agent" 2>/dev/null
+			rm -f "$HOME/Library/LaunchAgents/com.roosync.agent.plist"
+		fi
+	fi
+	if [ -n "$GUIENV_SET" ]; then
+		launchctl unsetenv STHOMEDIR 2>/dev/null
+		launchctl unsetenv ROOSYNC_STATE_DIR 2>/dev/null
+	fi
+	for spec in "$ALPHA:$APORT" "$BETA:$BPORT" "$WORK/fresh:$FPORT" "$WORK/aghome:$AGPORT" "$WORK/svchome:18515"; do
+		home="${spec%%:*}"; port="${spec##*:}"
+		key="$(apikey "$home" 2>/dev/null)"
+		[ -n "$key" ] && curl -sf -X POST -H "X-API-Key: $key" --max-time 4 "http://127.0.0.1:$port/rest/system/shutdown" >/dev/null 2>&1
+	done
+	for pid in $(pgrep -f "$INSTALL" 2>/dev/null); do
+		exe="$(ps -p "$pid" -o comm= 2>/dev/null)"
+		case "$exe" in "$HELPER_CANON"|"$ENGINE_CANON"|"$BUNDLE/Contents/MacOS/applet") kill "$pid" 2>/dev/null ;; esac
+	done
+	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$BUNDLE" >/dev/null 2>&1
+	sleep 1
+	rm -rf -- "$INSTALL" "$WORK"
 }
-waitgui() {
-	local i
-	for i in $(seq 1 30); do
-		rest "$1" "$2" system/status >/dev/null 2>&1 && return 0
-		sleep 1
+trap cleanup EXIT
+
+await() { local end=$((SECONDS+20)); until "$@"; do ((SECONDS < end)) || return 1; sleep .25; done; }
+apikey() { python3 -c 'import re,sys; print(re.search(r"<apikey>([^<]+)", open(sys.argv[1]).read()).group(1))' "$1/config.xml" 2>/dev/null; }
+rest() {
+	local key; key="$(apikey "$1")"
+	[ -n "$key" ] || return 1
+	curl -sf -X "${4:-GET}" -H "X-API-Key: $key" --max-time 6 ${5:+-d "$5"} "http://127.0.0.1:$2/rest/$3" 2>/dev/null
+}
+waitrest() {
+	local end=$((SECONDS+15)) home="$1" port="$2" path="$3" py="$4" id="${5:-}"
+	until rest "$home" "$port" "$path" 2>/dev/null | python3 -c "$py" ${id:+"$id"} 2>/dev/null; do
+		((SECONDS < end)) || return 1
+		sleep .5
+	done
+}
+checkrest() {
+	rest "$1" "$2" "$3" | python3 -c "$4" ${5:+"$5"}
+}
+PEERIN='import json,sys; assert any(d.get("deviceID")==sys.argv[1] for d in json.load(sys.stdin))'
+PEEROUT='import json,sys; assert not any(d.get("deviceID")==sys.argv[1] for d in json.load(sys.stdin))'
+MEMBERIN='import json,sys; assert any(d.get("deviceID")==sys.argv[1] for d in json.load(sys.stdin).get("devices",[]))'
+MEMBEROUT='import json,sys; assert not any(d.get("deviceID")==sys.argv[1] for d in json.load(sys.stdin).get("devices",[]))'
+gen_home() {
+	mkdir -p "$1"
+	STNODEFAULTFOLDER=1 STNORESTART=1 "$ENGINE" generate --home="$1" >/dev/null 2>&1
+	python3 - "$1/config.xml" "$2" "$3" <<'XEOF'
+import sys, re
+path, port, listen = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(path).read()
+def fix_gui(m):
+	return re.sub(r'<address>[^<]+</address>', '<address>127.0.0.1:%s</address>' % port, m.group(0), count=1)
+s = re.sub(r'<gui[^>]*>.*?</gui>', fix_gui, s, count=1, flags=re.S)
+for key in ("relaysEnabled", "natEnabled", "globalAnnounceEnabled", "localAnnounceEnabled"):
+	s = s.replace("<%s>true</%s>" % (key, key), "<%s>false</%s>" % (key, key))
+s = re.sub(r'<listenAddress>[^<]*</listenAddress>', '<listenAddress>tcp://127.0.0.1:%s</listenAddress>' % listen, s)
+open(path, 'w').write(s)
+XEOF
+}
+
+AXD="$WORK/axdriver"
+swiftc -O -o "$AXD" "$(dirname "$0")/axdriver.swift"
+ax() { local pid="$1"; shift; "$AXD" "$pid" "$@" 2>/dev/null; }
+
+own_ui_pid() {
+	local pid exe
+	for pid in $(pgrep -f "Resources/roosync" 2>/dev/null); do
+		exe="$(ps -p "$pid" -o comm= 2>/dev/null)"
+		if [ "$exe" = "$HELPER_CANON" ]; then echo "$pid"; return 0; fi
 	done
 	return 1
 }
-stopapp() {
-	pkill -x roosync 2>/dev/null
-	rm -f /tmp/lane/app.pid
-	local i
-	for i in $(seq 1 16); do
-		pgrep -x roosync >/dev/null 2>&1 || break
-		sleep 0.5
+review_pid() {
+	local pid exe cmd
+	for pid in $(pgrep -f "roosync open" 2>/dev/null); do
+		exe="$(ps -p "$pid" -o comm= 2>/dev/null)"
+		cmd="$(ps -p "$pid" -ww -o command= 2>/dev/null)"
+		if [ "$exe" = "$HELPER_CANON" ] && [ "$cmd" = "$HELPER open $1" ]; then echo "$pid"; return 0; fi
 	done
-}
-launchapp() {
-	stopapp
-	STHOMEDIR="$1" nohup "$APP" >/tmp/lane/app.log 2>&1 &
-	sleep 4
-	[ "$($AXD wait_window 15 2>/dev/null)" = "window" ]
+	return 1
 }
 
-echo "lane-runner starting"
-rm -rf "$LANE"
-mkdir -p "$LANE"
-cp /tmp/axdriver.applescript /tmp/lane/ 2>/dev/null
-
-# ---------- fixture ----------
-for h in "$ALPHA" "$BETA"; do
-	mkdir -p "$h"
-	"$ENGINE" generate --home="$h" >/dev/null 2>&1
-done
-python3 - "$ALPHA/config.xml" $APORT 22101 "$BETA/config.xml" $BPORT 22100 <<'XEOF'
-import sys, re
-def pin(path, port, listen):
-    s = open(path).read()
-    def fix_gui(m):
-        return re.sub(r'<address>[^<]+</address>', '<address>127.0.0.1:%s</address>' % port, m.group(0), count=1)
-    s = re.sub(r'<gui[^>]*>.*?</gui>', fix_gui, s, count=1, flags=re.S)
-    s = s.replace('<relaysEnabled>true</relaysEnabled>', '<relaysEnabled>false</relaysEnabled>')
-    s = s.replace('<natEnabled>true</natEnabled>', '<natEnabled>false</natEnabled>')
-    s = re.sub(r'<listenAddress>[^<]*</listenAddress>', '<listenAddress>tcp://0.0.0.0:%s</listenAddress>' % listen, s)
-    open(path, 'w').write(s)
-pin(sys.argv[1], sys.argv[2], sys.argv[3])
-pin(sys.argv[4], sys.argv[5], sys.argv[6])
-XEOF
-for f in folder-one folder-two team-notes-one; do mkdir -p "$LANE/data-$f"; done
-pkill -f 'roosync-engine' 2>/dev/null
-sleep 1
-nohup "$ENGINE" serve --home="$ALPHA" --no-browser >/dev/null 2>&1 &
-nohup "$ENGINE" serve --home="$BETA" --no-browser >/dev/null 2>&1 &
-if ! waitgui "$ALPHA" $APORT; then fail fixture "alpha engine never came up"; echo "lane-runner done"; exit 1; fi
-if ! waitgui "$BETA" $BPORT; then fail fixture "beta engine never came up"; echo "lane-runner done"; exit 1; fi
-echo "engines up"
-BETAID=$(rest "$BETA" $BPORT system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')
-ALPHAID=$(rest "$ALPHA" $APORT system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')
-# seed alpha into beta so connections are accepted without backoff
-rest "$BETA" $BPORT config/devices POST "{\"deviceID\":\"$ALPHAID\",\"name\":\"alpha\",\"addresses\":[\"dynamic\"]}" >/dev/null
-for spec in "folder-one:Design files" "folder-two:Game captures" "team/notes-one:team notes"; do
+open_review() {
+	open --env HOME="$WORK/user" --env STHOMEDIR="$ALPHA" --env ROOSYNC_STATE_DIR="$WORK/state" "$invite"
+	await review_pid "$invite" >/dev/null
+	RPID="$(review_pid "$invite")"
+	ax "$RPID" wait 'Connect with this device?' 12
+}
+mkdir -p "$WORK/user"
+gen_home "$ALPHA" $APORT 22101
+gen_home "$BETA" $BPORT 22100
+mkdir -p "$WORK/data-folder-one" "$WORK/data-folder-two"
+STNODEFAULTFOLDER=1 STNORESTART=1 "$ENGINE" serve --home "$ALPHA" --no-browser >"$WORK/engine-alpha.log" 2>&1 &
+STNODEFAULTFOLDER=1 STNORESTART=1 "$ENGINE" serve --home "$BETA" --no-browser >"$WORK/engine-beta.log" 2>&1 &
+await rest "$ALPHA" $APORT system/status
+await rest "$BETA" $BPORT system/status
+BETAID="$(rest "$BETA" $BPORT system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+ALPHAID="$(rest "$ALPHA" $APORT system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+for spec in "folder-one:Design files" "folder-two:Game captures"; do
 	fid="${spec%%:*}"; label="${spec#*:}"
-	dir="$LANE/data-$(echo "$fid" | tr '/\\' '-')"
-	rest "$ALPHA" $APORT config/folders POST "{\"id\":\"$fid\",\"label\":\"$label\",\"path\":\"$dir\",\"devices\":[{\"deviceID\":\"$ALPHAID\"}]}" >/dev/null
+	rest "$ALPHA" $APORT config/folders POST "{\"id\":\"$fid\",\"label\":\"$label\",\"path\":\"$WORK/data-$fid\",\"devices\":[{\"deviceID\":\"$ALPHAID\"}]}" >/dev/null
 done
-echo "fixture seeded"
 
-# ---------- lane: fresh profile and start sync ----------
-FRESH=$LANE/freshhome
-mkdir -p "$FRESH"
-"$ENGINE" generate --home="$FRESH" >/dev/null 2>&1
-python3 - "$FRESH/config.xml" <<'XEOF'
-import sys, re
-p = sys.argv[1]
-s = open(p).read()
-def fix_gui(m):
-    return re.sub(r'<address>[^<]+</address>', '<address>127.0.0.1:18513</address>', m.group(0), count=1)
-s = re.sub(r'<gui[^>]*>.*?</gui>', fix_gui, s, count=1, flags=re.S)
-open(p, 'w').write(s)
-XEOF
-if launchapp "$FRESH"; then
-	if [ "$($AXD wait_text 'Start sync' 12 2>/dev/null)" = "found" ]; then
-		clickres=$($AXD click 'Start sync' 2>/dev/null)
-		started=""
-		for i in $(seq 1 30); do
-			rest "$FRESH" 18513 system/status >/dev/null 2>&1 && { started=yes; break; }
-			sleep 1
-		done
-		[ -n "$started" ] && green "fresh profile and start sync" || fail "fresh profile and start sync" "engine never came up on 18513 (click: $clickres)"
-	else
-		fail "fresh profile and start sync" "no Start sync banner"
-	fi
-else
-	fail "fresh profile and start sync" "window never appeared"
-fi
-rest "$FRESH" 18513 system/shutdown POST >/dev/null 2>&1
-echo "lane-runner checkpoint-1"
+gen_home "$WORK/fresh" $FPORT 22110
+HOME="$WORK/user" STHOMEDIR="$WORK/fresh" ROOSYNC_STATE_DIR="$WORK/state" "$HELPER" >"$WORK/app1.log" 2>&1 &
+UIPID=$!
+await ax "$UIPID" wait 'Start sync' 12
+ax "$UIPID" click 'Start sync'
+await rest "$WORK/fresh" $FPORT system/status
+kill "$UIPID" 2>/dev/null || true
+rest "$WORK/fresh" $FPORT system/shutdown POST >/dev/null 2>&1 || true
+echo "GREEN fresh profile and start sync"
 
-# ---------- lane: pairing and folder sharing ----------
-if launchapp "$ALPHA"; then
-	if [ "$($AXD wait_text 'Paste invite link' 15 2>/dev/null)" = "found" ]; then
-		vmip=$(ipconfig getifaddr en0 2>/dev/null)
-		invite="roosync://pair/v1?id=$BETAID&endpoint=${vmip}:22100"
-		# open the invite the way the roosync:// link handler does
-		stopapp
-		STHOMEDIR="$ALPHA" nohup "$APP" open "$invite" >/tmp/lane/app.log 2>&1 &
-		sleep 4
-		if [ "$($AXD wait_text 'Connect with this device' 12 2>/dev/null)" = "found" ]; then
-			$AXD click 'Connect' >/dev/null 2>&1
-			sleep 3
-			betaEntry=$(rest "$ALPHA" $APORT config/devices 2>/dev/null | python3 -c "import json,sys; print(any(d.get('deviceID')=='$BETAID' for d in json.load(sys.stdin)))" 2>/dev/null)
-			if [ "$betaEntry" = "True" ]; then
-				problems=""
-				if [ "$($AXD clickprefix 'Choose folders for' 2>/dev/null)" = "not-found" ]; then
-					problems="no choose folders button"
-				elif [ "$($AXD wait_text 'Which folders' 10 2>/dev/null)" != "found" ]; then
-					problems="choose folders never opened"
-				else
-					for row in "Design files" "Game captures"; do
-						$AXD click "$row" >/dev/null 2>&1
-					done
-					$AXD click 'Share' >/dev/null 2>&1
-					sleep 3
-					for fid in folder-one folder-two; do
-						ids=$(rest "$ALPHA" $APORT config/folders/$fid 2>/dev/null | python3 -c 'import json,sys; print(",".join(d.get("deviceID","") for d in json.load(sys.stdin).get("devices",[])))' 2>/dev/null)
-						case "$ids" in *"$BETAID"*) : ;; *) problems="$problems; $fid missing beta" ;; esac
-					done
-				fi
-				if [ -z "$problems" ]; then green "pairing and folder sharing"; else fail "pairing and folder sharing" "$problems"; fi
-			else
-				fail "pairing and folder sharing" "beta never landed in alpha config"
-			fi
-		else
-			fail "pairing and folder sharing" "review modal never appeared after cli open"
-		fi
-	else
-		fail "pairing and folder sharing" "no paste field (main ui missing)"
-	fi
-else
-	fail "pairing and folder sharing" "window never appeared"
-fi
-echo "lane-runner checkpoint-2"
+open --env HOME="$WORK/user" --env STHOMEDIR="$ALPHA" --env ROOSYNC_STATE_DIR="$WORK/state" "$BUNDLE"
+UIPID=""
+await own_ui_pid >/dev/null
+UIPID="$(own_ui_pid)"
+ax "$UIPID" click 'Settings'
+ax "$UIPID" wait 'Upload speed' 10
+ax "$UIPID" click 'Open invite links with RooSync'
+ax "$UIPID" wait 'RooSync is registered to open invite links.' 10
+invite="roosync://pair/v1?id=$BETAID&endpoint=100.64.0.20:22100"
+handler="$("$AXD" 0 handler "$invite")"
+[ "$handler" = "$BUNDLE_CANON" ] || { echo "scheme handler is $handler not our bundle" >&2; exit 1; }
+checkrest "$ALPHA" $APORT config/devices "$PEEROUT" "$BETAID"
+open_review
+ax "$RPID" click 'Cancel'
+end=$((SECONDS+10))
+while ax "$RPID" wait 'Connect with this device?' 1 >/dev/null 2>&1 && ((SECONDS < end)); do sleep .5; done
+! ax "$RPID" wait 'Connect with this device?' 1 >/dev/null 2>&1 || { echo "review modal never closed after cancel" >&2; exit 1; }
+checkrest "$ALPHA" $APORT config/devices "$PEEROUT" "$BETAID"
+kill "$RPID" 2>/dev/null || true
+sleep 1
+open_review
+ax "$RPID" click 'Connect'
+waitrest "$ALPHA" $APORT config/devices "$PEERIN" "$BETAID"
+rest "$ALPHA" $APORT "config/devices/$BETAID" | python3 -c '
+import json,sys
+d = json.load(sys.stdin)
+assert d["addresses"] == ["tcp://100.64.0.20:22100"], d["addresses"]
+assert d["allowedNetworks"] == ["100.64.0.20/32"], d["allowedNetworks"]
+assert d["autoAcceptFolders"] is False and d["introducer"] is False'
+for fid in folder-one folder-two; do
+	checkrest "$ALPHA" $APORT "config/folders/$fid" "$MEMBEROUT" "$BETAID"
+done
+ax "$RPID" wait 'Share Design files' 12
+ax "$RPID" click 'Share Design files'
+ax "$RPID" click 'Share'
+waitrest "$ALPHA" $APORT config/folders/folder-one "$MEMBERIN" "$BETAID"
+checkrest "$ALPHA" $APORT config/folders/folder-two "$MEMBEROUT" "$BETAID"
+kill "$RPID" 2>/dev/null || true
+echo "GREEN pairing and folder sharing"
 
-# ---------- lane: settings values ----------
-if launchapp "$ALPHA"; then
-	$AXD click 'Settings' >/dev/null 2>&1
-	sleep 1
-	problems=""
-	[ "$($AXD wait_text 'Sync' 8 2>/dev/null)" = "found" ] || problems="$problems; no Sync row"
-	[ "$($AXD wait_text 'Upload speed' 8 2>/dev/null)" = "found" ] || problems="$problems; no Upload speed row"
-	[ "$($AXD wait_text 'This computer' 8 2>/dev/null)" = "found" ] || problems="$problems; no This computer card"
-	[ -z "$problems" ] && green "settings values" || fail "settings values" "$problems"
-else
-	fail "settings values" "window never appeared"
-fi
-echo "lane-runner checkpoint-3"
+ax "$UIPID" click 'Settings'
+ax "$UIPID" wait 'Upload speed' 10
+ax "$UIPID" clickprefix 'Change upload speed'
+ax "$UIPID" wait 'Gentle, 1 MB/s' 8
+ax "$UIPID" click 'Gentle, 1 MB/s'
+waitrest "$ALPHA" $APORT config/options 'import json,sys; assert json.load(sys.stdin)["maxSendKbps"] == 1024'
+echo "GREEN settings speed"
 
-# ---------- lane: login item (LaunchAgent) ----------
-if launchapp "$ALPHA"; then
-	$AXD click 'Settings' >/dev/null 2>&1
-	sleep 1
-	$AXD clickprefix 'Start at sign-in' >/dev/null 2>&1
-	sleep 2
-	if ls ~/Library/LaunchAgents/*roosync* >/dev/null 2>&1; then
-		$AXD clickprefix 'Start at sign-in' >/dev/null 2>&1
-		sleep 2
-		if ls ~/Library/LaunchAgents/*roosync* >/dev/null 2>&1; then
-			fail "login item" "LaunchAgent still present after toggling off"
-		else
-			green "login item"
-		fi
-	else
-		fail "login item" "no LaunchAgent after toggling on"
-	fi
-else
-	fail "login item" "window never appeared"
-fi
-echo "lane-runner checkpoint-4"
+gen_home "$WORK/svchome" 18515 22112
+launchctl setenv STHOMEDIR "$WORK/svchome"
+GUIENV_SET=1
+launchctl setenv ROOSYNC_STATE_DIR "$WORK/state-service"
+ax "$UIPID" click 'Toggle start at sign-in'
+end=$((SECONDS+10))
+until launchctl print "gui/$UID_NUM/com.roosync.agent" 2>/dev/null | grep -q "state = running\|pid =\|program"; do
+	((SECONDS < end)) || { echo "sign-in service never loaded" >&2; exit 1; }
+	sleep .5
+done
+printout="$(launchctl print "gui/$UID_NUM/com.roosync.agent")"
+printf '%s' "$printout" | grep -qF "$INSTALL" || { echo "service program is not our install: $(printf '%s' "$printout" | grep -i -A2 program | head -4)" >&2; exit 1; }
+printf '%s' "$printout" | grep -qi "pid" || { echo "service has no running pid" >&2; exit 1; }
+[ ! -e "$HOME/Library/LaunchAgents/com.roosync.agent.plist" ] || { echo "plist landed in the real home" >&2; exit 1; }
+plistargs="$(/usr/bin/plutil -extract ProgramArguments json -o - "$WORK/user/Library/LaunchAgents/com.roosync.agent.plist")"
+printf '%s' "$plistargs" | python3 -c 'import json,sys; assert json.load(sys.stdin) == [sys.argv[1], "agent"]' "$HELPER"
+ax "$UIPID" click 'Toggle start at sign-in'
+end=$((SECONDS+10))
+while launchctl print "gui/$UID_NUM/com.roosync.agent" >/dev/null 2>&1 && ((SECONDS < end)); do sleep .5; done
+! launchctl print "gui/$UID_NUM/com.roosync.agent" >/dev/null 2>&1 || { echo "job still loaded after off" >&2; ax "$UIPID" dump >/tmp/roosync-off-dump.txt 2>&1; exit 1; }
+[ ! -e "$WORK/user/Library/LaunchAgents/com.roosync.agent.plist" ] || { echo "plist still present after off" >&2; exit 1; }
+[ ! -e "$HOME/Library/LaunchAgents/com.roosync.agent.plist" ] || { echo "real-home plist appeared during the lane" >&2; exit 1; }
+launchctl unsetenv STHOMEDIR
+launchctl unsetenv ROOSYNC_STATE_DIR
+GUIENV_SET=""
+echo "GREEN login item"
 
-# ---------- lane: agent restarts a killed engine ----------
-if launchapp "$ALPHA"; then
-	sleep 3
-	rest "$ALPHA" $APORT system/status >/dev/null 2>&1 && {
-		pid=$(pgrep -f "roosync-engine.*$ALPHA" | head -1)
-		if [ -n "$pid" ]; then
-			kill -9 "$pid" 2>/dev/null
-			sleep 1
-			pkill -9 -f "roosync-engine.*$ALPHA" 2>/dev/null
-			back=""
-			for i in $(seq 1 25); do
-				rest "$ALPHA" $APORT system/status >/dev/null 2>&1 && { back=yes; break; }
-				sleep 1
-			done
-			[ -n "$back" ] && green "agent restarts a killed engine" || fail "agent restarts a killed engine" "engine never came back after kill"
-		else
-			fail "agent restarts a killed engine" "no alpha engine process found"
-		fi
-	} || fail "agent restarts a killed engine" "alpha engine not reachable before kill"
-else
-	fail "agent restarts a killed engine" "window never appeared"
-fi
-stopapp
-echo "==LANES-DONE=="
+gen_home "$WORK/aghome" $AGPORT 22111
+AGSTATE="$WORK/state-agent"
+HOME="$WORK/user" STHOMEDIR="$WORK/aghome" ROOSYNC_STATE_DIR="$AGSTATE" "$HELPER" agent >"$WORK/agent.log" 2>&1 &
+AGENT=$!
+await rest "$WORK/aghome" $AGPORT system/status
+MYID1="$(rest "$WORK/aghome" $AGPORT system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+verify_engine() {
+	[ -s "$AGSTATE/engine.pid" ] || return 1
+	local pid; pid="$(cat "$AGSTATE/engine.pid")"
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+	[ "$(ps -p "$pid" -o comm= 2>/dev/null)" = "$ENGINE_CANON" ] || return 1
+	[ "$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d ' ')" = "$AGENT" ] || return 1
+	case "$(ps -p "$pid" -ww -o command= 2>/dev/null)" in
+		*"serve --home $WORK/aghome --no-browser") ;;
+		*) return 1 ;;
+	esac
+	[ "$(lsof -nP -a -p "$pid" -iTCP@127.0.0.1:$AGPORT -sTCP:LISTEN -t 2>/dev/null)" = "$pid" ] || return 1
+	return 0
+}
+await verify_engine
+OLDPID="$(cat "$AGSTATE/engine.pid")"
+kill -9 "$OLDPID"
+end=$((SECONDS+25))
+until verify_engine && [ "$(cat "$AGSTATE/engine.pid")" != "$OLDPID" ] && ! kill -0 "$OLDPID" 2>/dev/null; do
+	((SECONDS < end)) || { echo "engine never restarted: old=$OLDPID" >&2; exit 1; }
+	sleep .5
+done
+NEWPID="$(cat "$AGSTATE/engine.pid")"
+await rest "$WORK/aghome" $AGPORT system/status
+MYID2="$(rest "$WORK/aghome" $AGPORT system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+[ "$MYID1" = "$MYID2" ] || { echo "device id changed across restart" >&2; exit 1; }
+echo "engine restart verified: old pid $OLDPID (ppid verified) -> new pid $NEWPID (ppid verified), same myID"
+kill "$AGENT" 2>/dev/null || true
+echo "GREEN agent restarts a killed engine"
+
+echo "ALL GREEN: fresh profile and start sync pairing and folder sharing settings speed login item agent restarts a killed engine"

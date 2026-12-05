@@ -80,6 +80,12 @@ cat > "$FIXBIN/tailscale" <<EOF
 #!/usr/bin/env bash
 STATE="\$(cat "$WORK/ts-state" 2>/dev/null || echo Running)"
 if [ "\$1" = "status" ]; then
+if [ "\$STATE" = "NeedsLogin" ]; then
+cat <<'JSON'
+{"BackendState":"NeedsLogin","Self":{"TailscaleIPs":null},"Peer":null}
+JSON
+exit 0
+fi
 cat <<JSON
 {
   "BackendState": "\$STATE",
@@ -164,6 +170,35 @@ seed_folder() {
 		-d "{\"id\":\"$id\",\"label\":\"$id\",\"path\":\"$path\",\"devices\":[]}" >/dev/null
 }
 
+check_folder_states() {
+	python3 - "$1" "$2" "$3" <<'CHECKEOF'
+import json, sys
+try:
+    folders = {f["id"]: f for f in json.load(open(sys.argv[1]))}
+except Exception:
+    sys.exit(1)
+for fid in [x for x in sys.argv[2].split(",") if x]:
+    if fid not in folders or folders[fid]["paused"] is not True:
+        sys.exit(1)
+for fid in [x for x in sys.argv[3].split(",") if x]:
+    if fid not in folders or folders[fid]["paused"] is not False:
+        sys.exit(1)
+CHECKEOF
+}
+
+wait_folder_states() {
+	local paused_ids="$1" unpaused_ids="$2" timeout="${3:-25}"
+	local deadline=$(( $(date +%s) + timeout ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-check.json" 2>/dev/null
+		if check_folder_states "$WORK/folders-check.json" "$paused_ids" "$unpaused_ids"; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
 start_ui_stack() {
 	[ -n "${UI_STACK_UP:-}" ] && return 0
 	UI_STACK_UP=1
@@ -182,6 +217,11 @@ start_ui_stack() {
 	/usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
 	PIDS+=($!)
 	sleep 1
+	A11Y_BUS="$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress 2>/dev/null | sed -E "s/^\('(.*)',?\)$/\1/")"
+	if [ -n "$A11Y_BUS" ]; then
+		AT_SPI_BUS_ADDRESS="$A11Y_BUS" /usr/lib/at-spi2-registryd >/dev/null 2>&1 &
+		PIDS+=($!)
+	fi
 	cat > "$WORK/atspi_lib.py" <<'LIBEOF'
 import gi, time, sys, subprocess, os
 gi.require_version("Atspi", "2.0")
@@ -407,7 +447,7 @@ DRV() {
 }
 
 launch_window() {
-	STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" ${1:+open "$1"} >"$WORK/window.log" 2>&1 &
+	env STHOMEDIR="$ALPHA_HOME" ${WINDOW_TZ:+TZ="$WINDOW_TZ"} "$ROOSYNC_BIN" ${1:+open "$1"} >"$WORK/window.log" 2>&1 &
 	WIN_PID=$!
 	PIDS+=($!)
 	DRV wait_window || { cat "$WORK/window.log"; fail "window never appeared on the a11y bus"; }
@@ -459,8 +499,14 @@ PYEOF
 green "invite generation"
 fi
 
+listener_owner_pid() {
+	ss -H -ltnp "sport = :$1" 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\),.*/\1/p' | head -1
+}
 if want_lane "agent lifecycle"; then
 say "lane: agent lifecycle"
+engine_rest_myid() {
+	curl -sS --max-time 3 -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:$AGENT_GUI_PORT/rest/system/status" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("myID") or "")' 2>/dev/null
+}
 cp -r "$ALPHA_HOME" "$WORK/agenthome"
 STATEDIR="$XDG_CONFIG_HOME/RooSync"
 mkdir -p "$STATEDIR"
@@ -497,33 +543,70 @@ grep -qi "already" "$WORK/agent2.log" || fail "second agent did not explain the 
 ENGINE_PID_FILE="$STATEDIR/engine.pid"
 [ -f "$ENGINE_PID_FILE" ] || fail "agent did not write engine.pid"
 ENGINE_PID1="$(cat "$ENGINE_PID_FILE")"
-kill "$ENGINE_PID1" 2>/dev/null || fail "could not kill the engine the agent started"
-sleep 5
-[ -f "$ENGINE_PID_FILE" ] || fail "engine.pid vanished"
-ENGINE_PID2="$(cat "$ENGINE_PID_FILE")"
-[ "$ENGINE_PID2" != "$ENGINE_PID1" ] || fail "agent did not restart the killed engine"
-kill -0 "$ENGINE_PID2" 2>/dev/null || fail "restarted engine is not alive"
+[ "$(ps -o ppid= -p "$ENGINE_PID1" 2>/dev/null | tr -d ' ')" = "$AGENT_PID" ] || fail "engine $ENGINE_PID1 is not a direct child of the agent"
+OWNER1="$(listener_owner_pid "$AGENT_GUI_PORT")"
+[ "$OWNER1" = "$ENGINE_PID1" ] || fail "the pid the agent tracks ($ENGINE_PID1) does not own the loopback REST listener (owner: ${OWNER1:-none})"
+MYID1="$(engine_rest_myid)"
+[ -n "$MYID1" ] || fail "REST did not return a device ID before the kill"
+kill -9 "$ENGINE_PID1" 2>/dev/null || fail "could not SIGKILL the engine the agent started"
+GONE=0
+for i in $(seq 1 40); do
+	kill -0 "$ENGINE_PID1" 2>/dev/null || { GONE=1; break; }
+	sleep 0.25
+done
+[ "$GONE" = 1 ] || fail "killed engine pid $ENGINE_PID1 is still alive"
+ENGINE_PID2=""
+for i in $(seq 1 60); do
+	CAND="$(cat "$ENGINE_PID_FILE" 2>/dev/null || true)"
+	if [ -n "$CAND" ] && [ "$CAND" != "$ENGINE_PID1" ] && kill -0 "$CAND" 2>/dev/null \
+		&& [ "$(ps -o ppid= -p "$CAND" 2>/dev/null | tr -d ' ')" = "$AGENT_PID" ] \
+		&& [ "$(listener_owner_pid "$AGENT_GUI_PORT")" = "$CAND" ] \
+		&& [ "$(engine_rest_myid)" = "$MYID1" ]; then
+		ENGINE_PID2="$CAND"
+		break
+	fi
+	sleep 0.5
+done
+[ -n "$ENGINE_PID2" ] || fail "agent never restarted the engine as a listener-owning direct child serving the same device ID"
 sleep 600 &
 SLEEP_PID=$!
 PIDS+=($!)
-kill "$ENGINE_PID2" 2>/dev/null
-sleep 2
 kill "$AGENT_PID" 2>/dev/null
-sleep 1
+for i in $(seq 1 20); do
+	kill -0 "$AGENT_PID" 2>/dev/null || break
+	sleep 0.25
+done
+kill -0 "$AGENT_PID" 2>/dev/null && fail "first agent did not exit after being killed"
+kill "$ENGINE_PID2" 2>/dev/null
+for i in $(seq 1 40); do
+	kill -0 "$ENGINE_PID2" 2>/dev/null || break
+	sleep 0.25
+done
+kill -0 "$ENGINE_PID2" 2>/dev/null && fail "second engine did not exit after being killed"
 echo "$SLEEP_PID" > "$ENGINE_PID_FILE"
 "$ROOSYNC_BIN" agent >"$WORK/agent3.log" 2>&1 &
 AGENT3=$!
-sleep 4
+NEW_ENGINE_PID=""
+for i in $(seq 1 60); do
+	kill -0 "$AGENT3" 2>/dev/null || break
+	CAND="$(cat "$ENGINE_PID_FILE" 2>/dev/null || true)"
+	if [ -n "$CAND" ] && [ "$CAND" != "$SLEEP_PID" ] && kill -0 "$CAND" 2>/dev/null \
+		&& [ "$(ps -o ppid= -p "$CAND" 2>/dev/null | tr -d ' ')" = "$AGENT3" ] \
+		&& [ "$(listener_owner_pid "$AGENT_GUI_PORT")" = "$CAND" ] \
+		&& [ "$(engine_rest_myid)" = "$MYID1" ]; then
+		NEW_ENGINE_PID="$CAND"
+		break
+	fi
+	sleep 0.5
+done
 if ! kill -0 "$AGENT3" 2>/dev/null; then
 	cat "$WORK/agent3.log"
 	fail "agent with recycled pid file exited"
 fi
-NEW_ENGINE_PID="$(cat "$ENGINE_PID_FILE")"
-[ "$NEW_ENGINE_PID" != "$SLEEP_PID" ] || fail "agent trusted the recycled pid file and never started the engine"
+[ -n "$NEW_ENGINE_PID" ] || fail "agent trusted the recycled pid file or never brought up a listener-owning engine"
 ps -o comm= -p "$NEW_ENGINE_PID" | grep -qi "syncthing\|roosync" || fail "the new engine pid is not a syncthing process"
 kill "$AGENT3" 2>/dev/null
 kill "$NEW_ENGINE_PID" 2>/dev/null
-sleep 1
 green "agent lifecycle"
 fi
 
@@ -689,6 +772,11 @@ echo "xvfb display: $DISPLAY"
 /usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
 PIDS+=($!)
 sleep 1
+A11Y_BUS="$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress 2>/dev/null | sed -E "s/^\('(.*)',?\)$/\1/")"
+if [ -n "$A11Y_BUS" ]; then
+	AT_SPI_BUS_ADDRESS="$A11Y_BUS" /usr/lib/at-spi2-registryd >/dev/null 2>&1 &
+	PIDS+=($!)
+fi
 
 cat > "$WORK/atspi-drive.py" <<'DRIVEEOF'
 import gi, time, sys
@@ -1150,8 +1238,15 @@ mkdir -p "$POWER_FIXTURE/BAT0" "$POWER_FIXTURE/AC"
 echo Battery > "$POWER_FIXTURE/BAT0/type"
 echo Mains > "$POWER_FIXTURE/AC/type"
 echo 1 > "$POWER_FIXTURE/AC/online"
+if ! want_lane 'pairing and folder sharing'; then
+	seed_folder 'team/notes-one' "$WORK/data-one"
+	seed_folder folder-two "$WORK/data-two"
+	seed_folder folder-three "$WORK/data-three"
+	BETA_ID="$(curlconf "$BETA_HOME" "$BETA_GUI_PORT" /rest/system/status -f | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+	curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/devices -f -H 'Content-Type: application/json' -d "{\"deviceID\":\"$BETA_ID\",\"name\":\"e2e-beta\",\"addresses\":[\"tcp://[fd7a:115c:a1e0::99]:22000\"],\"allowedNetworks\":[\"fd7a:115c:a1e0::99/128\"]}" >/dev/null
+fi
 start_ui_stack
-ROOSYNC_POWER_ROOT="$POWER_FIXTURE" launch_window
+WINDOW_TZ="Asia/Kathmandu" ROOSYNC_POWER_ROOT="$POWER_FIXTURE" launch_window
 DRV wait_window 2>/dev/null || true
 DRV click "Settings" || fail "could not open settings for the speed lane"
 DRV wait_text "Upload speed" 12 || { DRV dump; fail "settings tab never opened"; }
@@ -1172,6 +1267,17 @@ sleep 3
 SENDKBPS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
 [ "$SENDKBPS" = "2048" ] || fail "custom upload did not set maxSendKbps=2048 (got $SENDKBPS)"
 echo "speeds green"
+DRV click "Toggle use relays" || fail "could not turn relays on through the user control"
+sleep 3
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" > "$WORK/options-pre-lan.json"
+python3 - "$WORK/options-pre-lan.json" <<'PRELANEOF' || fail "fixture did not reach the mixed pre-LAN state"
+import json, sys
+options = json.load(open(sys.argv[1]))
+assert options["globalAnnounceEnabled"] is False, "global should start off"
+assert options["relaysEnabled"] is True, "relays should be on after the user control"
+assert options["natEnabled"] is False, "nat should start off"
+print("pre-LAN mixed state confirmed")
+PRELANEOF
 ORIG_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
 DRV click "Toggle only sync on this network" || fail "could not turn LAN-only on"
 sleep 4
@@ -1200,10 +1306,10 @@ BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "h
 curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c '
 import json,sys
 options = json.load(sys.stdin)
-assert options["globalAnnounceEnabled"] is True, "global not restored"
+assert options["globalAnnounceEnabled"] is False, "global wrongly re-enabled"
 assert options["relaysEnabled"] is True, "relays not restored"
-assert options["natEnabled"] is True, "nat not restored"
-' || fail "LAN-only off did not restore the globals"
+assert options["natEnabled"] is False, "nat wrongly re-enabled"
+' || fail "LAN-only off did not restore the exact pre-LAN options"
 echo "lan restrict and restore green"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
 	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/pause" \
@@ -1212,41 +1318,46 @@ DRV click_prefix "When to sync" || fail "could not open the when-to-sync choices
 sleep 1
 DRV click "During set hours" || fail "could not pick during set hours"
 sleep 2
-DRV click "Edit hours" || fail "could not open the hours modal"
-DRV wait_text "Until" 8 || fail "hours modal never appeared"
-STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=2)).strftime("%H:%M"))')"
-ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()+datetime.timedelta(hours=3)).strftime("%H:%M"))')"
-CROSS="$(python3 -c 'import datetime; n=datetime.datetime.now(); print("yes" if (n+datetime.timedelta(hours=2)).day != n.day else "no")')"
-if [ "$CROSS" = "yes" ]; then
-	STARTHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=3)).strftime("%H:%M"))')"
-	ENDHOUR="$(python3 -c 'import datetime; print((datetime.datetime.now()-datetime.timedelta(hours=2)).strftime("%H:%M"))')"
-fi
-DRV replace_into "From, 24-hour, for example 23:00" "$STARTHOUR" || fail "could not type the start hour"
-DRV replace_into "Until" "$ENDHOUR" || fail "could not type the end hour"
-DRV click "Save" || fail "could not save the hours"
-sleep 6
-curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-scheduled.json"
-python3 - "$WORK/folders-scheduled.json" <<'SCHEOF' || fail "schedule did not pause the folders"
-import json, sys
-folders = {f["id"]: f for f in json.load(open(sys.argv[1]))}
-for fid in ("team/notes-one", "folder-three"):
-    assert folders[fid]["paused"] is True, f"{fid} not paused inside the excluded window"
-assert folders["folder-two"]["paused"] is True
-print("schedule pause green")
-SCHEOF
+read -r USTART UEND LSTART LEND US12 UE12 LS12 LE12 <<<"$(TZ=Asia/Kathmandu python3 - <<'CLOCKEOF'
+import datetime, time
+ts = int(time.time())
+utc = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+half = datetime.timedelta(minutes=30)
+local = utc.astimezone()
+def clock12(dt):
+    h = dt.hour % 12 or 12
+    return "{}:{:02d}_{}".format(h, dt.minute, "AM" if dt.hour < 12 else "PM")
+us, ue = utc - half, utc + half
+ls, le = local - half, local + half
+print(us.strftime("%H:%M"), ue.strftime("%H:%M"), ls.strftime("%H:%M"), le.strftime("%H:%M"), clock12(us), clock12(ue), clock12(ls), clock12(le))
+CLOCKEOF
+)"
+[ -n "$USTART" ] && [ -n "$LE12" ] || fail "clock oracle produced no window"
+US12="${US12//_/ }"; UE12="${UE12//_/ }"; LS12="${LS12//_/ }"; LE12="${LE12//_/ }"
+echo "excluded window in utc time: $USTART-$UEND; included window in lane-local time: $LSTART-$LEND"
+save_hours() {
+	DRV click "Edit hours" || fail "could not open the hours modal"
+	DRV wait_text "Until" 8 || fail "hours modal never appeared"
+	DRV replace_into "From, 24-hour, for example 23:00" "$1" || fail "could not type the start hour"
+	DRV replace_into "Until" "$2" || fail "could not type the end hour"
+	DRV click "Save" || fail "could not save the hours"
+	DRV wait_text "During set hours, $3 to $4" 15 || { DRV dump; fail "the saved window never appeared in the schedule label"; }
+}
+save_hours "$USTART" "$UEND" "$US12" "$UE12"
+wait_folder_states "team/notes-one,folder-three,folder-two" "" 25 || { DRV dump; fail "schedule did not pause the folders outside the local window"; }
+echo "schedule pause green"
+save_hours "$LSTART" "$LEND" "$LS12" "$LE12"
+wait_folder_states "folder-two" "team/notes-one,folder-three" 25 || fail "policy-paused folders did not resume inside the local window, or the manual pause was lifted"
+echo "schedule resume inside the window spares manual green"
+save_hours "$USTART" "$UEND" "$US12" "$UE12"
+wait_folder_states "team/notes-one,folder-three,folder-two" "" 25 || { DRV dump; fail "schedule did not pause the folders again outside the local window"; }
+echo "schedule re-pause green"
 DRV click_prefix "When to sync" || fail "could not reopen the when-to-sync choices"
 sleep 1
 DRV click "Anytime" || fail "could not switch back to anytime"
-sleep 6
-curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-resumed.json"
-python3 - "$WORK/folders-resumed.json" <<'RESEOF' || fail "resume did not spare the manual pause"
-import json, sys
-folders = {f["id"]: f for f in json.load(open(sys.argv[1]))}
-assert folders["team/notes-one"]["paused"] is False, "team/notes-one did not resume"
-assert folders["folder-three"]["paused"] is False, "folder-three did not resume"
-assert folders["folder-two"]["paused"] is True, "manual pause on folder-two was lifted"
-print("schedule resume spares manual green")
-RESEOF
+DRV wait_text "currently Anytime" 15 || { DRV dump; fail "the anytime label never appeared after switching back"; }
+wait_folder_states "folder-two" "team/notes-one,folder-three" 25 || fail "anytime resume did not spare the manual pause"
+echo "schedule resume spares manual green"
 echo 0 > "$POWER_FIXTURE/AC/online"
 DRV click "Toggle wait until plugged in" || fail "could not turn on wait-until-plugged-in"
 sleep 5
@@ -1322,6 +1433,7 @@ if want_lane "stock switch and start sync"; then
 say "lane: stock switch and start sync"
 [ -n "$STOCK_SYNCTHING_BIN" ] || { skip_lane "stock switch and start sync (no stock syncthing on this host)"; }
 if [ -n "$STOCK_SYNCTHING_BIN" ]; then
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | grep -q folder-three || seed_folder folder-three "$WORK/data-three"
 ALPHA_PID="$(pgrep -f "serve --home=$ALPHA_HOME" | head -1)"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
 STOPPED=""

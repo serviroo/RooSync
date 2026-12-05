@@ -12,6 +12,7 @@ name = "roosync"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"], optional = true }
 
 

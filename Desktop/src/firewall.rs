@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::Mutex;
 
 #[cfg(target_os = "windows")]
-static CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+static CACHE: Mutex<Option<(std::time::Instant, String, bool)>> = Mutex::new(None);
 
 #[cfg(target_os = "windows")]
 fn hidden(cmd: &mut Command) -> &mut Command {
@@ -19,9 +19,12 @@ fn powershell_escape(value: &str) -> String {
 
 /// std::fs::canonicalize on Windows returns verbatim paths with a \\?\ prefix,
 /// which netsh rejects as invalid. Strip it so the rule and the detection agree
-/// on the plain path.
+/// on the plain path; a verbatim UNC prefix maps back to the \\server form.
 #[cfg(target_os = "windows")]
-fn plain_path(program: &str) -> String {
+pub(crate) fn plain_path(program: &str) -> String {
+    if let Some(rest) = program.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{}", rest);
+    }
     program.strip_prefix("\\\\?\\").unwrap_or(program).to_string()
 }
 
@@ -42,21 +45,21 @@ fn check_rule(program: &str) -> bool {
 }
 
 /// True when an enabled inbound allow firewall rule exists for the engine program path.
-/// Cached for 15 seconds so refresh cycles do not spawn powershell every time.
+/// Cached for 15 seconds per program path so refresh cycles do not spawn powershell every time.
 #[cfg(target_os = "windows")]
 pub fn engine_rule_exists(program: &str) -> bool {
     let program = &plain_path(program);
     {
         let guard = CACHE.lock().unwrap();
-        if let Some((when, value)) = *guard {
-            if when.elapsed() < std::time::Duration::from_secs(15) {
-                return value;
+        if let Some((when, cached_program, value)) = &*guard {
+            if when.elapsed() < std::time::Duration::from_secs(15) && cached_program == program {
+                return *value;
             }
         }
     }
     let value = check_rule(program);
     let mut guard = CACHE.lock().unwrap();
-    *guard = Some((std::time::Instant::now(), value));
+    *guard = Some((std::time::Instant::now(), program.clone(), value));
     value
 }
 
@@ -66,8 +69,8 @@ pub fn engine_rule_exists(_program: &str) -> bool {
 }
 
 /// Runs one elevated step (UAC prompt) that adds a program-scoped inbound allow
-/// rule for the engine, covering TCP and UDP on all profiles. If the user cancels
-/// the UAC prompt this returns an error; callers treat that as "no change".
+/// rule for the engine, covering TCP and UDP on all profiles. A cancelled prompt,
+/// a failed elevated command and a rule that never appears are all errors.
 #[cfg(target_os = "windows")]
 pub fn request_allow_rule(program: &str) -> Result<(), String> {
     let program = &plain_path(program);
@@ -76,21 +79,28 @@ pub fn request_allow_rule(program: &str) -> Result<(), String> {
         program.replace('"', "")
     );
     let script = format!(
-        "Start-Process -FilePath netsh.exe -Verb RunAs -Wait -ArgumentList '{}'",
+        "try {{ $p = Start-Process -FilePath netsh.exe -Verb RunAs -Wait -PassThru -ErrorAction Stop -WindowStyle Hidden -ArgumentList '{}'; exit $p.ExitCode }} catch {{ if ($_.Exception.Message -match 'cancel') {{ exit 1223 }}; exit 2 }}",
         netsh_args.replace('\'', "''")
     );
     let status = hidden(&mut Command::new("powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("could not start the elevated firewall change: {}", e))?;
     {
         let mut guard = CACHE.lock().unwrap();
         *guard = None;
     }
-    if status.success() {
-        Ok(())
-    } else {
-        Err("the firewall change was not completed".into())
+    match status.code() {
+        Some(0) => {
+            if check_rule(program) {
+                Ok(())
+            } else {
+                Err("the elevated change finished but no enabled inbound allow rule exists for the engine".into())
+            }
+        }
+        Some(1223) => Err("the firewall change was canceled at the prompt".into()),
+        Some(code) => Err(format!("the elevated firewall change failed (exit {})", code)),
+        None => Err("the elevated firewall change was interrupted".into()),
     }
 }
 

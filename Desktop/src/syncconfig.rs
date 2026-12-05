@@ -60,7 +60,7 @@ pub fn find_binary(candidates: &[String]) -> Result<String, String> {
             for dir in path_var.split(if cfg!(windows) { ';' } else { ':' }) {
                 let probe = Path::new(dir).join(candidate);
                 if looks_executable(&probe) {
-                    return Ok(candidate.clone());
+                    return Ok(probe.to_string_lossy().into_owned());
                 }
             }
         }
@@ -237,7 +237,7 @@ impl RestClient {
             eprintln!("routing plain: {}", self.base);
         }
         let url = format!("{}{}", self.base, path);
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
         let result = match (method, body) {
             ("GET", None) => agent.get(&url).header("X-API-Key", &self.api_key).call(),
             ("DELETE", None) => agent.delete(&url).header("X-API-Key", &self.api_key).call(),
@@ -291,6 +291,10 @@ impl RestClient {
             Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        if self.base.starts_with("https://") {
+            return self.exchange_tls(stream, method, path, body);
+        }
         let mut request = format!(
             "{} {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: close\r\n",
             method, path, self.api_key
@@ -323,6 +327,7 @@ impl RestClient {
 #[derive(Debug)]
 struct PinnedLeafVerifier {
     leaf: Vec<u8>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
@@ -348,35 +353,24 @@ impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-            rustls::SignatureScheme::ED25519,
-        ]
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -397,21 +391,26 @@ pub fn pinned_leaf_der(config_dir: &Path) -> Result<Option<Vec<u8>>, String> {
 
 impl RestClient {
     fn do_tls(&self, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
+        let hostport = self.base.trim_start_matches("https://").to_string();
+        let stream = std::net::TcpStream::connect(&hostport);
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        self.exchange_tls(stream, method, path, body)
+    }
+
+    fn exchange_tls<S: std::io::Read + std::io::Write>(&self, mut stream: S, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
         use std::io::Write;
         let leaf = match pinned_leaf_der(&self.config_dir) {
             Ok(Some(leaf)) => leaf,
             Ok(None) => return RestOutcome::Failed("the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into()),
             Err(e) => return RestOutcome::Failed(e),
         };
-        let hostport = self.base.trim_start_matches("https://").to_string();
-        let stream = std::net::TcpStream::connect(&hostport);
-        let mut stream = match stream {
-            Ok(s) => s,
-            Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let verifier = PinnedLeafVerifier { leaf };
         let provider = rustls::crypto::ring::default_provider();
+        let verifier = PinnedLeafVerifier { leaf, algorithms: provider.signature_verification_algorithms };
         let config = rustls::ClientConfig::builder_with_provider(provider.into())
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string());

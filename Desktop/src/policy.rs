@@ -111,64 +111,155 @@ fn same_networks(a: &[String], b: &[String]) -> bool {
 }
 
 pub fn apply_lan_restriction(client: &crate::syncconfig::RestClient, enabled: bool) -> Result<(), String> {
-    let data = client.do_request("GET", "/rest/config/devices", None)?;
-    let devices: Vec<DeviceNetworksEntry> = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-    let settings = crate::settings::mutate_settings(|settings| {
-        settings.lan_only = enabled;
-    })?;
-    let mut originals = settings.original_networks.clone();
-    let mut device_ids: HashSet<String> = HashSet::new();
-    for device in &devices {
-        let canonical = canonical_of(&device.device_id);
-        if canonical.is_empty() {
-            continue;
-        }
-        device_ids.insert(canonical.clone());
+    with_lan_lock(|| {
+        let data = client.do_request("GET", "/rest/config/devices", None)?;
+        let devices: Vec<DeviceNetworksEntry> = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        let settings = crate::settings::load_settings()?;
+        let mut originals = settings.original_networks.clone();
         if enabled {
-            if !originals.contains_key(&canonical) {
-                originals.insert(canonical.clone(), device.allowed_networks.clone());
+            let snapshot = match settings.network_before_lan_only {
+                Some(existing) => existing,
+                None => {
+                    let opts = fetch_options(client)?;
+                    crate::settings::NetworkBeforeLanOnly {
+                        global_announce_enabled: opts.global_announce_enabled,
+                        relays_enabled: opts.relays_enabled,
+                        nat_enabled: opts.nat_enabled,
+                    }
+                }
+            };
+            let mut device_ids: HashSet<String> = HashSet::new();
+            for device in &devices {
+                let canonical = canonical_of(&device.device_id);
+                if canonical.is_empty() {
+                    continue;
+                }
+                device_ids.insert(canonical.clone());
+                originals.entry(canonical).or_insert_with(|| device.allowed_networks.clone());
             }
-            let intended = originals[&canonical].clone();
-            let restricted = crate::invite::intersect_for_lan_only(&intended)?;
-            if !same_networks(&device.allowed_networks, &restricted) {
-                let body = serde_json::json!({"allowedNetworks": restricted}).to_string();
-                client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes()))?;
+            crate::settings::mutate_settings(|settings| {
+                settings.lan_only = true;
+                if settings.network_before_lan_only.is_none() {
+                    settings.network_before_lan_only = Some(snapshot);
+                }
+                settings.original_networks = originals.clone();
+            })?;
+            let mut first_error: Option<String> = None;
+            for device in &devices {
+                let canonical = canonical_of(&device.device_id);
+                if canonical.is_empty() {
+                    continue;
+                }
+                let intended = originals[&canonical].clone();
+                let restricted = crate::invite::intersect_for_lan_only(&intended)?;
+                if !same_networks(&device.allowed_networks, &restricted) {
+                    let body = serde_json::json!({"allowedNetworks": restricted}).to_string();
+                    if let Err(e) = client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes())) {
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
+                }
             }
-        } else if let Some(previous) = originals.get(&canonical).cloned() {
-            if !same_networks(&device.allowed_networks, &previous) {
-                let body = serde_json::json!({"allowedNetworks": previous}).to_string();
-                client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes()))?;
+            if let Err(e) = patch_options(client, serde_json::json!({
+                "globalAnnounceEnabled": false,
+                "relaysEnabled": false,
+                "natEnabled": false,
+            })) {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
             }
-            originals.remove(&canonical);
+            match first_error {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        } else {
+            crate::settings::mutate_settings(|settings| {
+                settings.lan_only = false;
+            })?;
+            let mut first_error: Option<String> = None;
+            let mut device_ids: HashSet<String> = HashSet::new();
+            for device in &devices {
+                let canonical = canonical_of(&device.device_id);
+                if canonical.is_empty() {
+                    continue;
+                }
+                device_ids.insert(canonical.clone());
+                if let Some(previous) = originals.get(&canonical).cloned() {
+                    if !same_networks(&device.allowed_networks, &previous) {
+                        let body = serde_json::json!({"allowedNetworks": previous}).to_string();
+                        match client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes())) {
+                            Ok(_) => {
+                                originals.remove(&canonical);
+                            }
+                            Err(e) => {
+                                if first_error.is_none() {
+                                    first_error = Some(e);
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        originals.remove(&canonical);
+                    }
+                }
+            }
+            let keys: Vec<String> = originals.keys().cloned().collect();
+            for key in keys {
+                if !device_ids.contains(&key) {
+                    originals.remove(&key);
+                }
+            }
+            let snapshot = settings.network_before_lan_only;
+            let mut cleared = false;
+            if let Some(snapshot) = snapshot {
+                match patch_options(client, serde_json::json!({
+                    "globalAnnounceEnabled": snapshot.global_announce_enabled,
+                    "relaysEnabled": snapshot.relays_enabled,
+                    "natEnabled": snapshot.nat_enabled,
+                })) {
+                    Ok(()) => {
+                        cleared = true;
+                    }
+                    Err(e) => {
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                    }
+                }
+            }
+            crate::settings::mutate_settings(|settings| {
+                settings.original_networks = originals.clone();
+                if cleared {
+                    settings.network_before_lan_only = None;
+                }
+            })?;
+            match first_error {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
-    }
-    if !enabled {
-        let keys: Vec<String> = originals.keys().cloned().collect();
-        for key in keys {
-            if !device_ids.contains(&key) {
-                originals.remove(&key);
-            }
-        }
-    }
-    crate::settings::mutate_settings(|settings| {
-        settings.original_networks = originals;
-    })?;
-    if enabled {
-        patch_options(client, serde_json::json!({
-            "globalAnnounceEnabled": false,
-            "relaysEnabled": false,
-            "natEnabled": false,
-        }))
-    } else {
-        patch_options(client, serde_json::json!({
-            "globalAnnounceEnabled": true,
-            "relaysEnabled": true,
-            "natEnabled": true,
-        }))
-    }
+    })
+}
+
+fn lan_lock_path() -> Result<String, String> {
+    let dir = crate::engine::state_dir()?;
+    Ok(format!("{}/lan.lock", dir))
+}
+
+pub fn with_lan_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let path = lan_lock_path()?;
+    let mut lock = fd_lock::RwLock::new(std::fs::OpenOptions::new().create(true).write(true).open(&path).map_err(|e| e.to_string())?);
+    let _guard = lock.write().map_err(|e| e.to_string())?;
+    f()
 }
 
 pub fn restrict_new_devices(client: &crate::syncconfig::RestClient) -> Result<(), String> {
+    with_lan_lock(|| restrict_new_devices_inner(client))
+}
+
+fn restrict_new_devices_inner(client: &crate::syncconfig::RestClient) -> Result<(), String> {
     let settings = crate::settings::load_settings()?;
     if !settings.lan_only {
         return Ok(());
@@ -180,7 +271,15 @@ pub fn restrict_new_devices(client: &crate::syncconfig::RestClient) -> Result<()
         if canonical.is_empty() {
             continue;
         }
-        if settings.original_networks.contains_key(&canonical) {
+        if let Some(original) = settings.original_networks.get(&canonical) {
+            let target = crate::invite::intersect_for_lan_only(original)?;
+            if same_networks(&device.allowed_networks, &target) {
+                continue;
+            }
+            if same_networks(&device.allowed_networks, original) {
+                let body = serde_json::json!({"allowedNetworks": target}).to_string();
+                client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes()))?;
+            }
             continue;
         }
         let restricted = crate::invite::intersect_for_lan_only(&device.allowed_networks)?;

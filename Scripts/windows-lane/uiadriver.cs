@@ -35,12 +35,13 @@ class UiaDriver {
 
     [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] inputs, int size);
     [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
-    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk; public ushort scan; public uint flags; public uint time; public System.IntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
     const uint INPUT_KEYBOARD = 1, KEYEVENTF_UNICODE = 0x0004, KEYEVENTF_KEYUP = 0x0002;
 
     [DllImport("user32.dll")] static extern short VkKeyScan(char ch);
-    static void KeyInput(ushort vk, ushort scan, uint flags) {
+    static bool KeyInput(ushort vk, ushort scan, uint flags) {
         var input = new INPUT();
         input.type = INPUT_KEYBOARD;
         input.u.ki.vk = vk;
@@ -48,9 +49,9 @@ class UiaDriver {
         input.u.ki.flags = flags;
         input.u.ki.time = 0;
         input.u.ki.extra = System.IntPtr.Zero;
-        SendInput(1, new INPUT[]{input}, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
+        return SendInput(1, new INPUT[]{input}, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT))) == 1;
     }
-    static void TypeUnicode(string text) {
+    static bool TypeUnicode(string text) {
         const ushort VK_SHIFT = 0x10;
         foreach (var ch in text) {
             if (ch < 128) {
@@ -58,26 +59,32 @@ class UiaDriver {
                 if (scan != -1) {
                     ushort vk = (ushort)(scan & 0xff);
                     bool shift = (scan >> 8 & 1) != 0;
-                    if (shift) KeyInput(VK_SHIFT, 0, 0);
-                    KeyInput(vk, 0, 0);
-                    KeyInput(vk, 0, KEYEVENTF_KEYUP);
-                    if (shift) KeyInput(VK_SHIFT, 0, KEYEVENTF_KEYUP);
+                    bool ok = true;
+                    if (shift) ok = KeyInput(VK_SHIFT, 0, 0);
+                    ok = KeyInput(vk, 0, 0) && ok;
+                    ok = KeyInput(vk, 0, KEYEVENTF_KEYUP) && ok;
+                    if (shift) ok = KeyInput(VK_SHIFT, 0, KEYEVENTF_KEYUP) && ok;
+                    if (!ok) return false;
                     continue;
                 }
             }
-            KeyInput(0, ch, KEYEVENTF_UNICODE);
-            KeyInput(0, ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            if (!KeyInput(0, ch, KEYEVENTF_UNICODE)) return false;
+            if (!KeyInput(0, ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)) return false;
         }
+        return true;
     }
 
+    static string BaseDir() { return AppDomain.CurrentDomain.BaseDirectory; }
+
     static void Log(string msg) {
-        try { File.AppendAllText("C:\\lane\\steps.log", DateTime.Now.ToString("HH:mm:ss.fff ") + msg + "\n"); } catch { }
+        try { File.AppendAllText(System.IO.Path.Combine(BaseDir(), "steps.log"), DateTime.Now.ToString("HH:mm:ss.fff ") + msg + "\n"); } catch { }
     }
 
     static int TargetPid() {
         try {
-            if (System.IO.File.Exists("C:\\lane\\app.pid")) {
-                var text = System.IO.File.ReadAllText("C:\\lane\\app.pid").Trim();
+            var pidPath = System.IO.Path.Combine(BaseDir(), "app.pid");
+            if (System.IO.File.Exists(pidPath)) {
+                var text = System.IO.File.ReadAllText(pidPath).Trim();
                 int pid;
                 if (int.TryParse(text, out pid)) return pid;
             }
@@ -110,24 +117,14 @@ class UiaDriver {
     }
 
     static AutomationElement FindWindow(string titlePart) {
-        // The desktop carries hung junk windows whose UIA providers never answer,
-        // and enumerating or even naming them blocks the caller forever. When the
-        // lane pinned the app pid, resolve the window through win32 instead: pid,
-        // visibility and title all come from the window manager, not the provider.
         int pid = TargetPid();
-        if (pid != 0) {
-            var hwnd = HwndForPid(pid, titlePart);
-            if (hwnd != System.IntPtr.Zero) return AutomationElement.FromHandle(hwnd);
-        }
-        var root = AutomationElement.RootElement;
-        AutomationElement titleMatch = null;
-        foreach (AutomationElement win in root.FindAll(TreeScope.Children, Condition.TrueCondition)) {
-            try {
-                if (!win.Current.Name.Contains(titlePart)) continue;
-                if (titleMatch == null) titleMatch = win;
-            } catch { }
-        }
-        return titleMatch;
+        if (pid == 0) return null;
+        var hwnd = HwndForPid(pid, titlePart);
+        if (hwnd == System.IntPtr.Zero) return null;
+        uint wpid;
+        GetWindowThreadProcessId(hwnd, out wpid);
+        if ((int)wpid != pid) return null;
+        return AutomationElement.FromHandle(hwnd);
     }
 
     static IEnumerable<AutomationElement> Walk(AutomationElement el) {
@@ -272,6 +269,24 @@ class UiaDriver {
                     Console.WriteLine("nothing clickable named " + args[1]);
                     return 1;
                 }
+                case "invoke":
+                case "invokeprefix": {
+                    bool prefix = cmd == "invokeprefix";
+                    var win2 = FindWindow(titlePart);
+                    if (win2 == null) { Console.WriteLine("no-window"); return 1; }
+                    var el2 = Find(win2, args[1], prefix);
+                    if (el2 == null) { Console.WriteLine("no element named " + args[1]); return 1; }
+                    object ipat;
+                    try {
+                        if (el2.TryGetCurrentPattern(InvokePattern.Pattern, out ipat)) {
+                            ((InvokePattern)ipat).Invoke();
+                            Console.WriteLine("invoked");
+                            return 0;
+                        }
+                    } catch (Exception ex) { Console.WriteLine("invoke failed: " + ex.Message); return 1; }
+                    Console.WriteLine("no invoke pattern on " + args[1]);
+                    return 1;
+                }
                 case "getvalue": {
                     var win = FindWindow(titlePart);
                     if (win == null) { Console.WriteLine("no-window"); return 1; }
@@ -288,6 +303,12 @@ class UiaDriver {
                 case "typeinput": {
                     var win = FindWindow(titlePart);
                     if (win == null) { Console.WriteLine("no-window"); return 1; }
+                    int pinned = TargetPid();
+                    if (pinned == 0) { Console.WriteLine("no pinned fixture pid; refusing to type"); return 1; }
+                    var fgBefore = GetForegroundWindow();
+                    uint fgPidBefore;
+                    GetWindowThreadProcessId(fgBefore, out fgPidBefore);
+                    if ((int)fgPidBefore != pinned) { Console.WriteLine("foreground window belongs to pid " + fgPidBefore + ", not the pinned " + pinned + "; refusing to type"); return 1; }
                     Foreground(win);
                     var el = Find(win, args[1], false) ?? Find(win, args[1], true);
                     if (el == null) { Console.WriteLine("no entry named " + args[1]); return 1; }
@@ -301,17 +322,16 @@ class UiaDriver {
                             Thread.Sleep(300);
                         }
                     } catch { }
-                    try { el.SetFocus(); Thread.Sleep(300); } catch (System.Exception ex) { Console.WriteLine("setfocus err: " + ex.Message); }
+                    try { el.SetFocus(); Thread.Sleep(300); } catch (System.Exception ex) { Console.WriteLine("setfocus err: " + ex.Message); return 1; }
+                    var fg = GetForegroundWindow();
+                    uint fgPid;
+                    GetWindowThreadProcessId(fg, out fgPid);
+                    if ((int)fgPid != pinned) { Console.WriteLine("foreground window belongs to pid " + fgPid + ", not the pinned " + pinned + "; refusing to type"); return 1; }
                     try {
                         var focused = AutomationElement.FocusedElement;
-                        Console.WriteLine("focused now: " + (focused == null ? "none" : focused.Current.ControlType.ProgrammaticName + " '" + focused.Current.Name + "'"));
-                    } catch { }
-                    try {
-                        var fg = GetForegroundWindow();
-                        var appHwnd = new System.IntPtr(el.Current.NativeWindowHandle);
-                        Console.WriteLine("foreground hwnd: " + fg + " app hwnd: " + appHwnd + " same: " + (fg == appHwnd));
-                    } catch (System.Exception ex2) { Console.WriteLine("fg err: " + ex2.Message); }
-                    TypeUnicode(args[2]);
+                        if (focused == null || !focused.Equals(el)) { Console.WriteLine("target field does not hold focus; refusing to type"); return 1; }
+                    } catch (System.Exception exf) { Console.WriteLine("focus check err: " + exf.Message); return 1; }
+                    if (!TypeUnicode(args[2])) { Console.WriteLine("SendInput did not accept every input"); return 1; }
                     Thread.Sleep(200);
                     return 0;
                 }
@@ -321,33 +341,18 @@ class UiaDriver {
                     Foreground(win);
                     var el = Find(win, args[1], false) ?? Find(win, args[1], true);
                     if (el == null) { Console.WriteLine("no entry named " + args[1]); return 1; }
-                    try {
-                        var r = el.Current.BoundingRectangle;
-                        if (r.Width > 0 && r.Height > 0) {
-                            SetCursorPos((int)(r.X + r.Width / 2), (int)(r.Y + r.Height / 2));
-                            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-                            Thread.Sleep(60);
-                            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-                            Thread.Sleep(300);
-                        }
-                    } catch { }
                     object vpat;
-                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpat)) {
-                        try {
-                            ((ValuePattern)vpat).SetValue(args[2]);
-                            return 0;
-                        } catch { }
+                    if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out vpat)) {
+                        Console.WriteLine("no value pattern on " + args[1]);
+                        return 1;
                     }
-                    System.Windows.Forms.SendKeys.SendWait("^(a)");
-                    Thread.Sleep(100);
-                    var sb = new System.Text.StringBuilder();
-                    foreach (var ch in args[2]) {
-                        if ("+^%~(){}[]".IndexOf(ch) >= 0) sb.Append('{').Append(ch).Append('}');
-                        else sb.Append(ch);
+                    try {
+                        ((ValuePattern)vpat).SetValue(args[2]);
+                        return 0;
+                    } catch (System.Exception svx) {
+                        Console.WriteLine("SetValue failed: " + svx.Message);
+                        return 1;
                     }
-                    System.Windows.Forms.SendKeys.SendWait(sb.ToString());
-                    Thread.Sleep(200);
-                    return 0;
                 }
                 case "wait_text": {
                     int timeout = args.Length > 2 ? int.Parse(args[2]) : 15;

@@ -1,433 +1,481 @@
-# RooSync Windows click suite — runs ON the gen4 in the interactive session.
-# Every lane writes "GREEN <name>" or "FAIL <name>: <why>" lines.
-$ErrorActionPreference = "Continue"
-$script:failures = @()
-Remove-Item C:\lane\results.txt -ErrorAction SilentlyContinue
-function green($name) { "GREEN $name"; Add-Content C:\lane\results.txt "GREEN $name" }
-function fail($name, $why) { "FAIL ${name}: $why"; $script:failures += $name; Add-Content C:\lane\results.txt "FAIL ${name}: $why" }
-function drv {
-    param([Parameter(ValueFromRemainingArguments=$true)]$rest)
-    $out = & C:\lane\uiadriver.exe @rest 2>&1 | Out-String
-    $global:LASTDRV = $out
-    return ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$Root = $PSScriptRoot
+$leaf = Split-Path $Root -Leaf
+if ($leaf -cnotmatch '^RooSyncLane-[0-9a-f]{16}$') { throw "refusing: run root $Root is not a RooSyncLane run directory" }
+$full = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+if ([IO.Path]::GetFullPath((Split-Path $full -Parent)).TrimEnd('\') -cne [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')) { throw "refusing: run root $full is not a direct child of the signing user's own profile" }
+$boot = @(Get-Disk | Where-Object IsBoot)
+$zero = Get-Disk -Number 0
+if ($env:COMPUTERNAME -ine 'CS2-GEN4' -or $boot.Count -ne 1 -or $boot[0].FriendlyName -cne 'HP SSD FX700 1TB' -or $zero.OperationalStatus -ne 'Offline') {
+    throw "refusing: this is not the disposable test Windows"
+}
+
+$EXE = Join-Path $Root 'roosync.exe'
+$ENGINE = Join-Path $Root 'roosync-engine.exe'
+$DRIVER = Join-Path $Root 'uiadriver.exe'
+$resultsPath = Join-Path $Root 'results.txt'
+$pidFile = Join-Path $Root 'app.pid'
+foreach ($f in @($EXE, $ENGINE, $DRIVER)) { if (-not (Test-Path $f)) { throw "missing staged binary $f" } }
+
+$lane = 'fixture'
+function Emit($line) {
+    [IO.File]::AppendAllText($resultsPath, ($line -replace '[^\x20-\x7E]', '?') + "`r`n", [Text.Encoding]::ASCII)
+}
+function green($name) { Emit "GREEN $name" }
+function Quote-Arg($a) { '"' + ($a -replace '"', '\"') + '"' }
+function Start-Owned($exe, [string[]]$arglist, $envmap) {
+    $si = New-Object System.Diagnostics.ProcessStartInfo
+    $si.FileName = $exe
+    $si.Arguments = ($arglist | ForEach-Object { Quote-Arg $_ }) -join ' '
+    $si.UseShellExecute = $false
+    foreach ($k in $envmap.Keys) { $si.EnvironmentVariables[$k] = $envmap[$k] }
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $si
+    [void]$p.Start()
+    return $p
 }
 function apikey($hdir) {
-    [xml]$cfg = Get-Content "$hdir\config.xml"
+    [xml]$cfg = Get-Content (Join-Path $hdir 'config.xml')
     return $cfg.configuration.gui.apikey
 }
-function rest($hdir, $port, $path, $method = "GET", $body = $null) {
+function rest($hdir, $port, $path, $method = 'GET', $body = $null) {
     $key = apikey $hdir
-    $args = @{
-        Uri = "http://127.0.0.1:$port/rest/$path"
-        Headers = @{ "X-API-Key" = $key }
-        Method = $method
-        TimeoutSec = 8
-    }
-    if ($body) { $args.ContentType = "application/json"; $args.Body = $body }
+    if (-not $key) { throw "no api key in $hdir" }
+    $args = @{ Uri = "http://127.0.0.1:$port/rest/$path"; Headers = @{ 'X-API-Key' = $key }; Method = $method; TimeoutSec = 8 }
+    if ($body) { $args.ContentType = 'application/json'; $args.Body = $body }
     Invoke-RestMethod @args
 }
-function waitgui($hdir, $port, $secs = 30) {
-    $deadline = (Get-Date).AddSeconds($secs)
+function Wait-Until($seconds, [scriptblock]$probe) {
+    $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
-        try { rest $hdir $port "system/status" | Out-Null; return $true } catch { Start-Sleep -Milliseconds 800 }
-    }
-    return $false
-}
-function stopapp() {
-    Remove-Item C:\lane\app.pid -ErrorAction SilentlyContinue
-    Get-Process roosync -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    $deadline = (Get-Date).AddSeconds(8)
-    while ((Get-Date) -lt $deadline) {
-        if (-not (Get-Process roosync -ErrorAction SilentlyContinue)) { break }
+        $hit = & $probe
+        if ($hit -isnot [bool]) { throw "probe did not return a boolean: $($probe.ToString().Trim() -replace '\s+',' ')" }
+        if ($hit) { return }
         Start-Sleep -Milliseconds 400
     }
+    throw "timed out after ${seconds}s: $($probe.ToString().Trim() -replace '\s+',' ')"
 }
-function launchapp($hdir) {
-    stopapp
-    $env:STHOMEDIR = $hdir
-    $proc = Start-Process -PassThru -FilePath C:\lane\roosync.exe
-    Set-Content C:\lane\app.pid -Value $proc.Id
-    Start-Sleep -Seconds 4
-    if (-not (drv wait_window 15)) { return $false }
-    return $true
+function Wait-Rest($hdir, $port, $seconds = 30) {
+    Wait-Until $seconds { try { rest $hdir $port 'system/status' | Out-Null; $true } catch { $false } }
 }
-function capture-state($tag) {
-    "STATE $tag :"
-    $procs = Get-CimInstance Win32_Process -Filter "Name='roosync.exe' or Name='roosync-engine.exe'" -ErrorAction SilentlyContinue
-    foreach ($pr in $procs) { "  proc $($pr.Name) pid=$($pr.ProcessId)" }
-    try {
-        $st = rest $ALPHA $APORT "system/status"
-        "  alpha engine: up myID=$($st.myID.Substring(0,7))"
-    } catch { "  alpha engine: DOWN" }
-    if (Test-Path C:\lane\alpha\syncthing.log) {
-        "  engine.log tail:"
-        Get-Content C:\lane\alpha\syncthing.log -Tail 3 -ErrorAction SilentlyContinue | ForEach-Object { "    $_" }
+function drv {
+    param([Parameter(ValueFromRemainingArguments = $true)]$rest)
+    $out = & $DRIVER @rest 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "driver $($rest -join ' ') failed: $($out.Trim())" }
+}
+function Wait-TextGone($text, $seconds) {
+    Wait-Until $seconds {
+        & $DRIVER wait_text $text 2 2>$null | Out-Null
+        [bool]($LASTEXITCODE -ne 0)
     }
-    $dump = & C:\lane\uiadriver.exe dump 2>&1 | Select-Object -First 8
-    foreach ($line in $dump) { "  $line" }
 }
-
-"lane-runner starting"
-Get-Process roosync-engine,roosync -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-# engines close their database before exiting; a new fixture must not race them
-$killDeadline = (Get-Date).AddSeconds(20)
-while ((Get-Date) -lt $killDeadline) {
-    if (-not (Get-Process roosync-engine -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 500
+function Set-PinnedApp($proc) {
+    [IO.File]::WriteAllText($pidFile, "$($proc.Id)", [Text.Encoding]::ASCII)
 }
-Start-Sleep 1
-
-# ---------- fixture ----------
-$ALPHA = "C:\lane\alpha"
-$BETA = "C:\lane\beta"
-$APORT = 18511
-$BPORT = 18512
-foreach ($h in @($ALPHA, $BETA)) {
-    Remove-Item $h -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force -Path $h | Out-Null
-    & C:\lane\roosync-engine.exe generate --home="$h" 2>&1 | Out-Null
-    # pin gui port + disable relays/nat for determinism
-    [xml]$cfg = Get-Content "$h\config.xml"
-    $cfg.configuration.gui.address = "127.0.0.1:" + $(if ($h -eq $ALPHA) { $APORT } else { $BPORT })
-    $cfg.Save("$h\config.xml")
+function Find-OwnedAppProcess($cmdPart) {
+    $hits = @(Get-CimInstance Win32_Process -Filter "Name='roosync.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -eq $EXE -and $_.CommandLine -like "*$cmdPart*" })
+    if ($hits.Count -gt 1) { throw "ambiguous: $($hits.Count) processes match $cmdPart" }
+    if ($hits.Count -eq 0) { return $null }
+    return $hits[0]
 }
-if (-not ((Test-Path "$ALPHA\config.xml") -and (Test-Path "$BETA\config.xml"))) {
-    fail "fixture" "could not generate disposable homes"
-    "lane-runner done"
-    exit 1
+function Stop-OwnedHandle($proc) {
+    if ($proc -and -not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit(10000) | Out-Null }
 }
-# beta listens on fixed tcp port 22100 so the invite endpoint is exact
-[xml]$bcfg = Get-Content "$BETA\config.xml"
-foreach ($ln in @($bcfg.configuration.options.listenAddress)) { }
-$bcfg.configuration.options.listenAddress = "tcp://0.0.0.0:22100"
-$bcfg.configuration.options.relaysEnabled = "false"
-$bcfg.configuration.options.natEnabled = "false"
-$bcfg.Save("$BETA\config.xml")
-[xml]$acfg = Get-Content "$ALPHA\config.xml"
-$acfg.configuration.options.relaysEnabled = "false"
-$acfg.configuration.options.natEnabled = "false"
-$acfg.configuration.options.listenAddress = "tcp://0.0.0.0:22101"
-$acfg.Save("$ALPHA\config.xml")
-
-# seed folders into alpha
-foreach ($f in @(@{id="folder-one";label="Design files"}, @{id="folder-two";label="Game captures"}, @{id="team/notes-one";label="team notes"})) {
-    New-Item -ItemType Directory -Force -Path "C:\lane\data-$($f.id -replace '[/\\]','-')" | Out-Null
+$script:uiProc = $null
+function Close-Ui {
+    if ($script:uiProc) { Stop-OwnedHandle $script:uiProc; $script:uiProc = $null }
+    if (Test-Path $pidFile) { Remove-Item $pidFile -Force }
 }
-# engines up
-$alphaProc = Start-Process -PassThru -FilePath C:\lane\roosync-engine.exe -ArgumentList "serve","--home=$ALPHA","--no-browser" -WindowStyle Hidden
-$betaProc = Start-Process -PassThru -FilePath C:\lane\roosync-engine.exe -ArgumentList "serve","--home=$BETA","--no-browser" -WindowStyle Hidden
-if (-not (waitgui $ALPHA $APORT 30)) { fail "fixture" "alpha engine never came up"; "lane-runner done"; exit 1 }
-if (-not (waitgui $BETA $BPORT 30)) { fail "fixture" "beta engine never came up"; "lane-runner done"; exit 1 }
-"engines up"
-$BETAID = (rest $BETA $BPORT "system/status").myID
-$ALPHAID = (rest $ALPHA $APORT "system/status").myID
-# seed alpha into beta so connections are accepted without backoff
-rest $BETA $BPORT "config/devices" "POST" (@{deviceID=$ALPHAID;name="alpha";addresses=@("dynamic")} | ConvertTo-Json -Compress) | Out-Null
-# seed folders into alpha
-foreach ($f in @(@{id="folder-one";label="Design files"}, @{id="folder-two";label="Game captures"}, @{id="team/notes-one";label="team notes"})) {
-    $path = "C:\lane\data-$($f.id -replace '[/\\]','-')"
-    rest $ALPHA $APORT "config/folders" "POST" (@{id=$f.id;label=$f.label;path=$path;devices=@(@{deviceID=$ALPHAID})} | ConvertTo-Json -Compress -Depth 4) | Out-Null
-}
-"folders seeded"
-
-# ---------- lane: fresh profile and start sync ----------
-# point the app at a fresh empty home: banner should offer Start sync
-$FRESH = "C:\lane\freshhome"
-Remove-Item $FRESH -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $FRESH | Out-Null
-# a syncthing home needs a config for paths detection; copy alpha's shape but fresh
-& C:\lane\roosync-engine.exe generate --home="$FRESH" 2>&1 | Out-Null
-[xml]$fcfg = Get-Content "$FRESH\config.xml"
-$fcfg.configuration.gui.address = "127.0.0.1:18513"
-$fcfg.Save("$FRESH\config.xml")
-if (launchapp $FRESH) {
-    if (drv wait_text "Start sync" 12) {
-        if (drv click "Start sync") {
-            $started = $false
-            $deadline = (Get-Date).AddSeconds(30)
-            while ((Get-Date) -lt $deadline) {
-                try { rest $FRESH 18513 "system/status" | Out-Null; $started = $true; break } catch { Start-Sleep 1 }
-            }
-            if ($started) { green "fresh profile and start sync" } else { fail "fresh profile and start sync" "engine never came up on 18513" }
-        } else { fail "fresh profile and start sync" "could not click Start sync" }
-    } else { fail "fresh profile and start sync" "no Start sync banner" }
-} else { fail "fresh profile and start sync" "window never appeared" }
-# stop the fresh engine again
-try { rest $FRESH 18513 "system/shutdown" "POST" | Out-Null } catch {}
-Start-Sleep 2
-
-capture-state "after-fresh"
-"lane-runner checkpoint-1"
-# appended lanes — written into lane-runner.ps1 before the final marker
-
-# ---------- lane: tailscale detection with the real client ----------
-if (launchapp $ALPHA) {
-    Start-Sleep 2
-    if (drv wait_text "Nearby on Tailscale" 15) {
-        green "tailscale detection"
-    } else {
-        fail "tailscale detection" "no Nearby on Tailscale card with the signed-in client"
+function Open-Ui($hdir, $stateName) {
+    Close-Ui
+    $script:uiProc = Start-Owned $EXE @() @{ STHOMEDIR = $hdir; ROOSYNC_STATE_DIR = (Join-Path $Root $stateName); STNODEFAULTFOLDER = '1'; STNORESTART = '1' }
+    Set-PinnedApp $script:uiProc
+    Wait-Until 15 {
+        & $DRIVER wait_window 3 2>$null | Out-Null
+        [bool]($LASTEXITCODE -eq 0)
     }
-} else { fail "tailscale detection" "window never appeared" }
+}
 
-# ---------- lane: pairing and folder sharing ----------
-$tsip = (& 'C:\Program Files\Tailscale\tailscale.exe' ip -4 2>$null | Select-Object -First 1).Trim()
-if (-not $tsip) { fail "pairing" "no tailscale ipv4 on this machine" }
-else {
+$ALPHA = Join-Path $Root 'alpha'
+$BETA = Join-Path $Root 'beta'
+$FRESH = Join-Path $Root 'freshhome'
+$AHOME = Join-Path $Root 'agenthome'
+$APORT = 18511; $BPORT = 18512; $FPORT = 18513; $AGPORT = 18514
+$privateLabel = "Private $leaf"
+$ownedEngineProcs = @()
+$agentProc = $null
+$classRegisteredByUs = $false
+$runKeyByUs = $false
+
+try {
+    if (Get-CimInstance Win32_Process -Filter "Name='roosync.exe' or Name='roosync-engine.exe'" -ErrorAction SilentlyContinue) {
+        throw 'refusing: roosync processes are already running; clean them manually after inspection'
+    }
+    foreach ($k in @('STHOMEDIR', 'ROOSYNC_STATE_DIR', 'STNODEFAULTFOLDER', 'STNORESTART')) {
+        if ([Environment]::GetEnvironmentVariable($k, 'Process')) { throw "refusing: ambient $k is set in the lane environment" }
+    }
+    foreach ($port in @($APORT, $BPORT, $FPORT, $AGPORT, 22100, 22101, 22102, 22103)) {
+        $inuse = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+        if ($inuse) { throw "refusing: port $port already has a listener" }
+    }
+    if (Test-Path 'HKCU:\Software\Classes\roosync') { throw 'refusing: an roosync:// class registration already exists' }
+    $runKey = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+    if ($runKey -and $runKey.PSObject.Properties.Name -contains 'RooSync') { throw 'refusing: a RooSync Run value already exists' }
+    $pathsOut = (& $ENGINE paths 2>$null | Out-String)
+    $defaultCfg = $null
+    if ($pathsOut -match '(?m)^\s*Configuration file\s*:?\s*$\r?\n^\s*(\S.+?)\s*$') { $defaultCfg = $Matches[1] }
+    elseif ($pathsOut -match '(?m)Configuration file\s*:?\s*(\S.+?)\s*$') { $defaultCfg = $Matches[1] }
+    if (-not $defaultCfg) { $defaultCfg = Join-Path $env:LOCALAPPDATA 'Syncthing\config.xml' }
+    if (Test-Path $defaultCfg) { throw "refusing: a default syncthing configuration exists at $defaultCfg; shell activation cannot be isolated safely" }
+    $tsip = (& 'C:\Program Files\Tailscale\tailscale.exe' ip -4 2>$null | Select-Object -First 1)
+    if (-not $tsip) { throw 'refusing: no signed-in Tailscale ipv4 on this machine' }
+    $tsip = $tsip.Trim()
+    if ($tsip -notmatch '^100\.(\d+)\.\d+\.\d+$' -or [int]$Matches[1] -lt 64 -or [int]$Matches[1] -gt 127) { throw "refusing: tailscale address $tsip is not inside 100.64.0.0/10" }
+
+    foreach ($spec in @(@($ALPHA, $APORT, "tcp://${tsip}:22101"), @($BETA, $BPORT, "tcp://${tsip}:22100"), @($FRESH, $FPORT, 'tcp://127.0.0.1:22102'), @($AHOME, $AGPORT, 'tcp://127.0.0.1:22103'))) {
+        $hdir = $spec[0]; $gport = $spec[1]; $listen = $spec[2]
+        New-Item -ItemType Directory -Force -Path $hdir | Out-Null
+        $genEnv = @{ STNODEFAULTFOLDER = '1'; STNORESTART = '1' }
+        $gen = Start-Owned $ENGINE @('generate', "--home=$hdir") $genEnv
+        $gen.WaitForExit(30000) | Out-Null
+        if (-not (Test-Path (Join-Path $hdir 'config.xml'))) { throw "engine generate produced no config in $hdir" }
+        $cfgPath = Join-Path $hdir 'config.xml'
+        $cfg = New-Object System.Xml.XmlDocument
+        $cfg.PreserveWhitespace = $true
+        $cfg.Load($cfgPath)
+        foreach ($xn in @($cfg.ChildNodes)) {
+            if ($xn.NodeType -eq [Xml.XmlNodeType]::Whitespace -or $xn.NodeType -eq [Xml.XmlNodeType]::SignificantWhitespace) { [void]$cfg.RemoveChild($xn) }
+        }
+        if (@($cfg.configuration.SelectNodes('folder')).Count -ne 0) { throw "generated config in $hdir already carries folders" }
+        $cfg.configuration.gui.address = "127.0.0.1:$gport"
+        $opts = $cfg.configuration.options
+        $opts.listenAddress = $listen
+        $opts.relaysEnabled = 'false'
+        $opts.natEnabled = 'false'
+        $opts.globalAnnounceEnabled = 'false'
+        $opts.localAnnounceEnabled = 'false'
+        $xopt = New-Object Xml.XmlWriterSettings
+        $xopt.Indent = $false
+        $xopt.NewLineHandling = [Xml.NewLineHandling]::Entitize
+        $xw = [Xml.XmlWriter]::Create($cfgPath, $xopt)
+        try { $cfg.Save($xw) } finally { $xw.Dispose() }
+    }
+    $engineEnv = @{ STNODEFAULTFOLDER = '1'; STNORESTART = '1' }
+    $alphaEngine = Start-Owned $ENGINE @('serve', "--home=$ALPHA", '--no-browser') $engineEnv
+    $betaEngine = Start-Owned $ENGINE @('serve', "--home=$BETA", '--no-browser') $engineEnv
+    $ownedEngineProcs = @($alphaEngine, $betaEngine)
+    Wait-Rest $ALPHA $APORT
+    Wait-Rest $BETA $BPORT
+    $ALPHAID = (rest $ALPHA $APORT 'system/status').myID
+    $BETAID = (rest $BETA $BPORT 'system/status').myID
+    if (-not $ALPHAID -or -not $BETAID -or $ALPHAID -eq $BETAID) { throw 'refusing: alpha and beta device IDs are empty or identical' }
+    foreach ($spec in @(@($ALPHA, $APORT, $ALPHAID), @($BETA, $BPORT, $BETAID))) {
+        $df = rest $spec[0] $spec[1] 'config/defaults/folder'
+        $selfdev = @($df.devices | Where-Object { $null -ne $_ -and $_.deviceID -eq $spec[2] })
+        if ($selfdev.Count -ne 1) { throw "default folder template does not carry exactly one self device entry for $($spec[2])" }
+        if ($selfdev[0].encryptionPassword -isnot [string] -or $selfdev[0].encryptionPassword.Length -ne 0) { throw 'default folder template contains an unexpected self encryption password' }
+    }
+    rest $BETA $BPORT 'config/devices' 'POST' (@{ deviceID = $ALPHAID; name = 'alpha'; addresses = @("tcp://${tsip}:22101") } | ConvertTo-Json -Compress) | Out-Null
+    foreach ($f in @(@{ id = 'folder-one'; label = 'Design files' }, @{ id = 'folder-two'; label = $privateLabel })) {
+        $data = Join-Path $Root ("data-" + $f.id)
+        New-Item -ItemType Directory -Force -Path $data | Out-Null
+        rest $ALPHA $APORT 'config/folders' 'POST' (@{ id = $f.id; label = $f.label; path = $data; devices = @(@{ deviceID = $ALPHAID }) } | ConvertTo-Json -Compress -Depth 4) | Out-Null
+    }
+
+    $lane = 'fresh profile and start sync'
+    Open-Ui $FRESH 'state-fresh'
+    drv wait_text 'Start sync' 12
+    drv click 'Start sync'
+    Wait-Rest $FRESH $FPORT 30
+    $FRESHID = (rest $FRESH $FPORT 'system/status').myID
+    if (-not $FRESHID -or $FRESHID -eq $ALPHAID -or $FRESHID -eq $BETAID) { throw 'fresh profile device ID is empty or collides' }
+    green 'fresh profile and start sync'
+    try { rest $FRESH $FPORT 'system/shutdown' 'POST' | Out-Null } catch { }
+    Close-Ui
+
+    $lane = 'tailscale detection'
+    Open-Ui $ALPHA 'state-alpha'
+    drv wait_text 'Nearby on Tailscale' 20
+    green 'tailscale detection'
+
+    $lane = 'pairing and folder sharing'
+    drv click 'Settings'
+    drv wait_text 'Invite links' 10
+    drv click 'Open invite links with RooSync'
+    $expectedCmd = '"{0}" open "%1"' -f $EXE
+    Wait-Until 10 {
+        $cmd = $null
+        try { $cmd = (Get-Item 'HKCU:\Software\Classes\roosync\shell\open\command' -ErrorAction Stop).GetValue('') } catch { }
+        if ($cmd -is [string]) { [bool]($cmd -ceq $expectedCmd) } else { [bool]$false }
+    }
+    $classRegisteredByUs = $true
+    Close-Ui
     $invite = "roosync://pair/v1?id=$BETAID&endpoint=${tsip}:22100"
-    # open the invite the way the roosync:// link handler does: the shell
-    # invokes `roosync open <url>` and the window reviews it
-    stopapp
-    $env:STHOMEDIR = $ALPHA
-    $proc = Start-Process -PassThru -FilePath C:\lane\roosync.exe -ArgumentList "open",$invite
-    Set-Content C:\lane\app.pid -Value $proc.Id
-    Start-Sleep -Seconds 4
-    if (-not (drv wait_window 15)) { fail "pairing" "window never appeared for the invite" }
-    elseif (-not (drv wait_text "Connect with this device" 10)) { fail "pairing" "review modal never appeared" }
-    elseif (-not (drv click "Connect")) { fail "pairing" "could not confirm Connect" }
-    else {
-        Start-Sleep 4
-        $devs = rest $ALPHA $APORT "config/devices"
-        $betaEntry = $devs | Where-Object { $_.deviceID -eq $BETAID }
-        if (-not $betaEntry) { fail "pairing" "beta never landed in alpha config" }
+    $preDevs = @(rest $ALPHA $APORT 'config/devices')
+    if (@($preDevs | Where-Object { $_.deviceID -eq $BETAID }).Count -ne 0) { throw 'beta present in alpha config before any consent' }
+    $preFolders = @(rest $ALPHA $APORT 'config/folders')
+    foreach ($fid in @('folder-one', 'folder-two')) {
+        if (@($preFolders | Where-Object { $_.id -eq $fid }).Count -ne 1) { throw "expected exactly one $fid row before pairing" }
+    }
+    $oldEnv = @{}
+    foreach ($k in @('STHOMEDIR', 'ROOSYNC_STATE_DIR', 'STNODEFAULTFOLDER', 'STNORESTART')) {
+        $oldEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+    }
+    [Environment]::SetEnvironmentVariable('STHOMEDIR', $ALPHA, 'Process')
+    [Environment]::SetEnvironmentVariable('ROOSYNC_STATE_DIR', (Join-Path $Root 'state-alpha'), 'Process')
+    [Environment]::SetEnvironmentVariable('STNODEFAULTFOLDER', '1', 'Process')
+    [Environment]::SetEnvironmentVariable('STNORESTART', '1', 'Process')
+    try { Start-Process $invite -ErrorAction Stop } catch { throw "OS could not resolve the registered roosync:// handler: $_" }
+    foreach ($k in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $oldEnv[$k], 'Process') }
+    Wait-Until 15 { [bool](Find-OwnedAppProcess $BETAID) }
+    $reviewCim = Find-OwnedAppProcess $BETAID
+    if (-not $reviewCim) { throw 'review process lost after it appeared' }
+    $review = Get-Process -Id $reviewCim.ProcessId -ErrorAction Stop
+    if ($review.Path -ne $EXE) { throw 'review process image is not the staged binary' }
+    Set-PinnedApp $review
+    drv wait_window 10
+    drv wait_text 'Connect with this device' 10
+    drv wait_text $BETAID 5
+    drv click 'Cancel'
+    Wait-Until 8 {
+        $devs = rest $ALPHA $APORT 'config/devices'
+        [bool](@($devs | Where-Object { $_.deviceID -eq $BETAID }).Count -eq 0)
+    }
+    Wait-TextGone 'Connect with this device' 8
+    drv click 'Folders'
+    drv wait_text $privateLabel 10
+    drv click 'Devices'
+    drv type 'Paste invite link' $invite
+    drv click 'Review pasted invite'
+    drv wait_text 'Connect with this device' 10
+    drv wait_text $BETAID 5
+    drv click 'Connect'
+    Wait-Until 10 {
+        $devs = rest $ALPHA $APORT 'config/devices'
+        [bool](@($devs | Where-Object { $_.deviceID -eq $BETAID }).Count -eq 1)
+    }
+    $entryRows = @((rest $ALPHA $APORT 'config/devices') | Where-Object { $_.deviceID -eq $BETAID })
+    if ($entryRows.Count -ne 1) { throw 'beta entry count is not exactly one after connect' }
+    $entry = $entryRows[0]
+    $addr = @($entry.addresses)
+    if ($addr.Count -ne 1 -or $addr[0] -cne "tcp://${tsip}:22100") { throw "endpoint pin is $($addr -join ',')" }
+    $nets = @($entry.allowedNetworks)
+    if ($nets.Count -ne 1 -or $nets[0] -cne "${tsip}/32") { throw "allowedNetworks is $($nets -join ',')" }
+    if ($entry.autoAcceptFolders) { throw 'autoAcceptFolders true' }
+    if ($entry.introducer) { throw 'introducer true' }
+    $before = @(rest $ALPHA $APORT 'config/folders')
+    foreach ($fid in @('folder-one', 'folder-two')) {
+        $rows = @($before | Where-Object { $_.id -eq $fid })
+        if ($rows.Count -ne 1) { throw "expected exactly one $fid row" }
+        if (@($rows[0].devices | Where-Object { $_.deviceID -eq $BETAID }).Count -ne 0) { throw "$fid shared with beta before any explicit selection" }
+    }
+    drv wait_text 'Share Design files' 10
+    drv click 'Share Design files'
+    drv click 'Share'
+    Wait-Until 10 {
+        $folders = rest $ALPHA $APORT 'config/folders'
+        $rows = @($folders | Where-Object { $_.id -eq 'folder-one' })
+        [bool]($rows.Count -eq 1 -and @($rows[0].devices | Where-Object { $_.deviceID -eq $BETAID }).Count -eq 1)
+    }
+    $folders = @(rest $ALPHA $APORT 'config/folders')
+    $two = @($folders | Where-Object { $_.id -eq 'folder-two' })
+    if ($two.Count -ne 1) { throw 'expected exactly one folder-two row after sharing' }
+    if (@($two[0].devices | Where-Object { $_.deviceID -eq $BETAID }).Count -ne 0) { throw 'folder-two shared with beta without selection' }
+    Stop-OwnedHandle $review
+    green 'pairing and folder sharing'
+
+    $lane = 'presence and rename'
+    Open-Ui $ALPHA 'state-alpha'
+    drv click 'Devices'
+    drv wait_text 'Connected' 45
+    $disp = ((rest $ALPHA $APORT 'config/devices') | Where-Object { $_.deviceID -eq $BETAID }).name
+    if (-not $disp) { throw 'beta entry has no display name' }
+    drv click "More actions for $disp"
+    drv clickprefix 'Rename'
+    drv type 'Device name' 'Bench Box'
+    drv click 'Save'
+    Wait-Until 10 { [bool]((rest $ALPHA $APORT "config/devices/$BETAID").name -eq 'Bench Box') }
+    green 'presence and rename'
+
+    $lane = 'speeds'
+    drv click 'Settings'
+    drv wait_text 'Upload speed' 10
+    drv invokeprefix 'Change upload speed'
+    drv wait_text 'Gentle, 1 MB/s' 6
+    drv click 'Gentle, 1 MB/s'
+    Wait-Until 10 { [bool]((rest $ALPHA $APORT 'config/options').maxSendKbps -eq 1024) }
+    drv invokeprefix 'Change download speed'
+    drv wait_text 'Custom...' 6
+    drv click 'Custom...'
+    drv wait_text 'Kilobytes' 8
+    drv type 'Custom speed in KB/s' '2048'
+    drv click 'Set'
+    Wait-Until 10 { [bool]((rest $ALPHA $APORT 'config/options').maxRecvKbps -eq 2048) }
+    green 'speeds'
+
+    $lane = 'lan restrict and restore'
+    $preOpts = rest $ALPHA $APORT 'config/options'
+    $preShape = @($preOpts.globalAnnounceEnabled, $preOpts.relaysEnabled, $preOpts.natEnabled)
+    $priorNets = @((rest $ALPHA $APORT "config/devices/$BETAID").allowedNetworks)
+    drv click 'Toggle only sync on this network'
+    Wait-Until 10 {
+        $nets = @((rest $ALPHA $APORT "config/devices/$BETAID").allowedNetworks)
+        [bool]($nets.Count -eq 2 -and $nets[0] -ceq '!0.0.0.0/0' -and $nets[1] -ceq '!::/0')
+    }
+    Wait-Until 10 {
+        $opts = rest $ALPHA $APORT 'config/options'
+        [bool]($opts.globalAnnounceEnabled -eq $false -and $opts.relaysEnabled -eq $false -and $opts.natEnabled -eq $false)
+    }
+    drv click 'Toggle only sync on this network'
+    Wait-Until 10 {
+        $nets = @((rest $ALPHA $APORT "config/devices/$BETAID").allowedNetworks)
+        [bool]($nets.Count -eq $priorNets.Count -and (($nets -join '|') -ceq ($priorNets -join '|')))
+    }
+    Wait-Until 10 {
+        $opts = rest $ALPHA $APORT 'config/options'
+        [bool]($opts.globalAnnounceEnabled -eq $preShape[0] -and $opts.relaysEnabled -eq $preShape[1] -and $opts.natEnabled -eq $preShape[2])
+    }
+    green 'lan restrict and restore'
+
+    $lane = 'schedule pause'
+    drv invokeprefix 'When to sync'
+    drv wait_text 'During set hours' 6
+    drv click 'During set hours'
+    drv click 'Edit hours'
+    drv wait_text 'Until' 8
+    $now = Get-Date
+    $startH = $now.AddHours(2); $endH = $now.AddHours(3)
+    if ($startH.Day -ne $now.Day) { $startH = $now.AddHours(-3); $endH = $now.AddHours(-2) }
+    drv type 'From, 24-hour, for example 23:00' $startH.ToString('HH:mm')
+    drv type 'Until' $endH.ToString('HH:mm')
+    drv click 'Save'
+    Wait-Until 12 {
+        $folders = @(rest $ALPHA $APORT 'config/folders')
+        $paused = @($folders | Where-Object { $_.paused -eq $true })
+        [bool]($folders.Count -ge 2 -and $paused.Count -eq $folders.Count)
+    }
+    green 'schedule pause'
+    drv invokeprefix 'When to sync'
+    drv wait_text 'Anytime' 5
+    drv click 'Anytime'
+    Wait-Until 10 {
+        $folders = @(rest $ALPHA $APORT 'config/folders')
+        [bool](@($folders | Where-Object { $_.paused -eq $true }).Count -eq 0)
+    }
+
+    $lane = 'login item on and off'
+    $expectedRun = '"{0}" agent' -f $EXE
+    drv click 'Toggle start at sign-in'
+    Wait-Until 10 {
+        $rk = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+        if (-not ($rk -and $rk.PSObject.Properties.Name -contains 'RooSync')) { [bool]$false }
+        else { [bool]($rk.RooSync -ceq $expectedRun) }
+    }
+    $runKeyByUs = $true
+    drv click 'Toggle start at sign-in'
+    Wait-Until 10 {
+        $rk = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+        [bool](-not ($rk -and $rk.PSObject.Properties.Name -contains 'RooSync'))
+    }
+    $runKeyByUs = $false
+    green 'login item on and off'
+
+    $lane = 'firewall banner and allow'
+    $enginePlain = $ENGINE
+    $existing = Get-NetFirewallRule -Direction Inbound -Action Allow -ErrorAction SilentlyContinue | ForEach-Object {
+        $app = $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+        if ($app -and $app.Program -eq $enginePlain) { $_ }
+    }
+    if ($existing) { throw 'an inbound allow rule for this exact engine already exists before the lane' }
+    drv click 'Devices'
+    drv wait_text 'Allow RooSync through Windows Firewall' 15
+    drv click 'Allow RooSync through Windows Firewall'
+    Wait-Until 45 {
+        $hit = Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue | ForEach-Object {
+            $app = $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+            if ($app -and $app.Program -eq $enginePlain) { $_ }
+        }
+        [bool]([bool]$hit)
+    }
+    Wait-TextGone 'Allow RooSync through Windows Firewall' 15
+    green 'firewall banner and allow'
+    Close-Ui
+
+    $lane = 'agent restarts a killed engine'
+    $agentState = Join-Path $Root 'state-agent'
+    $agentProc = Start-Owned $EXE @('agent') @{ STHOMEDIR = $AHOME; ROOSYNC_STATE_DIR = $agentState; STNODEFAULTFOLDER = '1'; STNORESTART = '1' }
+    Wait-Rest $AHOME $AGPORT 40
+    $agentMyId = (rest $AHOME $AGPORT 'system/status').myID
+    if (-not $agentMyId) { throw 'agent profile device ID is empty' }
+    foreach ($id in @($ALPHAID, $BETAID, $FRESHID)) { if ($agentMyId -eq $id) { throw 'agent profile device ID collides with another fixture profile' } }
+    $pidPath = Join-Path $agentState 'engine.pid'
+    Wait-Until 10 { [bool](Test-Path $pidPath) }
+    $oldPid = [int](Get-Content $pidPath -Raw).Trim()
+    $engineProc = Get-CimInstance Win32_Process -Filter "ProcessId=$oldPid"
+    if (-not $engineProc) { throw "engine.pid $oldPid is not a live process" }
+    if ($engineProc.ExecutablePath -ne $ENGINE) { throw "engine.pid $oldPid image is $($engineProc.ExecutablePath), not our engine" }
+    if ($engineProc.ParentProcessId -ne $agentProc.Id) { throw "engine $oldPid parent is $($engineProc.ParentProcessId), not our agent $($agentProc.Id)" }
+    if ($engineProc.CommandLine -notlike "*serve*--home*$AHOME*--no-browser*") { throw "engine $oldPid command line is not our unique home: $($engineProc.CommandLine)" }
+    Wait-Until 20 {
+        $conns = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $AGPORT -State Listen -ErrorAction SilentlyContinue)
+        [bool]($conns.Count -eq 1 -and $conns[0].OwningProcess -eq $oldPid)
+    }
+    Stop-Process -Id $oldPid -Force -ErrorAction Stop
+    Wait-Until 20 {
+        if (-not (Test-Path $pidPath)) { [bool]$false }
         else {
-            $pin = "$($betaEntry.addresses -join ',')"
-            $problems = @()
-            if ($pin -notmatch [regex]::escape("${tsip}:22100")) { $problems += "endpoint pin is $pin" }
-            if ($betaEntry.autoAcceptFolders) { $problems += "autoAcceptFolders true" }
-            if ($betaEntry.introducer) { $problems += "introducer true" }
-            if ($problems.Count -eq 0) {
-                # sharing: exact membership
-                if (-not (drv clickprefix "Choose folders for")) { fail "pairing" "no choose folders button" }
-                elseif (-not (drv wait_text "Which folders should" 10)) { fail "pairing" "choose folders never opened" }
-                else {
-                    foreach ($row in @("Share Design files", "Share Game captures", "Share team notes")) {
-                        if (-not (drv click $row)) { fail "pairing" "could not check $row" }
-                        Start-Sleep -Milliseconds 400
-                    }
-                    if (-not (drv click "Share")) { fail "pairing" "could not click Share" }
-                    else {
-                        Start-Sleep 4
-                        $folders = rest $ALPHA $APORT "config/folders"
-                        $ok = $true
-                        foreach ($fid in @("folder-one", "folder-two", "team/notes-one")) {
-                            $f = $folders | Where-Object { $_.id -eq $fid }
-                            $ids = @($f.devices | ForEach-Object { $_.deviceID })
-                            if ($ids -notcontains $BETAID) { $ok = $false; fail "pairing" "$fid missing beta ($($ids -join ','))" }
-                        }
-                        if ($ok) { green "pairing and folder sharing" }
-                    }
-                }
-            } else { fail "pairing" ($problems -join "; ") }
+            $candidate = [int](Get-Content $pidPath -Raw).Trim()
+            [bool]($candidate -ne $oldPid)
         }
     }
+    $newPid = [int](Get-Content $pidPath -Raw).Trim()
+    if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) { throw "original engine $oldPid still running" }
+    $newProc = Get-CimInstance Win32_Process -Filter "ProcessId=$newPid"
+    if (-not $newProc) { throw "replacement engine $newPid is not a live process" }
+    if ($newProc.ExecutablePath -ne $ENGINE) { throw "replacement engine image is $($newProc.ExecutablePath)" }
+    if ($newProc.ParentProcessId -ne $agentProc.Id) { throw "replacement engine parent is not our agent" }
+    if ($newProc.CommandLine -notlike "*serve*--home*$AHOME*--no-browser*") { throw 'replacement engine command line is not our unique home' }
+    Wait-Until 40 {
+        $conns = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $AGPORT -State Listen -ErrorAction SilentlyContinue)
+        if (-not ($conns.Count -eq 1 -and $conns[0].OwningProcess -eq $newPid)) { [bool]$false }
+        else {
+            try {
+                $st = rest $AHOME $AGPORT 'system/status'
+                [bool]($st.myID -eq $agentMyId)
+            } catch { [bool]$false }
+        }
+    }
+    $afterId = (rest $AHOME $AGPORT 'system/status').myID
+    if ($afterId -ne $agentMyId) { throw 'device ID changed across the engine restart' }
+    green 'agent restarts a killed engine'
+    exit 0
+} catch {
+    Emit ("FAIL {0}: {1}" -f $lane, ($_.Exception.Message -replace '\s+', ' '))
+    exit 1
+} finally {
+    Close-Ui
+    if ($agentProc) { Stop-OwnedHandle $agentProc }
+    foreach ($spec in @(@($ALPHA, $APORT), @($BETA, $BPORT), @($FRESH, $FPORT), @($AHOME, $AGPORT))) {
+        try { rest $spec[0] $spec[1] 'system/shutdown' 'POST' | Out-Null } catch { }
+    }
+    foreach ($p in $ownedEngineProcs) { Stop-OwnedHandle $p }
+    try {
+        if ($classRegisteredByUs -and (Test-Path 'HKCU:\Software\Classes\roosync')) {
+            $cmd = (Get-Item 'HKCU:\Software\Classes\roosync\shell\open\command' -ErrorAction SilentlyContinue).GetValue('')
+            if ($cmd -ceq ('"{0}" open "%1"' -f $EXE)) {
+                Remove-Item 'HKCU:\Software\Classes\roosync' -Recurse -Force
+            }
+        }
+    } catch { }
+    try {
+        if ($runKeyByUs) {
+            $rk = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+            if ($rk -and $rk.PSObject.Properties.Name -contains 'RooSync' -and $rk.RooSync -ceq ('"{0}" agent' -f $EXE)) {
+                Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'RooSync'
+            }
+        }
+    } catch { }
 }
-capture-state "after-pairing"
-"lane-runner checkpoint-2"
-
-# ---------- lane: presence and rename ----------
-if (launchapp $ALPHA) {
-    if (-not (drv click "Devices")) { Start-Sleep 1 }
-    $connected = $false
-    $deadline = (Get-Date).AddSeconds(40)
-    while ((Get-Date) -lt $deadline) {
-        if (drv wait_text "Connected" 3) { $connected = $true; break }
-        Start-Sleep 2
-    }
-    if (-not $connected) { fail "presence" "beta never showed connected" }
-    else {
-        # rename: overflow menu needs the exact device row; use the REST-visible current name
-        $names = rest $ALPHA $APORT "config/devices"
-        $betaEntry = $names | Where-Object { $_.deviceID -eq $BETAID }
-        $disp = $betaEntry.name
-        if (-not $disp) { $disp = ($BETAID -replace '-','').Substring(0,14) }
-        if (-not (drv click "More actions for $disp")) { fail "presence" "no overflow for $disp" ; & C:\lane\uiadriver.exe dump }
-        else {
-            Start-Sleep 1
-            if (-not (drv clickprefix "Rename")) { fail "presence" "no rename item" }
-            elseif (-not (drv type "Device name" "Bench Box")) { fail "presence" "could not type the new name" }
-            elseif (-not (drv click "Save")) { fail "presence" "could not save rename" }
-            else {
-                Start-Sleep 3
-                $after = rest $ALPHA $APORT "config/devices/$BETAID"
-                if ($after.name -eq "Bench Box") { green "presence and rename" } else { fail "presence" "rename did not stick ($($after.name))" }
-            }
-        }
-    }
-} else { fail "presence" "window never appeared" }
-capture-state "after-presence"
-"lane-runner checkpoint-3"
-# ---------- lane: settings values, speeds, lan, schedule ----------
-if (launchapp $ALPHA) {
-    if (-not (drv click "Settings")) { fail "settings" "settings tab never opened" }
-    elseif (-not (drv wait_text "Upload speed" 10)) { fail "settings" "speed rows missing" }
-    else {
-        # speeds: gentle upload
-        if (-not (drv clickprefix "Change upload speed")) { fail "settings" "upload combo missing" }
-        elseif (-not (drv wait_text "Gentle, 1 MB/s" 6)) { fail "settings" "upload popup never opened" }
-        else {
-            if (-not (drv click "Gentle, 1 MB/s")) { fail "settings" "could not pick Gentle" }
-            else {
-                Start-Sleep 3
-                $opts = rest $ALPHA $APORT "config/options"
-                if ($opts.maxSendKbps -ne 1024) { fail "settings" "maxSendKbps not 1024 ($($opts.maxSendKbps))" }
-                else {
-                    # custom download
-                    if (-not (drv clickprefix "Change download speed")) { fail "settings" "download combo missing" }
-                    elseif (-not (drv wait_text "Custom..." 6)) { fail "settings" "download popup never opened" }
-                    else {
-                        if (-not (drv click "Custom...")) { fail "settings" "no custom entry" }
-                        elseif (-not (drv wait_text "Kilobytes" 8)) { fail "settings" "custom modal missing" }
-                        elseif (-not (drv type "Custom speed in KB/s" "2048")) { fail "settings" "could not type custom speed" }
-                        elseif (-not (drv click "Set")) { fail "settings" "could not set custom speed" }
-                        else {
-                            Start-Sleep 3
-                            $opts = rest $ALPHA $APORT "config/options"
-                            if ($opts.maxRecvKbps -ne 2048) { fail "settings" "maxRecvKbps not 2048 ($($opts.maxRecvKbps))" }
-                            else { green "speeds" }
-                        }
-                    }
-                }
-            }
-        }
-        # lan only restrict/restore
-        if (-not (drv click "Toggle only sync on this network")) { fail "lan" "no lan-only switch" }
-        else {
-            Start-Sleep 3
-            $opts = rest $ALPHA $APORT "config/options"
-            $restricted = (-not $opts.localAnnounceEnabled) -or ($opts.localAnnounceEnabled -eq $false)
-            Start-Sleep 1
-            if (-not (drv click "Toggle only sync on this network")) { fail "lan" "could not restore lan-only" }
-            else {
-                Start-Sleep 3
-                $opts2 = rest $ALPHA $APORT "config/options"
-                if ($opts2.localAnnounceEnabled -eq $true) { green "lan restrict and restore" } else { fail "lan" "local announce did not restore" }
-            }
-        }
-        # schedule pause: pick during set hours, then edit the window so now falls outside it
-        if (-not (drv clickprefix "When to sync")) { fail "schedule" "no when-to-sync combo" }
-        elseif (-not (drv wait_text "During set hours" 6)) { fail "schedule" "schedule popup never opened" }
-        elseif (-not (drv click "During set hours")) { fail "schedule" "could not pick during set hours" }
-        else {
-            Start-Sleep 2
-            if (-not (drv click "Edit hours")) { fail "schedule" "could not open the hours modal" }
-            elseif (-not (drv wait_text "Until" 8)) { fail "schedule" "hours modal never appeared" }
-            else {
-                $now = Get-Date
-                $startH = $now.AddHours(2); $endH = $now.AddHours(3)
-                if ($startH.Day -ne $now.Day) { $startH = $now.AddHours(-3); $endH = $now.AddHours(-2) }
-                $STARTHOUR = $startH.ToString("HH:mm"); $ENDHOUR = $endH.ToString("HH:mm")
-                if (-not (drv type "From, 24-hour, for example 23:00" $STARTHOUR)) { fail "schedule" "could not type the start hour" }
-                elseif (-not (drv type "Until" $ENDHOUR)) { fail "schedule" "could not type the end hour" }
-                elseif (-not (drv click "Save")) { fail "schedule" "could not save the hours" }
-                else {
-                    Start-Sleep 6
-                    $folders = rest $ALPHA $APORT "config/folders"
-                    $anyPaused = @($folders | Where-Object { $_.paused -eq $true }).Count -gt 0
-                    if ($anyPaused) {
-                        green "schedule pause"
-                    } else {
-                        fail "schedule" "folders never paused during set hours"
-                    }
-                    # restore anytime
-                    drv clickprefix "When to sync" | Out-Null
-                    if (drv wait_text "Anytime" 5) { drv click "Anytime" | Out-Null }
-                    Start-Sleep 2
-                }
-            }
-        }
-    }
-} else { fail "settings" "window never appeared" }
-capture-state "after-settings"
-"lane-runner checkpoint-4"
-
-# ---------- lane: login item ----------
-if (launchapp $ALPHA) {
-    if (-not (drv click "Settings")) { }
-    Start-Sleep 1
-    if (-not (drv click "Toggle start at sign-in")) { fail "login item" "no start-at-sign-in switch" }
-    else {
-        Start-Sleep 3
-        $run = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
-        $has = ($run.PSObject.Properties.Name | Where-Object { $_ -match "roosync" }).Count -gt 0
-        if (-not $has) { fail "login item" "HKCU Run has no roosync value after toggling on" }
-        else {
-            if (-not (drv click "Toggle start at sign-in")) { fail "login item" "could not toggle back off" }
-            else {
-                Start-Sleep 3
-                $run2 = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
-                $still = ($run2.PSObject.Properties.Name | Where-Object { $_ -match "roosync" }).Count -gt 0
-                if ($still) { fail "login item" "HKCU Run value survived toggling off" }
-                else { green "login item on and off" }
-            }
-        }
-    }
-} else { fail "login item" "window never appeared" }
-capture-state "after-loginitem"
-"lane-runner checkpoint-5"
-
-
-# ---------- lane: firewall banner, allow, rule ----------
-if (launchapp $ALPHA) {
-    drv click "Devices" | Out-Null
-    Start-Sleep 2
-    if (-not (drv wait_text "Allow RooSync through Windows Firewall" 15)) { fail "firewall" "banner never appeared with no rule in place" }
-    elseif (-not (drv click "Allow RooSync through Windows Firewall")) { fail "firewall" "could not click Allow" }
-    else {
-        $ruleUp = $false
-        $deadline = (Get-Date).AddSeconds(40)
-        while ((Get-Date) -lt $deadline) {
-            $hit = Get-NetFirewallRule -Direction Inbound -Action Allow -ErrorAction SilentlyContinue | ForEach-Object { $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue } | Where-Object { $_.Program -eq 'C:\lane\roosync-engine.exe' } | Select-Object -First 1
-            if ($hit) { $ruleUp = $true; break }
-            Start-Sleep 2
-        }
-        if (-not $ruleUp) { fail "firewall" "no inbound rule for the engine after Allow" }
-        else {
-            Start-Sleep 3
-            if (drv wait_text "Allow RooSync through Windows Firewall" 6) { fail "firewall" "banner still visible after the rule exists" }
-            else { green "firewall banner and allow" }
-        }
-    }
-} else { fail "firewall" "window never appeared" }
-capture-state "after-firewall"
-"lane-runner checkpoint-5b"
-
-# ---------- lane: agent restarts a killed engine ----------
-# like the linux lane: a dedicated home, the agent started explicitly,
-# then the engine is killed and must come back
-$AHOME = "C:\lane\agenthome"
-Remove-Item $AHOME -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $AHOME | Out-Null
-Copy-Item "$ALPHA\*" $AHOME -Recurse -Force
-[xml]$acfg = Get-Content "$AHOME\config.xml"
-$acfg.configuration.gui.address = "127.0.0.1:18514"
-$acfg.Save("$AHOME\config.xml")
-Remove-Item "$AHOME\index-v2" -Recurse -Force -ErrorAction SilentlyContinue
-$env:STHOMEDIR = $AHOME
-$agentProc = Start-Process -PassThru -FilePath C:\lane\roosync.exe -ArgumentList "agent" -WindowStyle Hidden
-$agentUp = $false
-$deadline = (Get-Date).AddSeconds(40)
-while ((Get-Date) -lt $deadline) {
-    try { rest $AHOME 18514 "system/status" | Out-Null; $agentUp = $true; break } catch { Start-Sleep 1 }
-}
-if (-not $agentUp) { fail "agent restart" "agent never brought the engine up on the copied profile" }
-else {
-    $engine = Get-CimInstance Win32_Process -Filter "Name='roosync-engine.exe'" | Where-Object { $_.CommandLine -match [regex]::escape($AHOME) }
-    if (-not $engine) { fail "agent restart" "no engine process found for the agent home" }
-    else {
-        foreach ($proc in $engine) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
-        $back = $false
-        $deadline = (Get-Date).AddSeconds(60)
-        while ((Get-Date) -lt $deadline) {
-            try { rest $AHOME 18514 "system/status" | Out-Null; $back = $true; break } catch { Start-Sleep 2 }
-        }
-        if ($back) { green "agent restarts a killed engine" } else { fail "agent restart" "engine never came back after kill" }
-    }
-}
-Stop-Process -Id $agentProc.Id -Force -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "Name='roosync-engine.exe'" | Where-Object { $_.CommandLine -match [regex]::escape($AHOME) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-"lane-runner checkpoint-6"
-
-# cleanup engines at the end
-Get-Process roosync -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-"lane-runner done"

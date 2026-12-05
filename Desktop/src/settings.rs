@@ -1,6 +1,17 @@
+use chrono::{Local, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+pub struct NetworkBeforeLanOnly {
+    #[serde(rename = "globalAnnounceEnabled")]
+    pub global_announce_enabled: bool,
+    #[serde(rename = "relaysEnabled")]
+    pub relays_enabled: bool,
+    #[serde(rename = "natEnabled")]
+    pub nat_enabled: bool,
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PersistedSettings {
@@ -18,6 +29,8 @@ pub struct PersistedSettings {
     pub lan_only: bool,
     #[serde(rename = "originalNetworks", default)]
     pub original_networks: HashMap<String, Vec<String>>,
+    #[serde(rename = "networkBeforeLanOnly", default, skip_serializing_if = "Option::is_none")]
+    pub network_before_lan_only: Option<NetworkBeforeLanOnly>,
 }
 
 fn default_start() -> i64 {
@@ -37,6 +50,7 @@ impl Default for PersistedSettings {
             policy_paused_folders: Vec::new(),
             lan_only: false,
             original_networks: HashMap::new(),
+            network_before_lan_only: None,
         }
     }
 }
@@ -95,23 +109,7 @@ pub fn mutate_settings(mutate: impl FnOnce(&mut PersistedSettings)) -> Result<Pe
 }
 
 pub fn minutes_of_day_now() -> i64 {
-    minutes_of_day(&chrono_free_now())
-}
-
-fn chrono_free_now() -> (i64, i64, i64, i64, i64) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let days = secs.div_euclid(86400);
-    let day_secs = secs.rem_euclid(86400);
-    let hour = day_secs / 3600;
-    let minute = (day_secs % 3600) / 60;
-    (days, day_secs, hour, minute, secs)
-}
-
-pub fn minutes_of_day(now: &(i64, i64, i64, i64, i64)) -> i64 {
-    now.2 * 60 + now.3
+    i64::from(Local::now().num_seconds_from_midnight() / 60)
 }
 
 pub fn outside_sync_window(settings: &PersistedSettings) -> bool {

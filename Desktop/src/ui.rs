@@ -249,6 +249,7 @@ enum Command {
     ToggleLocalAnnounce(bool),
     ToggleRelays(bool),
     ToggleRegister(bool),
+    RegisterLinks,
     SetMyName(String),
     LoadFolderStatus,
     OpenAdvanced,
@@ -565,11 +566,20 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    if let Ok(binary) = roosync::syncconfig::find_binary(&roosync::tailscale::tailscale_binary_candidates()) {
+                    let signin: Result<(), String> = (|| {
+                        let binary = roosync::syncconfig::find_binary(&roosync::tailscale::tailscale_binary_candidates())?;
                         let ipn = std::path::Path::new(&binary).with_file_name("tailscale-ipn.exe");
-                        if ipn.exists() {
-                            let _ = std::process::Command::new(ipn).spawn();
+                        if !ipn.exists() {
+                            return Err(format!("the Tailscale app is missing at {}", ipn.display()));
                         }
+                        std::process::Command::new(&ipn)
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|e| format!("could not open the Tailscale app: {}", e))
+                    })();
+                    if let Err(e) = signin {
+                        send(&tx, Event::Message(e));
+                        continue;
                     }
                 }
                 send(&tx, Event::State(Box::new(build_state())));
@@ -579,10 +589,10 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 send(&tx, Event::Message("The Tailscale download page is open. This window updates when Tailscale is ready.".into()));
             }
             Command::AllowFirewall => {
-                if let Ok(bin) = roosync::engine::engine_binary() {
-                    let _ = roosync::firewall::request_allow_rule(&bin);
-                }
-                send(&tx, Event::State(Box::new(build_state())));
+                let outcome = roosync::engine::engine_binary()
+                    .map_err(|e| e.to_string())
+                    .and_then(|bin| roosync::firewall::request_allow_rule(&bin));
+                send_state_with_settings(&tx, outcome.err());
             }
             Command::GenerateInvite => match roosync::pair::generate_invite() {
                 Ok(invite) => send(&tx, Event::InviteCopied(invite.url())),
@@ -740,7 +750,12 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 send_state_with_settings(&tx, outcome.err());
             }
             Command::ToggleRelays(on) => {
-                let outcome = patch_options(&serde_json::json!({ "relaysEnabled": on }));
+                let outcome = roosync::policy::with_lan_lock(|| {
+                    if on && roosync::settings::load_settings()?.lan_only {
+                        return Err("relays stay off while Only sync on this network is on".into());
+                    }
+                    patch_options(&serde_json::json!({ "relaysEnabled": on }))
+                });
                 send_state_with_settings(&tx, outcome.err());
             }
             Command::ToggleRegister(on) => {
@@ -750,6 +765,12 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                     roosync::register::unregister_agent()
                 };
                 send_state_with_settings(&tx, result.err());
+            }
+            Command::RegisterLinks => {
+                let outcome = roosync::register::register_url_handler()
+                    .map(|_| "RooSync is registered to open invite links.".to_owned())
+                    .unwrap_or_else(|e| e);
+                send(&tx, Event::Message(outcome));
             }
             Command::LoadFolderStatus => {
                 send(&tx, Event::FolderStatusLines(build_folder_status_lines()));
@@ -1554,18 +1575,14 @@ impl RoosyncApp {
                         "Anytime".to_string()
                     };
                     let mut choice = if enabled { 1 } else { 0 };
-                    let combo = egui::ComboBox::from_id_salt("when-to-sync")
-                        .selected_text(egui::RichText::new(&current).size(14.0))
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_value(&mut choice, 0, "Anytime").clicked() {
-                                ui.memory_mut(|mem| mem.close_popup());
-                            }
-                            if ui.selectable_value(&mut choice, 1, "During set hours").clicked() {
-                                ui.memory_mut(|mem| mem.close_popup());
-                            }
-                        });
-                    access_label(ui.ctx(), combo.response.id, &format!("When to sync, currently {}", current));
-                    access_combo(ui, &combo.response);
+                    chooser(ui, "when-to-sync", &current, &format!("When to sync, currently {}", current), |ui| {
+                        if ui.selectable_value(&mut choice, 0, "Anytime").clicked() {
+                            ui.memory_mut(|mem| mem.close_popup());
+                        }
+                        if ui.selectable_value(&mut choice, 1, "During set hours").clicked() {
+                            ui.memory_mut(|mem| mem.close_popup());
+                        }
+                    });
                     if choice == 0 && enabled {
                         actions.push(Command::ToggleSchedule(false));
                     }
@@ -1625,22 +1642,18 @@ impl RoosyncApp {
                         };
                         let mut pick: i64 = -1;
                         let speed_label = if *upload { "Change upload speed" } else { "Change download speed" };
-                        let combo = egui::ComboBox::from_id_salt(format!("speed-{}", upload))
-                            .selected_text(egui::RichText::new(current.clone()).size(14.0))
-                            .show_ui(ui, |ui| {
-                                for (label, value) in [("No limit", 0i64), ("Gentle, 1 MB/s", 1024), ("Balanced, 5 MB/s", 5120)] {
-                                    if ui.selectable_label(kbps == value, label).clicked() {
-                                        pick = value;
-                                        ui.memory_mut(|mem| mem.close_popup());
-                                    }
-                                }
-                                if ui.selectable_label(false, "Custom...").clicked() {
-                                    pick = -2;
+                        chooser(ui, &format!("speed-{}", upload), &current, &format!("{}, currently {}", speed_label, current), |ui| {
+                            for (label, value) in [("No limit", 0i64), ("Gentle, 1 MB/s", 1024), ("Balanced, 5 MB/s", 5120)] {
+                                if ui.selectable_label(kbps == value, label).clicked() {
+                                    pick = value;
                                     ui.memory_mut(|mem| mem.close_popup());
                                 }
-                            });
-                        access_label(ui.ctx(), combo.response.id, &format!("{}, currently {}", speed_label, current));
-                        access_combo(ui, &combo.response);
+                            }
+                            if ui.selectable_label(false, "Custom...").clicked() {
+                                pick = -2;
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                        });
                         if pick >= 0 {
                             actions.push(Command::SetSpeed { upload: *upload, kbps: pick });
                         } else if pick == -2 {
@@ -1679,7 +1692,7 @@ impl RoosyncApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let on = self.state.relays;
                     let response = switch_widget(ui, on, "Toggle use relays");
-                    if response.clicked() {
+                    if response.clicked() && !(!on && self.state.settings.lan_only) {
                         actions.push(Command::ToggleRelays(!on));
                     }
                 });
@@ -1740,6 +1753,25 @@ impl RoosyncApp {
                 });
             });
             ui.add_space(4.0);
+            if cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
+                card_separator(ui);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Invite links").size(14.0));
+                        ui.label(egui::RichText::new("Open roosync:// pairing invites with this app.").size(12.5).color(caption_color(dark)));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button = secondary_button(ui, "Set up");
+                        access_label(ui.ctx(), button.id, "Open invite links with RooSync");
+                        if button.clicked() {
+                            actions.push(Command::RegisterLinks);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
         });
         ui.add_space(16.0);
 
@@ -2187,6 +2219,31 @@ fn access_text_value(ui: &egui::Ui, id: egui::Id, target: &mut String) {
 
 // Combos open and close through accessibility: advertise Expand and Collapse
 // on the widget node and treat their requests like the click that toggles the popup.
+fn chooser(ui: &mut egui::Ui, salt: &str, current: &str, access: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    #[cfg(target_os = "windows")]
+    {
+        let button = secondary_button(ui, current);
+        ui.ctx().accesskit_node_builder(button.id, |node| {
+            node.set_label(access.to_string());
+            node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        });
+        let popup_id = egui::Id::new(salt).with("popup");
+        if button.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        egui::popup::popup_below_widget(ui, popup_id, &button, egui::popup::PopupCloseBehavior::CloseOnClick, contents);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let combo = egui::ComboBox::from_id_salt(salt)
+            .selected_text(egui::RichText::new(current).size(14.0))
+            .show_ui(ui, contents);
+        access_label(ui.ctx(), combo.response.id, access);
+        access_combo(ui, &combo.response);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn access_combo(ui: &egui::Ui, response: &egui::Response) {
     let popup_id = response.id.with("popup");
     let open = ui.memory(|mem| mem.is_popup_open(popup_id));
