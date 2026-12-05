@@ -1,0 +1,126 @@
+name: desktop-invite
+
+on:
+  push:
+    paths:
+      - 'Desktop/**'
+      - 'Scripts/e2e-desktop-invite.sh'
+      - '.github/workflows/desktop-invite.yml'
+  pull_request:
+    paths:
+      - 'Desktop/**'
+      - 'Scripts/e2e-desktop-invite.sh'
+      - '.github/workflows/desktop-invite.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - name: fetch pinned stock syncthing v2.1.7
+        run: |
+          curl -fsSL -o /tmp/syncthing.tar.gz https://github.com/syncthing/syncthing/releases/download/v2.1.7/syncthing-linux-amd64-v2.1.7.tar.gz
+          echo '2edc416e7ed136b7c858ed5f3f02a3b8316589605e54c380228ceea7acbf0142  /tmp/syncthing.tar.gz' | sha256sum -c -
+          mkdir -p /tmp/syncthing-bin
+          tar -xzf /tmp/syncthing.tar.gz -C /tmp/syncthing-bin --strip-components=1 syncthing-linux-amd64-v2.1.7/syncthing
+      - name: run the invite smoke in private network and PID namespaces
+        run: sudo -n unshare --mount --pid --fork --mount-proc --net env ROOSYNC_NS_OUTER="$(readlink /proc/self/ns/net)" ROOSYNC_NS_INNER=1 SYNCTHING_BIN=/tmp/syncthing-bin/syncthing bash Scripts/e2e-desktop-invite.sh
+      - name: unpack Ubuntu's packaged syncthing v1 without installing it
+        run: |
+          sudo -n apt-get update -qq
+          mkdir -p /tmp/syncthing-v1
+          (cd /tmp/syncthing-v1 && apt-get download syncthing && dpkg-deb -x syncthing_*.deb root)
+      - name: run the invite smoke against syncthing v1
+        run: sudo -n unshare --mount --pid --fork --mount-proc --net env ROOSYNC_NS_OUTER="$(readlink /proc/self/ns/net)" ROOSYNC_NS_INNER=1 SYNCTHING_BIN=/tmp/syncthing-v1/root/usr/bin/syncthing bash Scripts/e2e-desktop-invite.sh
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - name: find the app-bundled Syncthing CLI at its documented path
+        run: |
+          fixture_home="$RUNNER_TEMP/roosync-home"
+          app="$fixture_home/Applications/Syncthing.app/Contents/Resources/syncthing"
+          mkdir -p "$app"
+          cat > "$app/syncthing" <<'EOF'
+          #!/bin/sh
+          [ "$*" = paths ] || exit 1
+          printf 'Configuration file:\n\t/nonexistent/roosync-fixture/config.xml\n'
+          EOF
+          chmod 755 "$app/syncthing"
+          set +e
+          HOME="$fixture_home" PATH=/usr/bin:/bin Desktop/target/debug/roosync invite 2>err.txt
+          code=$?
+          set -e
+          cat err.txt
+          [ "$code" = 1 ] && grep -Fq 'could not read the Syncthing configuration' err.txt
+
+  build-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - name: find the per-user Syncthing install at its documented path
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'invite-profile'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Syncthing'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $src = Join-Path $env:RUNNER_TEMP 'RooSyncFixture.cs'
+          $source = @'
+          using System;
+          public static class FixturePaths {
+              public static int Main(string[] args) {
+                  if (args.Length == 1 && args[0] == "paths") {
+                      Console.Out.Write("Configuration file:\n\tC:\\nonexistent\\roosync-fixture\\config.xml\n");
+                      return 0;
+                  }
+                  string sentinel = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "roosync-fixture-ready");
+                  System.IO.File.WriteAllText(sentinel, "ready");
+                  System.Threading.Thread.Sleep(60000);
+                  return 0;
+              }
+          }
+          '@
+          $source | Set-Content -LiteralPath $src -Encoding utf8
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $csc /nologo /target:exe "/out:$dir\syncthing.exe" $src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:SystemRoot\System32"
+          $err = & .\Desktop\target\debug\roosync.exe invite 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Output $err
+          if ($code -ne 1 -or $err -notmatch 'could not read the Syncthing configuration') { exit 1 }
+
+          $fakehome = Join-Path $env:RUNNER_TEMP 'fixture-home'
+          New-Item -ItemType Directory -Force $fakehome | Out-Null
+          @('<configuration><gui><address>127.0.0.1:not-a-port</address><apikey>fixturefixturefixturefixture</apikey></gui></configuration>') | Set-Content -LiteralPath (Join-Path $fakehome 'config.xml') -Encoding utf8
+          $sentinel = Join-Path $env:TEMP 'roosync-fixture-ready'
+          Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+          $proc = Start-Process -PassThru -WindowStyle Hidden -FilePath (Join-Path $dir 'syncthing.exe') -ArgumentList '--home', "`"$fakehome`""
+          try {
+              $ready = $false
+              for ($i = 0; $i -lt 50; $i++) {
+                  if (Test-Path -LiteralPath $sentinel) { $ready = $true; break }
+                  if ($proc.HasExited) { break }
+                  Start-Sleep -Milliseconds 200
+              }
+              if (-not $ready) { Write-Output 'fixture process never became ready'; exit 1 }
+              $err = & .\Desktop\target\debug\roosync.exe invite 2>&1 | Out-String
+              $code = $LASTEXITCODE
+              Write-Output $err
+              if ($code -ne 1 -or $err -notmatch 'needs a numeric TCP port') { exit 1 }
+          } finally {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+          }
+          exit 0

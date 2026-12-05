@@ -57,6 +57,26 @@ and the iOS 26.5 SDK does not include the full native Duo presentation. The test
 automate opening, closing, folding, or rotating the simulator; those transitions
 and physical-device behavior remain unverified.
 
+## Desktop invite command
+
+A Rust desktop command prints a pairing link for an existing Syncthing
+installation. It needs Syncthing already running and the official Tailscale
+client already signed in, and it never changes either one:
+
+```sh
+cargo run --locked --manifest-path Desktop/Cargo.toml -- invite
+```
+
+The printed link carries this device's tailnet address, the TCP port its
+Syncthing listener is bound to, and its device ID, for a compatible peer to
+pair with. The link connects nothing automatically: printing it does not
+connect, share or alter anything in Syncthing or Tailscale, and the command
+only reads local state. It refuses when Tailscale's Allow incoming connections
+setting is off. GUI requests always use TLS pinned to the certificate in the
+Syncthing configuration directory, which stock Syncthing serves on its GUI
+listener even when its GUI TLS redirect setting is off. There is no desktop
+installer yet.
+
 ## Install from source
 
 Minimum source-build requirements: macOS, Xcode 16 or newer with the iOS 18 SDK,
