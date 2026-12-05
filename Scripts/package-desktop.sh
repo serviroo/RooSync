@@ -147,7 +147,7 @@ rust_target_for() {
 cd "$ROOT/Desktop"
 
 have_zigbuild=0
-cargo zigbuild --version >/dev/null 2>&1 && have_zigbuild=1
+cargo zigbuild --help >/dev/null 2>&1 && have_zigbuild=1
 
 rustbuild() {
 	if [[ $have_zigbuild -eq 1 ]]; then
