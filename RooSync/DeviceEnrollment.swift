@@ -385,8 +385,8 @@ struct ConnectDevicesSection: View {
                     onSelectInvite(device.invite)
                 } label: {
                     VStack(alignment: .leading) {
-                        Text("Connect \(String(device.id.prefix(7)))…")
-                        Text(device.endpoint)
+                        Text("Connect \(store.connectableNames[device.id] ?? "\(device.id.prefix(7))…")")
+                        Text(store.connectableNames[device.id] == nil ? device.endpoint : "\(device.id.prefix(7)) · \(device.endpoint)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }

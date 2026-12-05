@@ -37,6 +37,8 @@ final class SyncStore: ObservableObject {
     @Published private(set) var pendingDevices: [PendingDevice] = []
     @Published private(set) var pendingFolders: [PendingFolder] = []
     @Published private(set) var connectableDevices: [ConnectableDevice] = []
+    @Published private(set) var connectableNames: [String: String] = [:]
+    private var connectableNameLookups = Set<String>()
     @Published private(set) var pendingFolderWarning: String?
     @Published private(set) var foldersNeedingReauthorization = Set<String>()
     @Published private(set) var errorMessage: String?
@@ -259,6 +261,7 @@ final class SyncStore: ObservableObject {
             if pendingFolders != refreshedPendingFolders { pendingFolders = refreshedPendingFolders }
             if pendingFolderWarning != refreshedPendingFolderWarning { pendingFolderWarning = refreshedPendingFolderWarning }
             if connectableDevices != refreshedConnectable { connectableDevices = refreshedConnectable }
+            lookUpConnectableNames(refreshedConnectable)
             if statuses != refreshedStatuses { statuses = refreshedStatuses }
             if let refreshedConnected, connectedDeviceIDs != refreshedConnected { connectedDeviceIDs = refreshedConnected }
             if let refreshedLastSeen {
@@ -514,6 +517,32 @@ final class SyncStore: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func lookUpConnectableNames(_ candidates: [ConnectableDevice]) {
+        for device in candidates where !connectableNameLookups.contains(device.endpoint) {
+            connectableNameLookups.insert(device.endpoint)
+            let host = device.invite.endpointHost
+            let id = device.id
+            Task {
+                let name = await Task.detached { Self.tailnetMachineName(forNumericHost: host) }.value
+                if let name { connectableNames[id] = name }
+            }
+        }
+    }
+
+    nonisolated static func tailnetMachineName(forNumericHost host: String) -> String? {
+        var hints = addrinfo()
+        hints.ai_flags = AI_NUMERICHOST
+        var info: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &info) == 0, let address = info else { return nil }
+        defer { freeaddrinfo(info) }
+        var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(address.pointee.ai_addr, address.pointee.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NAMEREQD) == 0 else {
+            return nil
+        }
+        let name = String(cString: buffer).split(separator: ".").first.map(String.init) ?? ""
+        return name.isEmpty ? nil : name
     }
 
     static func connectableFromDiscovery(_ discovery: [String: [String]], selfID: String, paired: [SyncthingDevice]) -> [ConnectableDevice] {
