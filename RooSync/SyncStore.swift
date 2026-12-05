@@ -720,15 +720,21 @@ final class SyncStore: ObservableObject {
         guard let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: folderPath), includingPropertiesForKeys: Array(keys)) else {
             return []
         }
-        return enumerator.compactMap { $0 as? URL }
-            .filter { url in
-                guard conflictNameParts(url.lastPathComponent) != nil else { return false }
-                guard let values = try? url.resourceValues(forKeys: keys) else { return false }
-                return values.isRegularFile == true && values.isSymbolicLink != true
+        var found: [ConflictFile] = []
+        while let url = enumerator.nextObject() as? URL {
+            if enumerator.level == 1, syncthingInternalNames.contains(url.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
             }
-            .map(ConflictFile.init(url:))
-            .sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
+            guard conflictNameParts(url.lastPathComponent) != nil,
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            found.append(ConflictFile(url: url))
+        }
+        return found.sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
     }
+
+    nonisolated private static let syncthingInternalNames: Set<String> = [".stfolder", ".stversions", ".stignore"]
 
     func scanConflicts(in folder: SyncthingFolder) async -> [ConflictFile] {
         let path = folder.path
@@ -784,7 +790,9 @@ final class SyncStore: ObservableObject {
         }
         let root = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL.path
         let candidate = url.resolvingSymlinksInPath().standardizedFileURL.path
-        guard candidate.hasPrefix(root + "/") else {
+        guard candidate.hasPrefix(root + "/"),
+              let topLevel = candidate.dropFirst(root.count + 1).split(separator: "/").first,
+              !syncthingInternalNames.contains(String(topLevel)) else {
             throw SyncStoreError.invalidConflictName
         }
     }
@@ -813,7 +821,8 @@ final class SyncStore: ObservableObject {
     }
 
     nonisolated private static func conflictNameParts(_ name: String) -> (String, String)? {
-        guard let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
+        guard !name.hasPrefix(".syncthing."), !name.hasPrefix("~syncthing~"),
+              let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
         let suffix = String(name[marker.upperBound...])
         let extensionStart = suffix.firstIndex(of: ".")
         let metadata = extensionStart.map { String(suffix[..<$0]) } ?? suffix

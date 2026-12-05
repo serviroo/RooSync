@@ -907,6 +907,10 @@ LEGACY_MARKDOWN_CONTENT="Legacy timestamp-only conflict copy"
 LEGACY_EXTENSIONLESS_CONTENT="Legacy extensionless timestamp-only conflict copy"
 printf '%s\n' "$LEGACY_MARKDOWN_CONTENT" > "$APP_FOLDER/Legacy note.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.md"
 printf '%s\n' "$LEGACY_EXTENSIONLESS_CONTENT" > "$APP_FOLDER/Legacy extensionless.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP"
+ARCHIVED_CONFLICT_NAME="Archived note.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.md"
+mkdir -p "$APP_FOLDER/.stversions"
+printf '%s\n' "Archived conflict copy kept by versioning" > "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME"
+ARCHIVED_CONFLICT_SUM="$(shasum -a 256 "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME" | cut -d' ' -f1)"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
 APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
@@ -991,9 +995,11 @@ grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Conflicted note (conf
 grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Extensionless conflict (conflict copy)" || fail "The kept extensionless conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_MARKDOWN_CONTENT" "$APP_FOLDER/Legacy note (conflict copy).md" || fail "The kept legacy Markdown conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_EXTENSIONLESS_CONTENT" "$APP_FOLDER/Legacy extensionless (conflict copy)" || fail "The kept legacy extensionless conflict copy has unexpected contents."
-if find "$APP_FOLDER" -type f -name '*sync-conflict-*' -print -quit | grep -q .; then
+if find "$APP_FOLDER" -path "$APP_FOLDER/.stversions" -prune -o -type f -name '*sync-conflict-*' -print -quit | grep -q .; then
 	fail "A conflict file remained after choosing Keep copy."
 fi
+[[ "$(shasum -a 256 "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME" 2>/dev/null | cut -d' ' -f1)" == "$ARCHIVED_CONFLICT_SUM" ]] || \
+	fail "Resolving conflicts changed or removed a copy in the .stversions archive."
 [[ -f "$APP_FOLDER/Welcome.md" && -f "$DESKTOP_FOLDER/From iPhone.md" ]] || fail "A two-way synced note is missing after conflict handling."
 
 set_folder_paused "$PEER_REST" "$PEER_API_KEY" false
@@ -1002,7 +1008,7 @@ wait_for_file "$DESKTOP_FOLDER/Extensionless conflict (conflict copy)" "kept ext
 wait_for_file "$DESKTOP_FOLDER/Legacy note (conflict copy).md" "kept legacy Markdown conflict copy on the Docker peer"
 wait_for_file "$DESKTOP_FOLDER/Legacy extensionless (conflict copy)" "kept legacy extensionless conflict copy on the Docker peer"
 for _ in $(seq 1 90); do
-	APP_CONFLICT="$(find "$APP_FOLDER" -type f -name '*sync-conflict-*' ! -name '.syncthing.*.tmp' -print -quit)"
+	APP_CONFLICT="$(find "$APP_FOLDER" -path "$APP_FOLDER/.stversions" -prune -o -type f -name '*sync-conflict-*' ! -name '.syncthing.*.tmp' -print -quit)"
 	PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -type f -name '*sync-conflict-*' ! -name '.syncthing.*.tmp' -print -quit)"
 	[[ -z "$APP_CONFLICT" && -z "$PEER_CONFLICT" ]] && break
 	sleep 1
