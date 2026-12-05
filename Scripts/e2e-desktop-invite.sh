@@ -213,11 +213,23 @@ run_invite "$BIN" invite
 expect_url "signed-in run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
 expect_calls "signed-in run" "$SIGNED_IN"
 
+run_invite env STGUIADDRESS="https://127.0.0.1:$GUI_PORT" "$BIN" invite
+expect_url "https GUI override run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
+expect_calls "https GUI override run" "$SIGNED_IN"
+
 echo v6only >"$TS_DIR/mode"
 run_invite "$BIN" invite
 expect_url "IPv6-only run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=%5Bfd7a%3A115c%3Aa1e0%3A%3A1234%5D%3A${LISTEN_PORT}"
 expect_calls "IPv6-only run" "$SIGNED_IN"
 echo online >"$TS_DIR/mode"
+
+EXTERNAL="$ROOT/external"
+mkdir -p "$EXTERNAL"
+mv "$STHOMEDIR/config.xml" "$EXTERNAL/config.xml"
+ln -s "$EXTERNAL/config.xml" "$STHOMEDIR/config.xml"
+run_invite "$BIN" invite
+expect_url "symlinked config run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
+expect_calls "symlinked config run" "$SIGNED_IN"
 
 BAD_PROFILE="$ROOT/badprofile"
 mkdir -p "$BAD_PROFILE"
@@ -251,7 +263,11 @@ if [ "$TLS_SUM_BEFORE" != "$TLS_SUM_AFTER" ]; then
 fi
 stop_engine
 
-env -u STHOMEDIR -u STMONITORED STNODEFAULTFOLDER=1 "$SYNCTHING_BIN" serve --home="$CUSTOM_HOME" --gui-address="127.0.0.1:$OVERRIDE_PORT" --no-browser >"$ROOT/custom.log" 2>&1 &
+if "$SYNCTHING_BIN" --version 2>/dev/null | head -1 | grep -q 'syncthing v1\.'; then
+    env -u STHOMEDIR -u STMONITORED STNODEFAULTFOLDER=1 "$SYNCTHING_BIN" -home "$CUSTOM_HOME" -gui-address "127.0.0.1:$OVERRIDE_PORT" -no-browser >"$ROOT/custom.log" 2>&1 &
+else
+    env -u STHOMEDIR -u STMONITORED STNODEFAULTFOLDER=1 "$SYNCTHING_BIN" serve --home="$CUSTOM_HOME" --gui-address="127.0.0.1:$OVERRIDE_PORT" --no-browser >"$ROOT/custom.log" 2>&1 &
+fi
 SYNCTHING_PID=$!
 wait_port "$OVERRIDE_PORT" || { echo "overridden GUI never came up"; exit 1; }
 wait_port "$LISTEN_PORT" || { echo "custom TCP listener never came up"; exit 1; }

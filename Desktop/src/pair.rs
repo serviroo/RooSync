@@ -141,8 +141,17 @@ pub fn bound_endpoint(
 
 fn accepts(endpoint: SocketAddr, lan: &[String]) -> bool {
     let timeout = Duration::from_secs(2);
-    lan.iter().any(|a| lan_socket(a) == Some(endpoint))
+    if lan.iter().any(|a| lan_socket(a) == Some(endpoint))
         || TcpStream::connect_timeout(&endpoint, timeout).is_ok()
+    {
+        return true;
+    }
+    let loopback = if endpoint.is_ipv4() {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    };
+    TcpStream::connect_timeout(&SocketAddr::new(loopback, endpoint.port()), timeout).is_ok()
 }
 
 pub fn generate_invite() -> Result<crate::invite::Invite, String> {

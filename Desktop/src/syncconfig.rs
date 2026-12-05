@@ -125,12 +125,12 @@ fn syncthing_config_path(binary: &Path) -> Result<PathBuf, String> {
             .trim_start_matches(':')
             .trim();
         if !rest.is_empty() {
-            return Ok(crate::runtime::canonical(PathBuf::from(rest)));
+            return Ok(crate::runtime::profile_path(PathBuf::from(rest)));
         }
         for candidate in lines.iter().skip(i + 1) {
             let candidate = candidate.trim();
             if !candidate.is_empty() {
-                return Ok(crate::runtime::canonical(PathBuf::from(candidate)));
+                return Ok(crate::runtime::profile_path(PathBuf::from(candidate)));
             }
         }
     }
@@ -141,7 +141,6 @@ pub struct GuiConfig {
     pub unix: bool,
     pub address: String,
     pub api_key: String,
-    pub tls: bool,
     pub config_dir: PathBuf,
 }
 
@@ -152,17 +151,15 @@ struct XmlConfiguration {
 
 #[derive(serde::Deserialize)]
 struct XmlGui {
-    #[serde(rename = "@tls", default)]
-    tls: bool,
     #[serde(default)]
     address: String,
     #[serde(default)]
     apikey: String,
 }
 
-fn effective_gui(xml: &XmlGui, gui_override: Option<&str>) -> Result<(bool, String, bool), String> {
+fn effective_gui(xml: &XmlGui, gui_override: Option<&str>) -> Result<(bool, String), String> {
     let Some(raw) = gui_override else {
-        return Ok((xml.address.starts_with('/'), xml.address.clone(), xml.tls));
+        return Ok((xml.address.starts_with('/'), xml.address.clone()));
     };
     let invalid = "the Syncthing GUI override is not a bare host and port or an http, https, unix or unixs address";
     if let Some((scheme, rest)) = raw.split_once("://") {
@@ -171,13 +168,14 @@ fn effective_gui(xml: &XmlGui, gui_override: Option<&str>) -> Result<(bool, Stri
                 if rest.contains('?') || rest.contains('#') {
                     return Err(invalid.into());
                 }
-                return Ok((true, rest.to_string(), scheme == "unixs"));
+                return Ok((true, rest.to_string()));
             }
             "http" | "https" => {
+                let rest = rest.strip_suffix('/').unwrap_or(rest);
                 if rest.contains(['@', '/', '?', '#']) {
                     return Err(invalid.into());
                 }
-                return Ok((false, rest.to_string(), scheme == "https"));
+                return Ok((false, rest.to_string()));
             }
             _ => return Err(invalid.into()),
         }
@@ -185,7 +183,7 @@ fn effective_gui(xml: &XmlGui, gui_override: Option<&str>) -> Result<(bool, Stri
     if raw.contains(['@', '/', '?', '#']) {
         return Err(invalid.into());
     }
-    Ok((false, raw.to_string(), false))
+    Ok((false, raw.to_string()))
 }
 
 pub fn load_gui_config(path: &Path, gui_override: Option<&str>) -> Result<GuiConfig, String> {
@@ -193,7 +191,7 @@ pub fn load_gui_config(path: &Path, gui_override: Option<&str>) -> Result<GuiCon
         .map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
     let parsed: XmlConfiguration = quick_xml::de::from_str(&data)
         .map_err(|e| format!("could not parse the Syncthing configuration: {}", e))?;
-    let (unix, address, tls) = effective_gui(&parsed.gui, gui_override)?;
+    let (unix, address) = effective_gui(&parsed.gui, gui_override)?;
     if address.is_empty() || parsed.gui.apikey.is_empty() {
         return Err(
             "the Syncthing configuration has no GUI address or API key yet; open Syncthing once to finish its setup".into(),
@@ -207,7 +205,6 @@ pub fn load_gui_config(path: &Path, gui_override: Option<&str>) -> Result<GuiCon
         unix,
         address,
         api_key: parsed.gui.apikey,
-        tls,
         config_dir,
     })
 }
@@ -228,9 +225,8 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
                 socket
             ));
         }
-        let scheme = if config.tls { "https" } else { "http" };
         return Ok(RestClient {
-            base: format!("{}://localhost", scheme),
+            base: "localhost".to_string(),
             api_key: config.api_key.clone(),
             config_dir: config.config_dir.clone(),
             unix_socket: Some(socket.to_string()),
@@ -270,10 +266,9 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
             config.address
         ));
     }
-    let scheme = if config.tls { "https" } else { "http" };
     let hostport = std::net::SocketAddr::new(ip, port);
     Ok(RestClient {
-        base: format!("{}://{}", scheme, hostport),
+        base: hostport.to_string(),
         api_key: config.api_key.clone(),
         config_dir: config.config_dir.clone(),
         unix_socket: None,
@@ -285,53 +280,13 @@ impl RestClient {
         if let Some(socket) = &self.unix_socket {
             return self.get_unix(socket, path);
         }
-        if self.base.starts_with("https://") {
-            return self.get_tls(path);
-        }
-        let url = format!("{}{}", self.base, path);
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(10)))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let result = agent.get(&url).header("X-API-Key", &self.api_key).call();
-        match result {
-            Ok(mut response) => {
-                let code = response.status().as_u16();
-                let mut data = Vec::new();
-                match response
-                    .body_mut()
-                    .as_reader()
-                    .take(MAX_RESPONSE as u64 + 1)
-                    .read_to_end(&mut data)
-                {
-                    Ok(_) => {
-                        if data.len() > MAX_RESPONSE {
-                            return Err("the Syncthing GUI response is unreasonably large".into());
-                        }
-                        if (200..300).contains(&code) {
-                            Ok(data)
-                        } else {
-                            Err(format!("the Syncthing GUI answered status {}", code))
-                        }
-                    }
-                    Err(e) => Err(format!("could not read the Syncthing GUI response: {}", e)),
-                }
-            }
-            Err(e) => Err(format!(
-                "the Syncthing GUI did not answer on loopback: {}",
-                e
-            )),
-        }
+        self.get_tls(path)
     }
 
     #[cfg(unix)]
     fn get_unix(&self, socket: &str, path: &str) -> Result<Vec<u8>, String> {
-        use std::io::Write;
         use std::os::unix::net::UnixStream;
-        let mut stream = UnixStream::connect(socket)
+        let stream = UnixStream::connect(socket)
             .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -339,25 +294,7 @@ impl RestClient {
         stream
             .set_write_timeout(Some(Duration::from_secs(10)))
             .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
-        if self.base.starts_with("https://") {
-            return self.exchange_tls(stream, path);
-        }
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: close\r\n\r\n",
-            path, self.api_key
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
-        let mut raw = Vec::new();
-        stream
-            .take(MAX_RESPONSE as u64 + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("could not read the Syncthing GUI response: {}", e))?;
-        if raw.len() > MAX_RESPONSE {
-            return Err("the Syncthing GUI response is unreasonably large".into());
-        }
-        parse_raw_http(&raw)
+        self.exchange_tls(stream, path)
     }
 
     #[cfg(not(unix))]
@@ -366,7 +303,7 @@ impl RestClient {
     }
 
     fn get_tls(&self, path: &str) -> Result<Vec<u8>, String> {
-        let hostport = self.base.trim_start_matches("https://");
+        let hostport = self.base.as_str();
         let address: std::net::SocketAddr = hostport
             .parse()
             .map_err(|_| "the Syncthing GUI address is not numeric".to_string())?;
@@ -669,10 +606,16 @@ pub fn open_local_syncthing() -> Result<RestClient, String> {
         None => {
             let eligible = !explicit && running.is_empty();
             let path = all_users_service(syncthing_config_path(&binary)?, eligible)?;
-            let matching = running
+            let plausible: Vec<&Instance> = running
                 .iter()
                 .filter(|i| i.config.as_ref().map_or(true, |c| *c == path))
                 .collect();
+            let exact: Vec<&Instance> = plausible
+                .iter()
+                .copied()
+                .filter(|i| i.config.is_some())
+                .collect();
+            let matching = if exact.is_empty() { plausible } else { exact };
             (path, matching)
         }
     };
@@ -704,7 +647,9 @@ pub fn open_local_syncthing() -> Result<RestClient, String> {
             .and_then(|v| v.as_str())
             .filter(|c| !c.is_empty())
             .ok_or("the Syncthing GUI did not report its configuration path")?;
-        if crate::runtime::canonical(PathBuf::from(actual)) != path {
+        if crate::runtime::profile_path(PathBuf::from(actual))
+            != crate::runtime::profile_path(path.clone())
+        {
             return Err(format!(
                 "Syncthing is running with a different profile than {}; set STHOMEDIR to the folder of the running profile",
                 path.display()

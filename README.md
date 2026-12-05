@@ -72,7 +72,10 @@ Syncthing listener is bound to, and its device ID, for a compatible peer to
 pair with. The link connects nothing automatically: printing it does not
 connect, share or alter anything in Syncthing or Tailscale, and the command
 only reads local state. It refuses when Tailscale's Allow incoming connections
-setting is off. There is no desktop installer yet.
+setting is off. GUI requests always use TLS pinned to the certificate in the
+Syncthing configuration directory, which stock Syncthing serves on its GUI
+listener even when its GUI TLS redirect setting is off. There is no desktop
+installer yet.
 
 ## Install from source
 
