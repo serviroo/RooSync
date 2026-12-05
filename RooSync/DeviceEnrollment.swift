@@ -184,12 +184,9 @@ struct DeviceFolderPicker: View {
         .navigationTitle("Folders for \(name)")
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(isSharing)
-        .sheet(isPresented: $showingFolderPicker) {
-            FolderURLPicker { url in
-                if !pickedURLs.contains(url) {
-                    pickedURLs.append(url)
-                }
-            }
+        .fileImporter(isPresented: $showingFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first, !pickedURLs.contains(url) else { return }
+            pickedURLs.append(url)
         }
     }
 
@@ -265,36 +262,6 @@ struct DeviceFolderPicker: View {
             onFinished()
         } else {
             dismiss()
-        }
-    }
-}
-
-private struct FolderURLPicker: UIViewControllerRepresentable {
-    let onPick: (URL) -> Void
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick)
-    }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-
-        init(onPick: @escaping (URL) -> Void) {
-            self.onPick = onPick
-        }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            guard let url = urls.first else { return }
-            onPick(url)
         }
     }
 }
