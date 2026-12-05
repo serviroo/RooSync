@@ -564,19 +564,18 @@ final class RooSyncUITests: XCTestCase {
         app.buttons["Choose an existing folder…"].tap()
 
         let documentManager = XCUIApplication(bundleIdentifier: "com.apple.DocumentManagerUICore.Service")
-        guard documentManager.wait(for: .runningForeground, timeout: 10) else {
+        let browse = documentManager.buttons["Browse"]
+        let browseReady = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND isHittable == true"),
+            object: browse
+        )
+        guard XCTWaiter.wait(for: [browseReady], timeout: 60) == .completed else {
             let serviceState = XCTAttachment(string: "Document manager service state: \(documentManager.state.rawValue)")
             serviceState.name = "Document manager service state"
             serviceState.lifetime = .keepAlways
             add(serviceState)
-            attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Picker-unavailable")
-            XCTFail("The active document manager picker did not appear.")
-            return
-        }
-        let browse = documentManager.buttons["Browse"]
-        guard browse.waitForExistence(timeout: 5) else {
             attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Browse-unavailable")
-            XCTFail("The active document manager picker did not expose Browse from Recents.")
+            XCTFail("The Files picker did not make Browse available.")
             return
         }
         attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Recents")
