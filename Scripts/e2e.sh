@@ -1103,6 +1103,13 @@ DECOY_PARSER_NAMES=(
 for decoy_name in "${DECOY_PARSER_NAMES[@]}"; do
 	printf '%s\n' 'not a conflict' > "$APP_FOLDER/$decoy_name"
 done
+ARCHIVE_DECOY_NAME="Archived.sync-conflict-20260101-120000-ABCDEFG.md"
+MARKER_DECOY_NAME="Marker note.sync-conflict-20260101-120000-ABCDEFG.md"
+mkdir -p "$APP_FOLDER/.stversions" "$APP_FOLDER/.stfolder"
+printf '%s\n' 'archived conflict backup bytes' > "$APP_FOLDER/.stversions/$ARCHIVE_DECOY_NAME"
+printf '%s\n' 'archived conflict backup bytes' > "$E2E_DIR/archive-decoy-input.bin"
+printf '%s\n' 'marker directory conflict bytes' > "$APP_FOLDER/.stfolder/$MARKER_DECOY_NAME"
+printf '%s\n' 'marker directory conflict bytes' > "$E2E_DIR/marker-decoy-input.bin"
 
 UNNAMED_FOLDER_PATH="$APP_DATA/Documents/Vaults/Unnamed E2E Folder"
 mkdir -p "$UNNAMED_FOLDER_PATH"
@@ -1320,6 +1327,8 @@ grep -Fxq "$DECOY_PLANS_CONTENT" "$APP_FOLDER/$DECOY_PLANS_NAME" || fail "The De
 for decoy_name in "${DECOY_PARSER_NAMES[@]}"; do
 	grep -Fxq 'not a conflict' "$APP_FOLDER/$decoy_name" || fail "The Delete action altered parser decoy $decoy_name."
 done
+cmp "$APP_FOLDER/.stversions/$ARCHIVE_DECOY_NAME" "$E2E_DIR/archive-decoy-input.bin" || fail "The Delete action altered the archived conflict backup in .stversions."
+cmp "$APP_FOLDER/.stfolder/$MARKER_DECOY_NAME" "$E2E_DIR/marker-decoy-input.bin" || fail "The Delete action altered the conflict-named file in .stfolder."
 
 run_pending_folder_collision_test
 

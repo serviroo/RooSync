@@ -15,6 +15,7 @@
 		B6285DA40DAEF7089DA685CD /* RooSyncCore.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = EC18F378DA9A9C0475FBA9BD /* RooSyncCore.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B6CB87F7F28981CF6168443C /* RooSyncCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = EC18F378DA9A9C0475FBA9BD /* RooSyncCore.xcframework */; };
 		C1CFC0221E454E19252396AC /* SyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 197CC8BD9C6108D640778AD9 /* SyncStore.swift */; };
+		08D768A257031DF5A262AD13 /* ConflictFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75D3AE992C1E274E568E7264 /* ConflictFiles.swift */; };
 		E6B4E0C2EDBF023C06F16B03 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1BC27169961CBAD1E76B4A0 /* ContentView.swift */; };
 		F676D4ED76026F979ABA67A1 /* SyncthingAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66D51981D6686D8878A65F25 /* SyncthingAPI.swift */; };
 /* End PBXBuildFile section */
@@ -44,6 +45,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		75D3AE992C1E274E568E7264 /* ConflictFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConflictFiles.swift; sourceTree = "<group>"; };
 		197CC8BD9C6108D640778AD9 /* SyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStore.swift; sourceTree = "<group>"; };
 		27ED246C3EE591EE23583ECF /* RooSyncUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = RooSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		28D90F5DD73EDD5F22347EB1 /* RooSync.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = RooSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -90,6 +92,7 @@
 				AA068B466EBBAADFAE752E33 /* RooSync.entitlements */,
 				9AB6F817E92ABDE26D95EA70 /* RooSyncApp.swift */,
 				C163A1FBB913DB26CADE4C14 /* Shortcuts.swift */,
+				75D3AE992C1E274E568E7264 /* ConflictFiles.swift */,
 				197CC8BD9C6108D640778AD9 /* SyncStore.swift */,
 				66D51981D6686D8878A65F25 /* SyncthingAPI.swift */,
 			);
@@ -229,6 +232,7 @@
 				E6B4E0C2EDBF023C06F16B03 /* ContentView.swift in Sources */,
 				2AD769B9006977CE804AFB1B /* RooSyncApp.swift in Sources */,
 				2228C939D03ADE5E28EACAE1 /* Shortcuts.swift in Sources */,
+				08D768A257031DF5A262AD13 /* ConflictFiles.swift in Sources */,
 				C1CFC0221E454E19252396AC /* SyncStore.swift in Sources */,
 				F676D4ED76026F979ABA67A1 /* SyncthingAPI.swift in Sources */,
 			);

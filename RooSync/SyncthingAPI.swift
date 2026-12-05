@@ -15,6 +15,8 @@ struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
     let path: String
     let paused: Bool
     let devices: [FolderShare]
+    let markerName: String
+    let versioning: FolderVersioning
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -23,12 +25,37 @@ struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
         path = try values.decodeIfPresent(String.self, forKey: .path) ?? ""
         paused = try values.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         devices = try values.decodeIfPresent([FolderShare].self, forKey: .devices) ?? []
+        markerName = try values.decodeIfPresent(String.self, forKey: .markerName) ?? ".stfolder"
+        versioning = try values.decodeIfPresent(FolderVersioning.self, forKey: .versioning) ?? FolderVersioning()
     }
 
     var displayName: String { nonBlank(label, or: id) }
 
     private enum CodingKeys: String, CodingKey {
-        case id, label, path, paused, devices
+        case id, label, path, paused, devices, markerName, versioning
+    }
+}
+
+struct FolderVersioning: Decodable, Equatable, Sendable {
+    let type: String
+    let fsType: String
+    let fsPath: String
+
+    init() {
+        type = ""
+        fsType = ""
+        fsPath = ""
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        type = try values.decodeIfPresent(String.self, forKey: .type) ?? ""
+        fsType = try values.decodeIfPresent(String.self, forKey: .fsType) ?? ""
+        fsPath = try values.decodeIfPresent(String.self, forKey: .fsPath) ?? ""
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, fsType, fsPath
     }
 }
 

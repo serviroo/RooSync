@@ -726,7 +726,10 @@ final class RooSyncUITests: XCTestCase {
             folderDetails.swipeUp()
         }
         XCTAssertTrue(conflicts.waitForExistence(timeout: 15))
-        guard conflicts.isHittable else { return }
+        guard conflicts.isHittable else {
+            XCTFail("The Conflicts control remained unhittable after scrolling.")
+            return
+        }
         conflicts.tap()
 
         for _ in 0..<5 {
@@ -778,6 +781,8 @@ final class RooSyncUITests: XCTestCase {
             ".syncthing.\u{301}note.sync-conflict-20260101-120000-ABCDEFG.md",
             "~syncthing~\u{301}note.sync-conflict-20260101-120000-ABCDEFG.md",
             "note.sync-conflict-20260101-120000-ABCDEFG.sync-conflict-old",
+            "Archived.sync-conflict-20260101-120000-ABCDEFG.md",
+            "Marker note.sync-conflict-20260101-120000-ABCDEFG.md",
         ] {
             XCTAssertFalse(app.staticTexts[decoy].exists, "Conflict list must not offer \(decoy)")
         }

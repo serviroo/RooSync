@@ -459,81 +459,18 @@ final class SyncStore: ObservableObject {
     }
 
     func conflicts(in folder: SyncthingFolder) -> [ConflictFile] {
-        let root = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
+        guard let liveFolder = folders.first(where: { $0.id.utf8.elementsEqual(folder.id.utf8) }), let store = ConflictFiles(folder: liveFolder) else {
             return []
         }
-        return enumerator.compactMap { $0 as? URL }
-            .filter { conflictParts(at: $0, in: root) != nil }
-            .map(ConflictFile.init(url:))
-            .sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
+        return store.list()
     }
 
     func resolve(_ conflict: ConflictFile, keep: Bool, folderID: String) async throws {
-        let fileManager = FileManager.default
-        guard let folder = folders.first(where: { $0.id.utf8.elementsEqual(folderID.utf8) }) else {
+        guard let liveFolder = folders.first(where: { $0.id.utf8.elementsEqual(folderID.utf8) }), let store = ConflictFiles(folder: liveFolder) else {
             throw SyncStoreError.invalidConflictName
         }
-        let root = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL
-        guard let (originalName, extensionSuffix) = conflictParts(at: conflict.url, in: root) else {
-            throw SyncStoreError.invalidConflictName
-        }
-        if keep {
-            let parent = conflict.url.deletingLastPathComponent()
-            var candidate = parent.appendingPathComponent("\(originalName) (conflict copy)\(extensionSuffix)")
-            var suffix = 2
-            while fileManager.fileExists(atPath: candidate.path) {
-                candidate = parent.appendingPathComponent("\(originalName) (conflict copy \(suffix))\(extensionSuffix)")
-                suffix += 1
-            }
-            try fileManager.moveItem(at: conflict.url, to: candidate)
-        } else {
-            guard Darwin.unlink(conflict.url.path) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-        }
+        try store.resolve(conflict, keep: keep)
         try await api.scan(folderID)
-    }
-
-    private func conflictParts(at url: URL, in root: URL) -> (String, String)? {
-        guard let parts = conflictNameParts(url.lastPathComponent) else { return nil }
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-        guard resolved.pathComponents.starts(with: root.pathComponents),
-              resolved.pathComponents.count > root.pathComponents.count,
-              let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true else {
-            return nil
-        }
-        return parts
-    }
-
-    private static let conflictPattern = try! NSRegularExpression(pattern: #"\A(.*?)\.sync-conflict-([0-9]{8}-[0-9]{6})(?:-(?:[A-Z2-7]{7})?)?(\.[^.]*)?\z"#, options: [.dotMatchesLineSeparators])
-    private static let conflictTimestamp: DateFormatter = {
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.calendar = Calendar(identifier: .gregorian)
-        format.timeZone = TimeZone(secondsFromGMT: 0)
-        format.dateFormat = "yyyyMMdd-HHmmss"
-        format.isLenient = false
-        return format
-    }()
-
-    private func conflictNameParts(_ name: String) -> (String, String)? {
-        let bytes = name.utf8
-        guard !bytes.starts(with: ".syncthing.".utf8), !bytes.starts(with: "~syncthing~".utf8) else { return nil }
-        let raw = name as NSString
-        let marker = ".sync-conflict-"
-        let first = raw.range(of: marker, options: .literal)
-        guard first.location != NSNotFound,
-              first == raw.range(of: marker, options: [.literal, .backwards]),
-              let match = Self.conflictPattern.firstMatch(in: name, range: NSRange(location: 0, length: raw.length)) else { return nil }
-        let prefix = raw.substring(with: match.range(at: 1))
-        let stamp = raw.substring(with: match.range(at: 2))
-        guard let date = Self.conflictTimestamp.date(from: stamp), Self.conflictTimestamp.string(from: date) == stamp else { return nil }
-        let extensionRange = match.range(at: 3)
-        guard !prefix.isEmpty || extensionRange.location != NSNotFound else { return nil }
-        return (prefix, extensionRange.location == NSNotFound ? "" : raw.substring(with: extensionRange))
     }
 
     func logs() async throws -> String {
@@ -912,11 +849,6 @@ final class SyncStore: ObservableObject {
     private static func canonicalDeviceID(_ value: String) -> String {
         value.filter { $0.isLetter || $0.isNumber }.uppercased()
     }
-}
-
-struct ConflictFile: Identifiable {
-    let url: URL
-    var id: String { url.path }
 }
 
 private enum GoCoreBridge {
