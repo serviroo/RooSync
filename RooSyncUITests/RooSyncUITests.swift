@@ -265,8 +265,7 @@ final class RooSyncUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         let accept = app.buttons["accept-folder-roosync-e2e-existing-offer"]
-        XCTAssertTrue(accept.waitForExistence(timeout: 60))
-        accept.tap()
+        tapOffer(accept, in: app, timeout: 60)
         XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
 
         let folderList = app.collectionViews.firstMatch
@@ -349,8 +348,7 @@ final class RooSyncUITests: XCTestCase {
         app.launch()
         let decomposedID = "cafe\u{0301}-e2e"
         let accept = app.buttons["accept-folder-\(decomposedID)"]
-        XCTAssertTrue(accept.waitForExistence(timeout: 60))
-        accept.tap()
+        tapOffer(accept, in: app, timeout: 60)
         XCTAssertTrue(app.alerts.staticTexts["A folder ID differs only by Unicode normalization; RooSync stopped to avoid sharing the wrong folder."].waitForExistence(timeout: 10))
         app.alerts.buttons["OK"].tap()
         XCTAssertTrue(accept.waitForExistence(timeout: 15))
@@ -392,12 +390,10 @@ final class RooSyncUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         let slashOffer = app.buttons["accept-folder-roosync-e2e-slash-label"]
-        XCTAssertTrue(slashOffer.waitForExistence(timeout: 60))
-        slashOffer.tap()
+        tapOffer(slashOffer, in: app, timeout: 60)
         XCTAssertTrue(slashOffer.waitForNonExistence(timeout: 30))
         let emptyOffer = app.buttons["accept-folder-roosync-e2e-empty-label"]
-        XCTAssertTrue(emptyOffer.waitForExistence(timeout: 30))
-        emptyOffer.tap()
+        tapOffer(emptyOffer, in: app, timeout: 30)
         XCTAssertTrue(emptyOffer.waitForNonExistence(timeout: 30))
     }
 
@@ -424,7 +420,7 @@ final class RooSyncUITests: XCTestCase {
         let folderIDs = ["roosync-e2e-blank-label-offer", "roosync-e2e-unlabeled-offer"]
         for folderID in folderIDs {
             let accept = app.buttons["accept-folder-\(folderID)"]
-            accept.tap()
+            tapOffer(accept, in: app, timeout: 60)
             XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
         }
         for folderID in folderIDs {
@@ -447,7 +443,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(pendingDevice.waitForExistence(timeout: 60))
         XCTAssertTrue(pendingDevice.staticTexts[prefix].waitForExistence(timeout: 15))
         let accept = pendingDevice.buttons["Accept"]
-        accept.tap()
+        tapOffer(accept, in: app, timeout: 60)
         XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
         assertPairedDeviceVisible(prefix, in: app)
 
@@ -987,6 +983,51 @@ final class RooSyncUITests: XCTestCase {
             folderList.swipeUp()
         }
         XCTAssertTrue(pairedDevice.waitForExistence(timeout: 15))
+    }
+
+    @MainActor
+    private func tapOffer(_ button: XCUIElement, in app: XCUIApplication, timeout: TimeInterval, file: StaticString = #filePath, line: UInt = #line) {
+        guard button.waitForExistence(timeout: timeout) else { XCTFail("The share offer did not appear.", file: file, line: line); return }
+        let list = app.collectionViews.firstMatch
+        let viewport = list.frame.intersection(app.frame)
+        let navigation = app.navigationBars.firstMatch
+        let tabBar = app.tabBars.firstMatch
+        let top = navigation.exists ? max(viewport.minY, navigation.frame.maxY) : viewport.minY
+        let bottom = tabBar.exists ? min(viewport.maxY, tabBar.frame.minY) : viewport.maxY
+        for _ in 0..<8 {
+            let frame = button.frame
+            if frame.isEmpty { break }
+            if frame.midY >= bottom { list.swipeUp() } else if frame.midY <= top { list.swipeDown() } else { break }
+        }
+        var previous = CGRect.null
+        var stableStart: Date?
+        var settled = false
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            guard button.exists, button.isHittable else {
+                previous = .null
+                stableStart = nil
+                continue
+            }
+            let current = button.frame
+            let visible = !current.isEmpty && current.midY > top && current.midY < bottom
+            if visible && current == previous {
+                if stableStart == nil { stableStart = Date() }
+                if let start = stableStart, Date().timeIntervalSince(start) >= 0.5 {
+                    settled = true
+                    break
+                }
+            } else {
+                stableStart = nil
+            }
+            previous = current
+        }
+        guard settled else { XCTFail("The share offer did not settle on screen.", file: file, line: line); return }
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let frame = button.frame
+        guard frame == previous, button.isHittable else { XCTFail("The share offer moved before the tap.", file: file, line: line); return }
+        origin.withOffset(CGVector(dx: frame.midX - app.frame.minX, dy: frame.midY - app.frame.minY)).tap()
     }
 
     @MainActor

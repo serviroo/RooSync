@@ -336,6 +336,12 @@ fail() {
 	exit 1
 }
 
+assert_existing_offer_bytes() {
+	local data
+	data="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)" || fail "No simulator data container after accepting the existing folder."
+	cmp "$E2E_DIR/existing-offer.original" "$data/Documents/Vaults/Existing E2E Offer/Local note.bin" || fail "Accepting a folder offer changed the existing local file."
+}
+
 if [[ "${ROOSYNC_DUO_LAYOUT_TESTS:-0}" == 1 ]]; then
 	[[ "${ROOSYNC_FOCUSED_UI_TESTS:-0}" != 1 ]] || fail "Choose either generic focused UI tests or Duo layout tests, not both."
 	[[ "${ROOSYNC_DUO_SIMULATOR_VERIFIED:-0}" == 1 && -n "$SIMULATOR_UDID" ]] || \
@@ -563,6 +569,8 @@ UNICODE_OFFER_ID="$(python3 -c 'print("cafe\u0301-e2e")')"
 UNICODE_EXISTING_LABEL="Composed Unicode E2E Folder"
 UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
 mkdir -p "$EXISTING_OFFER_PATH"
+printf 'local note before sharing\n\000\377\n' > "$E2E_DIR/existing-offer.original"
+cp "$E2E_DIR/existing-offer.original" "$EXISTING_OFFER_PATH/Local note.bin"
 mkdir -p "$UNICODE_EXISTING_PATH"
 add_folder_config() {
 	local base=$1 key=$2 folder_id=$3 label=$4 path=$5 device=$6 defaults body
@@ -773,6 +781,7 @@ PY
 		grep -nE 'error:|failed|Failure|TEST FAILED|signal kill' "$E2E_DIR/focused-ui-test.log" | tail -80 >&2 || true
 		fail "Focused Duo UI tests failed; see $E2E_DIR/focused-ui-test.log."
 	}
+	assert_existing_offer_bytes
 	stop_simulator_recording
 	[[ -s "$duo_recording" ]] || fail "Duo UI tests passed but no simulator recording was retained."
 	python3 - "$E2E_DIR/FocusedDuoLayout-E2E.xcresult" <<'PY' || fail "The Duo layout test did not report a passed result."
@@ -827,6 +836,7 @@ if [[ "${ROOSYNC_FOCUSED_UI_TESTS:-0}" == 1 ]]; then
 		grep -nE 'error:|failed|Failure|TEST FAILED|signal kill' "$E2E_DIR/focused-ui-test.log" | tail -80 >&2 || true
 		fail "Focused self-add/offer UI tests failed; see $E2E_DIR/focused-ui-test.log."
 	}
+	assert_existing_offer_bytes
 	printf '%s\n' 'PASS: focused self-add and existing-folder-offer UI tests passed.'
 	exit 0
 fi
@@ -932,6 +942,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/test.log" | tail -80 >&2 || true
 	fail "Simulator UI E2E failed; see $E2E_DIR/test.log."
 }
+assert_existing_offer_bytes
 
 APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
 UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
