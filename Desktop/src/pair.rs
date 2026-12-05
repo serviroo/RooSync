@@ -60,12 +60,18 @@ fn lan_socket(entry: &str) -> Option<SocketAddr> {
 pub fn bound_endpoint(
     hosts: &[IpAddr],
     services: &HashMap<String, ListenerStatus>,
+    userspace: bool,
 ) -> Result<(IpAddr, u16), String> {
     if hosts.is_empty() {
         return Err("no tailnet addresses to match a listener against".into());
     }
-    let mut candidates: Vec<(u8, usize, String, SocketAddr, &ListenerStatus)> = Vec::new();
+    let mut candidates: Vec<(u8, usize, String, SocketAddr, &ListenerStatus, IpAddr)> = Vec::new();
     for (order, host) in hosts.iter().enumerate() {
+        let local = if userspace {
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            *host
+        };
         for (listen, status) in services {
             if let Some(err) = &status.error {
                 if !err.is_empty() {
@@ -79,10 +85,10 @@ pub fn bound_endpoint(
             if scheme != "tcp" && scheme != "tcp4" && scheme != "tcp6" {
                 continue;
             }
-            if scheme == "tcp4" && !host.is_ipv4() {
+            if scheme == "tcp4" && !local.is_ipv4() {
                 continue;
             }
-            if scheme == "tcp6" && !host.is_ipv6() {
+            if scheme == "tcp6" && !local.is_ipv6() {
                 continue;
             }
             let mut bind_host = rest.to_string();
@@ -97,9 +103,9 @@ pub fn bound_endpoint(
                 1
             } else {
                 match bind_host.parse::<IpAddr>() {
-                    Ok(addr) if addr == *host => 2,
+                    Ok(addr) if addr == local => 2,
                     Ok(addr) if !addr.is_unspecified() => continue,
-                    Ok(addr) if addr.is_ipv4() == host.is_ipv4() => 1,
+                    Ok(addr) if addr.is_ipv4() == local.is_ipv4() => 1,
                     Ok(_) if scheme == "tcp" => 0,
                     _ => continue,
                 }
@@ -109,7 +115,7 @@ pub fn bound_endpoint(
                 continue;
             }
             let endpoint = SocketAddr::new(*host, port);
-            candidates.push((rank, order, listen.clone(), endpoint, status));
+            candidates.push((rank, order, listen.clone(), endpoint, status, local));
         }
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -118,12 +124,21 @@ pub fn bound_endpoint(
         let key = (candidates[index].0, candidates[index].1);
         let mut group = Vec::new();
         while index < candidates.len() && (candidates[index].0, candidates[index].1) == key {
-            group.push((candidates[index].3, candidates[index].4));
+            group.push((
+                candidates[index].3,
+                candidates[index].4,
+                candidates[index].5,
+            ));
             index += 1;
         }
         let mut healthy: Vec<SocketAddr> = Vec::new();
-        for (endpoint, status) in group {
-            if key.0 > 0 || accepts(endpoint, &status.lan_addresses) {
+        for (endpoint, status, local) in group {
+            if key.0 > 0
+                || accepts(
+                    SocketAddr::new(local, endpoint.port()),
+                    &status.lan_addresses,
+                )
+            {
                 if !healthy.contains(&endpoint) {
                     healthy.push(endpoint);
                 }
@@ -161,7 +176,11 @@ pub fn generate_invite() -> Result<crate::invite::Invite, String> {
     let status = get_system_status(&client)?;
     let id = crate::invite::canonical_device_id(&status.my_id)
         .map_err(|e| format!("the local Syncthing device ID is not canonical: {}", e))?;
-    let (addr, port) = bound_endpoint(&tail_addrs, &status.connection_service_status)?;
+    let (addr, port) = bound_endpoint(
+        &tail_addrs,
+        &status.connection_service_status,
+        tailscale.tun == Some(false),
+    )?;
     Ok(crate::invite::Invite {
         id,
         endpoint: std::net::SocketAddr::new(addr, port),

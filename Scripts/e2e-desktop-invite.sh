@@ -101,8 +101,9 @@ case "$*" in
 "status --json")
     case "$mode" in
     signedout) printf '%s' '{"BackendState":"NeedsLogin","Self":null}' ;;
-    v6only) printf '%s' '{"BackendState":"Running","Self":{"TailscaleIPs":["fd7a:115c:a1e0::1234"]}}' ;;
-    *) printf '%s' '{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::1234"]}}' ;;
+    v6only) printf '%s' '{"BackendState":"Running","TUN":true,"Self":{"TailscaleIPs":["fd7a:115c:a1e0::1234"]}}' ;;
+    userspace) printf '%s' '{"BackendState":"Running","TUN":false,"Self":{"TailscaleIPs":["fd7a:115c:a1e0::1234"]}}' ;;
+    *) printf '%s' '{"BackendState":"Running","TUN":true,"Self":{"TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::1234"]}}' ;;
     esac
     ;;
 "debug prefs")
@@ -291,6 +292,30 @@ wait_port "$GUI_PORT" || { echo "env-only GUI never came up"; exit 1; }
 wait_port "$LISTEN_PORT" || { echo "env-only TCP listener never came up"; exit 1; }
 run_invite env STHOMEDIR="$CUSTOM_HOME" "$BIN" invite
 expect_url "env-only engine run" "roosync://pair/v1?id=${CUSTOM_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
+stop_engine
+
+python3 - "$STHOMEDIR/config.xml" "$LISTEN_PORT" <<'PYEOF'
+import sys, xml.etree.ElementTree as ET
+tree = ET.parse(sys.argv[1])
+root = tree.getroot()
+options = root.find("options")
+for el in options.findall("listenAddress"):
+    options.remove(el)
+listen = ET.SubElement(options, "listenAddress")
+listen.text = f"tcp4://127.0.0.1:{sys.argv[2]}"
+tree.write(sys.argv[1], xml_declaration=True, encoding="utf-8")
+PYEOF
+start_engine
+wait_port "$GUI_PORT" || { echo "v4-only GUI never came up"; exit 1; }
+wait_port "$LISTEN_PORT" || { echo "v4-only listener never came up"; exit 1; }
+echo userspace >"$TS_DIR/mode"
+run_invite "$BIN" invite
+expect_url "userspace v6-outward run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=%5Bfd7a%3A115c%3Aa1e0%3A%3A1234%5D%3A${LISTEN_PORT}"
+expect_calls "userspace v6-outward run" "$SIGNED_IN"
+echo v6only >"$TS_DIR/mode"
+run_invite "$BIN" invite
+expect_refusal "kernel v6-only run over a v4-only listener" "no healthy TCP listener"
+echo online >"$TS_DIR/mode"
 stop_engine
 
 if [ "$fail" != "0" ]; then

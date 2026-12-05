@@ -55,6 +55,8 @@ pub struct TailscaleStatus {
     pub backend_state: String,
     #[serde(rename = "Self", default, deserialize_with = "null_default")]
     pub self_info: TailscaleSelf,
+    #[serde(rename = "TUN", default)]
+    pub tun: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
