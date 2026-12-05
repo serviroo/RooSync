@@ -66,7 +66,11 @@ pub fn run_main_window(invite: Option<String>) -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("RooSync")
             .with_inner_size([760.0, 600.0])
-            .with_min_inner_size([640.0, 480.0]),
+            .with_min_inner_size([640.0, 480.0])
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
+                    .expect("assets/icon-256.png"),
+            )),
         ..Default::default()
     };
     eframe::run_native(
