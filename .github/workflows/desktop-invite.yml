@@ -1,0 +1,47 @@
+name: desktop-invite
+
+on:
+  push:
+    paths:
+      - 'Desktop/**'
+      - 'Scripts/e2e-desktop-invite.sh'
+      - '.github/workflows/desktop-invite.yml'
+  pull_request:
+    paths:
+      - 'Desktop/**'
+      - 'Scripts/e2e-desktop-invite.sh'
+      - '.github/workflows/desktop-invite.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - name: fetch pinned stock syncthing v2.1.7
+        run: |
+          curl -fsSL -o /tmp/syncthing.tar.gz https://github.com/syncthing/syncthing/releases/download/v2.1.7/syncthing-linux-amd64-v2.1.7.tar.gz
+          echo '2edc416e7ed136b7c858ed5f3f02a3b8316589605e54c380228ceea7acbf0142  /tmp/syncthing.tar.gz' | sha256sum -c -
+          mkdir -p /tmp/syncthing-bin
+          tar -xzf /tmp/syncthing.tar.gz -C /tmp/syncthing-bin --strip-components=1 syncthing-linux-amd64-v2.1.7/syncthing
+      - name: run the invite smoke in a private namespace
+        run: sudo -n unshare --net env ROOSYNC_NS_OUTER="$(readlink /proc/self/ns/net)" ROOSYNC_NS_INNER=1 SYNCTHING_BIN=/tmp/syncthing-bin/syncthing bash Scripts/e2e-desktop-invite.sh
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+
+  build-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path Desktop/Cargo.toml --locked
