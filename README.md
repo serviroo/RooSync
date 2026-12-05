@@ -69,9 +69,10 @@ cargo run --locked --manifest-path Desktop/Cargo.toml -- invite
 
 The printed link carries this device's tailnet address, the TCP port its
 Syncthing listener is bound to, and its device ID, for a compatible peer to
-pair with. Printing the link does not connect anything, share anything, or
-alter Syncthing or Tailscale configuration; the command only reads local
-state. There is no desktop installer yet.
+pair with. The link connects nothing automatically: printing it does not
+connect, share or alter anything in Syncthing or Tailscale, and the command
+only reads local state. It refuses when Tailscale's Allow incoming connections
+setting is off. There is no desktop installer yet.
 
 ## Install from source
 

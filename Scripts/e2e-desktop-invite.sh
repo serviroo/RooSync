@@ -7,7 +7,7 @@ SYNCTHING_BIN="${SYNCTHING_BIN:-syncthing}"
 if [ -z "${ROOSYNC_NS_INNER:-}" ]; then
     cargo build --locked --manifest-path "$REPO_ROOT/Desktop/Cargo.toml"
     export ROOSYNC_NS_OUTER="$(readlink /proc/self/ns/net)"
-    exec unshare --user --map-root-user --net env ROOSYNC_NS_INNER=1 bash "$0"
+    exec unshare --user --map-root-user --mount --pid --fork --mount-proc --net env ROOSYNC_NS_INNER=1 bash "$0"
 fi
 
 if [ -z "${ROOSYNC_NS_OUTER:-}" ]; then
@@ -17,6 +17,10 @@ fi
 INNER_NS="$(readlink /proc/self/ns/net)"
 if [ "$INNER_NS" = "$ROOSYNC_NS_OUTER" ]; then
     echo "fatal: still in the original network namespace, refusing network changes" >&2
+    exit 1
+fi
+if [ "$$" != "1" ]; then
+    echo "fatal: not the first process of a private PID namespace, refusing to run next to host processes" >&2
     exit 1
 fi
 if ip -o link show | grep -vE '^[0-9]+: lo:' | grep -q .; then
@@ -32,15 +36,18 @@ V4=100.64.0.10
 V6=fd7a:115c:a1e0::1234
 LISTEN_PORT=23147
 GUI_PORT=29091
+OVERRIDE_PORT=29191
 
 ip link set lo up
 ip addr add "$V4/32" dev lo
-ip -6 addr add "$V6/128" dev lo 2>/dev/null || true
+ip -6 addr add "$V6/128" dev lo
 
 ROOT="$(mktemp -d)"
 export HOME="$ROOT/home"
 export STHOMEDIR="$ROOT/profile"
-mkdir -p "$HOME" "$STHOMEDIR" "$ROOT/bin"
+export TS_DIR="$ROOT/ts"
+CUSTOM_HOME="$ROOT/custom"
+mkdir -p "$HOME" "$STHOMEDIR" "$ROOT/bin" "$TS_DIR" "$CUSTOM_HOME"
 SYNCTHING_PID=""
 cleanup() {
     if [ -n "$SYNCTHING_PID" ] && kill -0 "$SYNCTHING_PID" 2>/dev/null; then
@@ -51,15 +58,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! "$SYNCTHING_BIN" --version 2>/dev/null | head -1 | grep -q 'syncthing v2\.'; then
-    echo "this smoke needs stock syncthing v2 on PATH or SYNCTHING_BIN" >&2
+if ! "$SYNCTHING_BIN" --version 2>/dev/null | head -1 | grep -Eq 'syncthing v[12]\.'; then
+    echo "this smoke needs stock syncthing v1 or v2 on PATH or SYNCTHING_BIN" >&2
     exit 1
 fi
 
 STNODEFAULTFOLDER=1 "$SYNCTHING_BIN" generate --home="$STHOMEDIR" >/dev/null
+STNODEFAULTFOLDER=1 "$SYNCTHING_BIN" generate --home="$CUSTOM_HOME" >/dev/null
 
 write_config() {
-    python3 - "$STHOMEDIR/config.xml" "$GUI_PORT" "$LISTEN_PORT" "$1" <<'PY'
+    python3 - "$1/config.xml" "$GUI_PORT" "$LISTEN_PORT" "$2" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
@@ -82,20 +90,31 @@ for name in ("globalAnnounceEnabled", "localAnnounceEnabled", "relaysEnabled", "
 tree.write(path, xml_declaration=True, encoding="utf-8")
 PY
 }
-write_config plain
+write_config "$STHOMEDIR" plain
+write_config "$CUSTOM_HOME" plain
 
 cat > "$ROOT/bin/tailscale" <<'TS'
 #!/bin/sh
-if [ "$1" = "status" ]; then
-    if [ -f "$STHOMEDIR/needslogin" ]; then
-        printf '%s' '{"BackendState":"NeedsLogin","Self":null}'
-    else
-        printf '%s' '{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::1234"]}}'
-    fi
-    exit 0
-fi
-echo "fake tailscale only supports status" >&2
-exit 1
+printf '%s\n' "$*" >>"$TS_DIR/calls"
+mode="$(cat "$TS_DIR/mode" 2>/dev/null || echo online)"
+case "$*" in
+"status --json")
+    case "$mode" in
+    signedout) printf '%s' '{"BackendState":"NeedsLogin","Self":null}' ;;
+    v6only) printf '%s' '{"BackendState":"Running","Self":{"TailscaleIPs":["fd7a:115c:a1e0::1234"]}}' ;;
+    *) printf '%s' '{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.10","fd7a:115c:a1e0::1234"]}}' ;;
+    esac
+    ;;
+"debug prefs")
+    shields=false
+    [ "$mode" = shieldsup ] && shields=true
+    printf '{"ControlURL":"https://controlplane.tailscale.com","RouteAll":false,"ShieldsUp":%s,"WantRunning":true}' "$shields"
+    ;;
+*)
+    echo "fake tailscale does not support these arguments" >&2
+    exit 1
+    ;;
+esac
 TS
 chmod +x "$ROOT/bin/tailscale"
 
@@ -127,17 +146,18 @@ PY
 wait_port "$GUI_PORT" || { echo "GUI never came up"; exit 1; }
 wait_port "$LISTEN_PORT" || { echo "TCP listener never came up"; exit 1; }
 
-CONFIG_SUM_BEFORE="$(sha256sum "$STHOMEDIR/config.xml" | awk '{print $1}')"
-EXPECTED_ID="$(python3 - "$STHOMEDIR/config.xml" "$GUI_PORT" <<'PY'
-import sys, urllib.request
+device_id() {
+    python3 - "$1/config.xml" "$2" <<'PY'
+import json, sys, urllib.request
 import xml.etree.ElementTree as ET
-tree = ET.parse(sys.argv[1])
-key = tree.getroot().find("gui").find("apikey").text
+key = ET.parse(sys.argv[1]).getroot().find("gui").find("apikey").text
 req = urllib.request.Request(f"http://127.0.0.1:{sys.argv[2]}/rest/system/status", headers={"X-API-Key": key})
-import json
 print(json.load(urllib.request.urlopen(req, timeout=5))["myID"])
 PY
-)"
+}
+
+CONFIG_SUM_BEFORE="$(sha256sum "$STHOMEDIR/config.xml" | awk '{print $1}')"
+EXPECTED_ID="$(device_id "$STHOMEDIR" "$GUI_PORT")"
 
 BIN="$REPO_ROOT/Desktop/target/debug/roosync"
 SYNCTHING_DIR="$(dirname "$(command -v "$SYNCTHING_BIN" 2>/dev/null || echo "$SYNCTHING_BIN")")"
@@ -145,33 +165,59 @@ export PATH="$ROOT/bin:$SYNCTHING_DIR:/usr/local/bin:/usr/bin:/bin"
 
 fail=0
 
-for args in "" "bogus" "invite extra"; do
-    read -ra argv <<<"$args"
+run_invite() {
+    : >"$TS_DIR/calls"
     set +e
-    out="$("$BIN" "${argv[@]}" 2>/dev/null)"
+    out="$("$@" 2>"$ROOT/err")"
     code=$?
     set -e
+}
+expect_calls() {
+    local got
+    got="$(cat "$TS_DIR/calls")"
+    if [ "$got" != "$2" ]; then echo "FAIL: $1 called tailscale with [$got], want [$2]"; fail=1; fi
+}
+expect_refusal() {
+    if [ "$code" = "0" ]; then echo "FAIL: $1 succeeded"; fail=1; fi
+    if [ -n "$out" ]; then echo "FAIL: $1 printed output"; fail=1; fi
+    if ! grep -Fq "$2" "$ROOT/err"; then echo "FAIL: $1 did not refuse with: $2"; fail=1; fi
+}
+expect_url() {
+    if [ "$code" != "0" ] || [ "$out" != "$2" ]; then
+        echo "FAIL: $1 did not print the expected invite (exit $code)"
+        cat "$ROOT/err"
+        fail=1
+    fi
+}
+SIGNED_IN=$'status --json\ndebug prefs'
+
+for args in "" "bogus" "invite extra"; do
+    read -ra argv <<<"$args"
+    run_invite "$BIN" "${argv[@]}"
     if [ "$code" != "2" ]; then echo "FAIL: malformed invocation exited $code, want 2"; fail=1; fi
     case "$out" in roosync://*) echo "FAIL: malformed invocation printed a link"; fail=1;; esac
 done
 
-touch "$STHOMEDIR/needslogin"
-set +e
-out="$("$BIN" invite 2>/dev/null)"
-code=$?
-set -e
-if [ "$code" = "0" ]; then echo "FAIL: NeedsLogin run succeeded"; fail=1; fi
-case "$out" in roosync://*) echo "FAIL: NeedsLogin run printed a link"; fail=1;; esac
-rm -f "$STHOMEDIR/needslogin"
+echo signedout >"$TS_DIR/mode"
+run_invite "$BIN" invite
+expect_refusal "signed-out run" "Tailscale is not connected"
+expect_calls "signed-out run" "status --json"
 
-out="$("$BIN" invite)"
-lines="$(printf '%s\n' "$out" | grep -c '^roosync://' || true)"
-if [ "$lines" != "1" ]; then echo "FAIL: expected exactly one roosync:// line, got $lines"; fail=1; fi
-EXPECTED_URL="roosync://pair/v1?id=${EXPECTED_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
-if [ "$out" != "$EXPECTED_URL" ]; then
-    echo "FAIL: invite URL does not match the fixture device ID, tailnet address and port"
-    fail=1
-fi
+echo shieldsup >"$TS_DIR/mode"
+run_invite "$BIN" invite
+expect_refusal "blocked incoming run" "Tailscale is blocking incoming connections on this device. Turn on Allow incoming connections before creating an invite."
+expect_calls "blocked incoming run" "$SIGNED_IN"
+
+echo online >"$TS_DIR/mode"
+run_invite "$BIN" invite
+expect_url "signed-in run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
+expect_calls "signed-in run" "$SIGNED_IN"
+
+echo v6only >"$TS_DIR/mode"
+run_invite "$BIN" invite
+expect_url "IPv6-only run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=%5Bfd7a%3A115c%3Aa1e0%3A%3A1234%5D%3A${LISTEN_PORT}"
+expect_calls "IPv6-only run" "$SIGNED_IN"
+echo online >"$TS_DIR/mode"
 
 BAD_PROFILE="$ROOT/badprofile"
 mkdir -p "$BAD_PROFILE"
@@ -181,13 +227,8 @@ import sys
 data = open(sys.argv[1]).read()
 open(sys.argv[1], "w").write(data.replace("127.0.0.1:29091", "127.0.0.1:abc", 1))
 PY
-set +e
-out="$(STHOMEDIR="$BAD_PROFILE" "$BIN" invite 2>"$ROOT/badport.err")"
-code=$?
-set -e
-if [ "$code" = "0" ]; then echo "FAIL: invalid-port profile run succeeded"; fail=1; fi
-if [ -n "$out" ]; then echo "FAIL: invalid-port profile printed output"; fail=1; fi
-if ! grep -Fq 'needs a numeric TCP port' "$ROOT/badport.err"; then echo "FAIL: invalid-port failure was not the port validation"; fail=1; fi
+run_invite env STHOMEDIR="$BAD_PROFILE" "$BIN" invite
+expect_refusal "invalid-port profile run" "needs a numeric TCP port"
 
 CONFIG_SUM_AFTER="$(sha256sum "$STHOMEDIR/config.xml" | awk '{print $1}')"
 if [ "$CONFIG_SUM_BEFORE" != "$CONFIG_SUM_AFTER" ]; then
@@ -196,22 +237,45 @@ if [ "$CONFIG_SUM_BEFORE" != "$CONFIG_SUM_AFTER" ]; then
 fi
 
 stop_engine
-write_config tls
+write_config "$STHOMEDIR" tls
 start_engine
 wait_port "$GUI_PORT" || { echo "TLS GUI never came up"; exit 1; }
 wait_port "$LISTEN_PORT" || { echo "TLS TCP listener never came up"; exit 1; }
 TLS_SUM_BEFORE="$(sha256sum "$STHOMEDIR/config.xml" | awk '{print $1}')"
-out="$("$BIN" invite)"
-EXPECTED_URL="roosync://pair/v1?id=${EXPECTED_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
-if [ "$out" != "$EXPECTED_URL" ]; then
-    echo "FAIL: TLS invite URL does not match the fixture device ID, tailnet address and port"
-    fail=1
-fi
+run_invite "$BIN" invite
+expect_url "TLS run" "roosync://pair/v1?id=${EXPECTED_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
 TLS_SUM_AFTER="$(sha256sum "$STHOMEDIR/config.xml" | awk '{print $1}')"
 if [ "$TLS_SUM_BEFORE" != "$TLS_SUM_AFTER" ]; then
     echo "FAIL: syncthing config.xml changed across the TLS read-only invocation"
     fail=1
 fi
+stop_engine
+
+env -u STHOMEDIR -u STMONITORED STNODEFAULTFOLDER=1 "$SYNCTHING_BIN" serve --home="$CUSTOM_HOME" --gui-address="127.0.0.1:$OVERRIDE_PORT" --no-browser >"$ROOT/custom.log" 2>&1 &
+SYNCTHING_PID=$!
+wait_port "$OVERRIDE_PORT" || { echo "overridden GUI never came up"; exit 1; }
+wait_port "$LISTEN_PORT" || { echo "custom TCP listener never came up"; exit 1; }
+CUSTOM_SUM_BEFORE="$(sha256sum "$CUSTOM_HOME/config.xml" | awk '{print $1}')"
+CUSTOM_ID="$(device_id "$CUSTOM_HOME" "$OVERRIDE_PORT")"
+if [ "$CUSTOM_ID" = "$EXPECTED_ID" ]; then echo "FAIL: the custom profile shares the default device ID"; fail=1; fi
+run_invite env -u STHOMEDIR -u STCONFDIR -u STDATADIR -u STGUIADDRESS "$BIN" invite
+expect_url "custom home and GUI override run" "roosync://pair/v1?id=${CUSTOM_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
+CUSTOM_SUM_AFTER="$(sha256sum "$CUSTOM_HOME/config.xml" | awk '{print $1}')"
+if [ "$CUSTOM_SUM_BEFORE" != "$CUSTOM_SUM_AFTER" ]; then
+    echo "FAIL: the custom profile config.xml changed across the read-only invocation"
+    fail=1
+fi
+run_invite "$BIN" invite
+expect_refusal "other-profile run" "Syncthing is running with a different profile"
+stop_engine
+
+STHOMEDIR="$CUSTOM_HOME" STNODEFAULTFOLDER=1 STMONITORED=yes env -u STGUIADDRESS "$SYNCTHING_BIN" serve --no-browser >"$ROOT/envonly.log" 2>&1 &
+SYNCTHING_PID=$!
+wait_port "$GUI_PORT" || { echo "env-only GUI never came up"; exit 1; }
+wait_port "$LISTEN_PORT" || { echo "env-only TCP listener never came up"; exit 1; }
+run_invite env STHOMEDIR="$CUSTOM_HOME" "$BIN" invite
+expect_url "env-only engine run" "roosync://pair/v1?id=${CUSTOM_ID}&endpoint=${V4}%3A${LISTEN_PORT}"
+stop_engine
 
 if [ "$fail" != "0" ]; then
     echo "desktop-invite smoke FAILED" >&2

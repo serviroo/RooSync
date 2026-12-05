@@ -29,8 +29,15 @@ jobs:
           echo '2edc416e7ed136b7c858ed5f3f02a3b8316589605e54c380228ceea7acbf0142  /tmp/syncthing.tar.gz' | sha256sum -c -
           mkdir -p /tmp/syncthing-bin
           tar -xzf /tmp/syncthing.tar.gz -C /tmp/syncthing-bin --strip-components=1 syncthing-linux-amd64-v2.1.7/syncthing
-      - name: run the invite smoke in a private namespace
-        run: sudo -n unshare --net env ROOSYNC_NS_OUTER="$(readlink /proc/self/ns/net)" ROOSYNC_NS_INNER=1 SYNCTHING_BIN=/tmp/syncthing-bin/syncthing bash Scripts/e2e-desktop-invite.sh
+      - name: run the invite smoke in private network and PID namespaces
+        run: sudo -n unshare --mount --pid --fork --mount-proc --net env ROOSYNC_NS_OUTER="$(readlink /proc/self/ns/net)" ROOSYNC_NS_INNER=1 SYNCTHING_BIN=/tmp/syncthing-bin/syncthing bash Scripts/e2e-desktop-invite.sh
+      - name: unpack Ubuntu's packaged syncthing v1 without installing it
+        run: |
+          sudo -n apt-get update -qq
+          mkdir -p /tmp/syncthing-v1
+          (cd /tmp/syncthing-v1 && apt-get download syncthing && dpkg-deb -x syncthing_*.deb root)
+      - name: run the invite smoke against syncthing v1
+        run: sudo -n unshare --mount --pid --fork --mount-proc --net env ROOSYNC_NS_OUTER="$(readlink /proc/self/ns/net)" ROOSYNC_NS_INNER=1 SYNCTHING_BIN=/tmp/syncthing-v1/root/usr/bin/syncthing bash Scripts/e2e-desktop-invite.sh
 
   build-macos:
     runs-on: macos-15
@@ -38,6 +45,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - name: find the app-bundled Syncthing CLI at its documented path
+        run: |
+          fixture_home="$RUNNER_TEMP/roosync-home"
+          app="$fixture_home/Applications/Syncthing.app/Contents/Resources/syncthing"
+          mkdir -p "$app"
+          cat > "$app/syncthing" <<'EOF'
+          #!/bin/sh
+          [ "$*" = paths ] || exit 1
+          printf 'Configuration file:\n\t/nonexistent/roosync-fixture/config.xml\n'
+          EOF
+          chmod 755 "$app/syncthing"
+          set +e
+          HOME="$fixture_home" PATH=/usr/bin:/bin Desktop/target/debug/roosync invite 2>err.txt
+          code=$?
+          set -e
+          cat err.txt
+          [ "$code" = 1 ] && grep -Fq 'could not read the Syncthing configuration' err.txt
 
   build-windows:
     runs-on: windows-2025
@@ -45,3 +69,32 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - name: find the per-user Syncthing install at its documented path
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'invite-profile'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Syncthing'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $src = Join-Path $env:RUNNER_TEMP 'RooSyncFixture.cs'
+          $source = @'
+          using System;
+          public static class FixturePaths {
+              public static int Main(string[] args) {
+                  if (args.Length == 1 && args[0] == "paths") {
+                      Console.Out.Write("Configuration file:\n\tC:\\nonexistent\\roosync-fixture\\config.xml\n");
+                      return 0;
+                  }
+                  return 1;
+              }
+          }
+          '@
+          $source | Set-Content -LiteralPath $src -Encoding utf8
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $csc /nologo /target:exe "/out:$dir\syncthing.exe" $src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:SystemRoot\System32"
+          $err = & .\Desktop\target\debug\roosync.exe invite 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Output $err
+          if ($code -ne 1 -or $err -notmatch 'could not read the Syncthing configuration') { exit 1 }
+          exit 0

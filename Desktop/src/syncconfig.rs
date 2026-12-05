@@ -5,19 +5,43 @@ use std::time::Duration;
 
 const MAX_RESPONSE: usize = 8 << 20;
 
-pub fn syncthing_binary_candidates() -> Vec<String> {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn nested(base: PathBuf, parts: &[&str]) -> PathBuf {
+    parts.iter().fold(base, |path, part| path.join(part))
+}
+
+pub fn syncthing_binary_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
-    return vec![
-        "syncthing".into(),
-        "/Applications/Syncthing.app/Contents/Resources/syncthing".into(),
-        "/opt/homebrew/bin/syncthing".into(),
-        "/usr/local/bin/syncthing".into(),
-    ];
+    {
+        let mut apps = vec![PathBuf::from("/Applications")];
+        apps.extend(env_dir("HOME").map(|home| home.join("Applications")));
+        let mut out = vec![PathBuf::from("syncthing")];
+        for dir in apps {
+            let bundle = nested(dir, &["Syncthing.app", "Contents", "Resources"]);
+            out.push(nested(bundle, &["syncthing", "syncthing"]));
+        }
+        out.push("/opt/homebrew/bin/syncthing".into());
+        out.push("/usr/local/bin/syncthing".into());
+        return out;
+    }
     #[cfg(target_os = "windows")]
-    return vec![
-        "syncthing.exe".into(),
-        "C:\\Program Files\\Syncthing\\syncthing.exe".into(),
-    ];
+    {
+        let mut out = vec![PathBuf::from("syncthing.exe")];
+        if let Some(local) = env_dir("LOCALAPPDATA") {
+            out.push(nested(local, &["Programs", "Syncthing", "syncthing.exe"]));
+        }
+        if let Some(programs) = env_dir("ProgramFiles") {
+            out.push(nested(programs, &["Syncthing", "syncthing.exe"]));
+        }
+        return out;
+    }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     vec![
         "syncthing".into(),
@@ -46,44 +70,45 @@ fn looks_executable(path: &Path) -> bool {
     }
 }
 
-pub fn find_binary(candidates: &[String]) -> Result<String, String> {
-    let mut tried = Vec::new();
+fn find_binaries(candidates: &[PathBuf]) -> Vec<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let path_dirs: Vec<PathBuf> = std::env::split_paths(&path_var)
+        .filter(|d| d.is_absolute())
+        .collect();
+    let mut found = Vec::new();
     for candidate in candidates {
-        if candidate.contains('/') || candidate.contains('\\') {
-            if looks_executable(Path::new(candidate)) {
-                return Ok(candidate.clone());
-            }
-        } else if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                let probe = dir.join(candidate);
-                if looks_executable(&probe) {
-                    let resolved = if probe.is_absolute() {
-                        probe
-                    } else {
-                        std::env::current_dir()
-                            .map_err(|e| format!("could not resolve the executable path: {}", e))?
-                            .join(&probe)
-                    };
-                    return Ok(resolved.to_string_lossy().into_owned());
-                }
+        let probes = if candidate.is_absolute() {
+            vec![candidate.clone()]
+        } else {
+            path_dirs.iter().map(|d| d.join(candidate)).collect()
+        };
+        for probe in probes {
+            if looks_executable(&probe) && !found.contains(&probe) {
+                found.push(probe);
             }
         }
-        tried.push(candidate.clone());
     }
-    Err(format!("no executable found (tried {})", tried.join(", ")))
+    found
 }
 
-pub fn syncthing_config_path() -> Result<String, String> {
-    let binary = find_binary(&syncthing_binary_candidates()).map_err(|e| {
-        format!(
-            "Syncthing is not installed or not on PATH: {}\nInstall it from https://syncthing.net/downloads/ first",
-            e
-        )
-    })?;
-    let output = Command::new(&binary)
-        .arg("paths")
-        .output()
-        .map_err(|e| format!("could not query Syncthing paths: {}", e))?;
+pub fn find_binary(candidates: &[PathBuf]) -> Result<PathBuf, String> {
+    match find_binaries(candidates).into_iter().next() {
+        Some(found) => Ok(found),
+        None => Err(format!("no executable found (tried {:?})", candidates)),
+    }
+}
+
+fn syncthing_config_path(binary: &Path) -> Result<PathBuf, String> {
+    let query = |arg: &str| {
+        Command::new(binary)
+            .arg(arg)
+            .output()
+            .map_err(|e| format!("could not query Syncthing paths: {}", e))
+    };
+    let mut output = query("paths")?;
+    if !output.status.success() {
+        output = query("--paths")?;
+    }
     if !output.status.success() {
         return Err("could not query Syncthing paths: the `syncthing paths` command failed".into());
     }
@@ -100,12 +125,12 @@ pub fn syncthing_config_path() -> Result<String, String> {
             .trim_start_matches(':')
             .trim();
         if !rest.is_empty() {
-            return Ok(rest.to_string());
+            return Ok(crate::runtime::canonical(PathBuf::from(rest)));
         }
         for candidate in lines.iter().skip(i + 1) {
             let candidate = candidate.trim();
             if !candidate.is_empty() {
-                return Ok(candidate.to_string());
+                return Ok(crate::runtime::canonical(PathBuf::from(candidate)));
             }
         }
     }
@@ -113,6 +138,7 @@ pub fn syncthing_config_path() -> Result<String, String> {
 }
 
 pub struct GuiConfig {
+    pub unix: bool,
     pub address: String,
     pub api_key: String,
     pub tls: bool,
@@ -134,12 +160,41 @@ struct XmlGui {
     apikey: String,
 }
 
-pub fn load_gui_config(path: &str) -> Result<GuiConfig, String> {
+fn effective_gui(xml: &XmlGui, gui_override: Option<&str>) -> Result<(bool, String, bool), String> {
+    let Some(raw) = gui_override else {
+        return Ok((xml.address.starts_with('/'), xml.address.clone(), xml.tls));
+    };
+    let invalid = "the Syncthing GUI override is not a bare host and port or an http, https, unix or unixs address";
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        match scheme {
+            "unix" | "unixs" => {
+                if rest.contains('?') || rest.contains('#') {
+                    return Err(invalid.into());
+                }
+                return Ok((true, rest.to_string(), scheme == "unixs"));
+            }
+            "http" | "https" => {
+                if rest.contains(['@', '/', '?', '#']) {
+                    return Err(invalid.into());
+                }
+                return Ok((false, rest.to_string(), scheme == "https"));
+            }
+            _ => return Err(invalid.into()),
+        }
+    }
+    if raw.contains(['@', '/', '?', '#']) {
+        return Err(invalid.into());
+    }
+    Ok((false, raw.to_string(), false))
+}
+
+pub fn load_gui_config(path: &Path, gui_override: Option<&str>) -> Result<GuiConfig, String> {
     let data = std::fs::read_to_string(path)
         .map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
     let parsed: XmlConfiguration = quick_xml::de::from_str(&data)
         .map_err(|e| format!("could not parse the Syncthing configuration: {}", e))?;
-    if parsed.gui.address.is_empty() || parsed.gui.apikey.is_empty() {
+    let (unix, address, tls) = effective_gui(&parsed.gui, gui_override)?;
+    if address.is_empty() || parsed.gui.apikey.is_empty() {
         return Err(
             "the Syncthing configuration has no GUI address or API key yet; open Syncthing once to finish its setup".into(),
         );
@@ -147,14 +202,12 @@ pub fn load_gui_config(path: &str) -> Result<GuiConfig, String> {
     if parsed.gui.apikey.bytes().any(|b| b == b'\r' || b == b'\n') {
         return Err("the Syncthing configuration is not valid".into());
     }
-    let config_dir = Path::new(path)
-        .parent()
-        .unwrap_or(Path::new("/"))
-        .to_path_buf();
+    let config_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     Ok(GuiConfig {
-        address: parsed.gui.address,
+        unix,
+        address,
         api_key: parsed.gui.apikey,
-        tls: parsed.gui.tls,
+        tls,
         config_dir,
     })
 }
@@ -167,8 +220,8 @@ pub struct RestClient {
 }
 
 pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
-    if config.address.starts_with('/') || config.address.starts_with("unix://") {
-        let socket = config.address.trim_start_matches("unix://");
+    if config.unix {
+        let socket = config.address.as_str();
         if !Path::new(socket).is_absolute() {
             return Err(format!(
                 "the Syncthing GUI socket {:?} is not an absolute path",
@@ -280,8 +333,12 @@ impl RestClient {
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(socket)
             .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
         if self.base.starts_with("https://") {
             return self.exchange_tls(stream, path);
         }
@@ -309,11 +366,18 @@ impl RestClient {
     }
 
     fn get_tls(&self, path: &str) -> Result<Vec<u8>, String> {
-        let hostport = self.base.trim_start_matches("https://").to_string();
-        let stream = std::net::TcpStream::connect(&hostport)
+        let hostport = self.base.trim_start_matches("https://");
+        let address: std::net::SocketAddr = hostport
+            .parse()
+            .map_err(|_| "the Syncthing GUI address is not numeric".to_string())?;
+        let stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10))
             .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
         self.exchange_tls(stream, path)
     }
 
@@ -563,8 +627,89 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+fn all_users_service(path: PathBuf, eligible: bool) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    if let Some(service) = env_dir("ProgramData")
+        .map(|d| d.join("Syncthing").join("config.xml"))
+        .filter(|p| eligible && std::fs::File::open(p).is_ok())
+    {
+        if path.is_file() {
+            return Err(format!(
+                "both your Syncthing profile {} and the all-users service profile {} exist and neither is running as you; set STHOMEDIR to the folder of the one to use",
+                path.display(),
+                service.display()
+            ));
+        }
+        return Ok(service);
+    }
+    let _ = eligible;
+    Ok(path)
+}
+
 pub fn open_local_syncthing() -> Result<RestClient, String> {
-    let path = syncthing_config_path()?;
-    let config = load_gui_config(&path)?;
-    new_rest_client(&config)
+    use crate::runtime::Instance;
+    let candidates = syncthing_binary_candidates();
+    let binaries = find_binaries(&candidates);
+    if binaries.is_empty() {
+        return Err(format!(
+            "Syncthing is not installed or not on PATH: no executable found (tried {:?})\nInstall it from https://syncthing.net/downloads/ first",
+            candidates
+        ));
+    }
+    let (binary, running) = crate::runtime::select(&binaries)?;
+    let explicit = ["STHOMEDIR", "STCONFDIR"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+    let custom = match running.as_slice() {
+        [only] if !explicit => only.config.clone(),
+        _ => None,
+    };
+    let (path, matching): (PathBuf, Vec<&Instance>) = match custom {
+        Some(path) => (path, running.iter().collect()),
+        None => {
+            let eligible = !explicit && running.is_empty();
+            let path = all_users_service(syncthing_config_path(&binary)?, eligible)?;
+            let matching = running
+                .iter()
+                .filter(|i| i.config.as_ref().map_or(true, |c| *c == path))
+                .collect();
+            (path, matching)
+        }
+    };
+    if matching.len() > 1 {
+        return Err(
+            "several running Syncthing instances use this profile with different GUI addresses; stop the extra one first".into(),
+        );
+    }
+    let flag = matching.first().and_then(|i| i.gui_address.clone());
+    let caller = std::env::var("STGUIADDRESS").ok();
+    let gui_override = flag.or(caller).filter(|g| !g.is_empty());
+    let client = new_rest_client(&load_gui_config(&path, gui_override.as_deref())?)?;
+    if matching.is_empty() && !running.is_empty() {
+        return Err(format!(
+            "Syncthing is running with a different profile than {}; set STHOMEDIR to the folder of the running profile",
+            path.display()
+        ));
+    }
+    if matching.iter().any(|i| i.config.is_none()) {
+        let data = client.get("/rest/system/paths")?;
+        let paths: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
+            format!(
+                "the Syncthing GUI returned an unexpected paths response: {}",
+                e
+            )
+        })?;
+        let actual = paths
+            .get("config")
+            .and_then(|v| v.as_str())
+            .filter(|c| !c.is_empty())
+            .ok_or("the Syncthing GUI did not report its configuration path")?;
+        if crate::runtime::canonical(PathBuf::from(actual)) != path {
+            return Err(format!(
+                "Syncthing is running with a different profile than {}; set STHOMEDIR to the folder of the running profile",
+                path.display()
+            ));
+        }
+    }
+    Ok(client)
 }

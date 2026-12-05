@@ -1,18 +1,23 @@
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn tailscale_binary_candidates() -> Vec<String> {
+pub fn tailscale_binary_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     return vec![
         "tailscale".into(),
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale".into(),
     ];
     #[cfg(target_os = "windows")]
-    return vec![
-        "tailscale.exe".into(),
-        "C:\\Program Files\\Tailscale\\tailscale.exe".into(),
-        "C:\\Program Files (x86)\\Tailscale\\tailscale.exe".into(),
-    ];
+    {
+        let mut out = vec![PathBuf::from("tailscale.exe")];
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(dir) = crate::syncconfig::env_dir(var) {
+                out.push(dir.join("Tailscale").join("tailscale.exe"));
+            }
+        }
+        return out;
+    }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     vec![
         "tailscale".into(),
@@ -20,6 +25,20 @@ pub fn tailscale_binary_candidates() -> Vec<String> {
         "/usr/sbin/tailscale".into(),
         "/usr/local/bin/tailscale".into(),
     ]
+}
+
+fn cli(binary: &Path) -> Command {
+    let mut command = Command::new(binary);
+    if cfg!(target_os = "macos") {
+        command.env("TAILSCALE_BE_CLI", "1");
+    }
+    command
+}
+
+#[derive(Deserialize)]
+struct Prefs {
+    #[serde(rename = "ShieldsUp")]
+    shields_up: bool,
 }
 
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -47,7 +66,7 @@ pub struct TailscaleSelf {
 pub fn tailscale_state() -> Result<TailscaleStatus, String> {
     let binary = crate::syncconfig::find_binary(&tailscale_binary_candidates())
         .map_err(|e| format!("Tailscale is not installed or not on PATH: {}", e))?;
-    let output = Command::new(&binary)
+    let output = cli(&binary)
         .args(["status", "--json"])
         .output()
         .map_err(|e| format!("could not query the Tailscale client: {}", e))?;
@@ -57,8 +76,23 @@ pub fn tailscale_state() -> Result<TailscaleStatus, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("the Tailscale client returned an unexpected status: {}", e))
+    let status: TailscaleStatus = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("the Tailscale client returned an unexpected status: {}", e))?;
+    if status.backend_state == "Running" {
+        let prefs = cli(&binary)
+            .args(["debug", "prefs"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<Prefs>(&o.stdout).ok())
+            .ok_or("could not read the Tailscale incoming connections setting")?;
+        if prefs.shields_up {
+            return Err(
+                "Tailscale is blocking incoming connections on this device. Turn on Allow incoming connections before creating an invite.".into(),
+            );
+        }
+    }
+    Ok(status)
 }
 
 pub fn own_tailscale_addrs(status: &TailscaleStatus) -> Result<Vec<std::net::IpAddr>, String> {

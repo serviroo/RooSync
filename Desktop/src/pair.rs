@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::time::Duration;
 
 #[derive(Deserialize, Default)]
 pub struct SystemStatus {
@@ -51,6 +52,11 @@ fn bound_port(lan_addresses: &[String]) -> u16 {
     port
 }
 
+fn lan_socket(entry: &str) -> Option<SocketAddr> {
+    let rest = entry.split_once("://").map_or(entry, |(_, r)| r);
+    rest.split(['/', '?']).next()?.parse().ok()
+}
+
 pub fn bound_endpoint(
     hosts: &[IpAddr],
     services: &HashMap<String, ListenerStatus>,
@@ -58,8 +64,8 @@ pub fn bound_endpoint(
     if hosts.is_empty() {
         return Err("no tailnet addresses to match a listener against".into());
     }
-    for host in hosts {
-        let mut candidates: Vec<(u16, bool, String)> = Vec::new();
+    let mut candidates: Vec<(u8, usize, String, SocketAddr, &ListenerStatus)> = Vec::new();
+    for (order, host) in hosts.iter().enumerate() {
         for (listen, status) in services {
             if let Some(err) = &status.error {
                 if !err.is_empty() {
@@ -87,34 +93,56 @@ pub fn bound_endpoint(
             } else if let Some(pos) = rest.rfind(':') {
                 bind_host = rest[..pos].to_string();
             }
-            let mut exact = false;
-            let mut wildcard = false;
-            if bind_host.is_empty() {
-                wildcard = true;
-            } else if let Ok(addr) = bind_host.parse::<IpAddr>() {
-                exact = addr == *host;
-                if addr.is_unspecified() && addr.is_ipv4() == host.is_ipv4() {
-                    wildcard = true;
-                }
+            let rank = if bind_host.is_empty() {
+                1
             } else {
-                continue;
-            }
-            if !exact && !wildcard {
-                continue;
-            }
+                match bind_host.parse::<IpAddr>() {
+                    Ok(addr) if addr == *host => 2,
+                    Ok(addr) if !addr.is_unspecified() => continue,
+                    Ok(addr) if addr.is_ipv4() == host.is_ipv4() => 1,
+                    Ok(_) if scheme == "tcp" => 0,
+                    _ => continue,
+                }
+            };
             let port = bound_port(&status.lan_addresses);
             if port == 0 {
                 continue;
             }
-            candidates.push((port, exact, listen.clone()));
+            let endpoint = SocketAddr::new(*host, port);
+            candidates.push((rank, order, listen.clone(), endpoint, status));
         }
-        if candidates.is_empty() {
-            continue;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut index = 0;
+    while index < candidates.len() {
+        let key = (candidates[index].0, candidates[index].1);
+        let mut group = Vec::new();
+        while index < candidates.len() && (candidates[index].0, candidates[index].1) == key {
+            group.push((candidates[index].3, candidates[index].4));
+            index += 1;
         }
-        candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
-        return Ok((*host, candidates[0].0));
+        let mut healthy: Vec<SocketAddr> = Vec::new();
+        for (endpoint, status) in group {
+            if key.0 > 0 || accepts(endpoint, &status.lan_addresses) {
+                if !healthy.contains(&endpoint) {
+                    healthy.push(endpoint);
+                }
+            }
+        }
+        if healthy.len() > 1 {
+            return Err("Syncthing listens on several distinct healthy TCP endpoints for the same tailnet address; keep exactly one TCP listener or bind it explicitly".into());
+        }
+        if let Some(endpoint) = healthy.into_iter().next() {
+            return Ok((endpoint.ip(), endpoint.port()));
+        }
     }
     Err("Syncthing has no healthy TCP listener on a wildcard or exact address compatible with the tailnet addresses; enable a TCP listener in the Syncthing connection settings first".into())
+}
+
+fn accepts(endpoint: SocketAddr, lan: &[String]) -> bool {
+    let timeout = Duration::from_secs(2);
+    lan.iter().any(|a| lan_socket(a) == Some(endpoint))
+        || TcpStream::connect_timeout(&endpoint, timeout).is_ok()
 }
 
 pub fn generate_invite() -> Result<crate::invite::Invite, String> {

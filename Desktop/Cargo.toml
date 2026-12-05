@@ -10,4 +10,5 @@ serde_json = "1"
 quick-xml = { version = "0.38", features = ["serialize"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
 ureq = { version = "3", default-features = false }
