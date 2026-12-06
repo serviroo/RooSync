@@ -96,6 +96,14 @@ cat <<JSON
       "DNSName": "e2e-beta.tailnet.test.",
       "TailscaleIPs": ["$BETA_IP", "$BETA_IP6"],
       "Online": true
+    },
+    "peerfunnel": {
+      "HostName": "funnel-ingress-node",
+      "DNSName": "",
+      "TailscaleIPs": ["fd7a:115c:a1e0::1e01:7098"],
+      "Online": true,
+      "ShareeNode": true,
+      "Tags": ["tag:ingress"]
     }
   }
 }
@@ -1073,6 +1081,7 @@ echo "beta id: $BETA_ID"
 start_ui_stack
 launch_window
 DRV wait_text "e2e-beta" 20 || fail "tailnet peer e2e-beta never appeared in the roster"
+DRV assert_no_text "funnel-ingress-node" || { DRV dump; fail "sharee funnel ingress node rendered in the roster"; }
 DRV click "Connect e2e-beta" || fail "could not click Connect for the peer"
 DRV wait_text "Connect with this device?" 20 || fail "review screen never appeared"
 DRV assert_text "[fd7a:115c:a1e0::99]:22000" || { DRV dump; fail "review does not show the exact tailnet endpoint"; }

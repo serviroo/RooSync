@@ -32,6 +32,8 @@ pub struct TailscalePeer {
     pub tailscale_ips: Vec<String>,
     #[serde(rename = "Online", default)]
     pub online: bool,
+    #[serde(rename = "ShareeNode", default, deserialize_with = "null_default")]
+    pub sharee_node: bool,
 }
 
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -75,8 +77,10 @@ pub fn tailscale_state() -> Result<TailscaleStatus, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("the Tailscale client returned an unexpected status: {}", e))
+    let mut status: TailscaleStatus = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("the Tailscale client returned an unexpected status: {}", e))?;
+    status.peers.retain(|_, peer| !peer.sharee_node);
+    Ok(status)
 }
 
 pub fn own_tailscale_addrs(status: &TailscaleStatus) -> Result<Vec<std::net::IpAddr>, String> {
