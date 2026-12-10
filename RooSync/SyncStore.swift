@@ -71,7 +71,7 @@ final class SyncStore {
     @ObservationIgnored private let pathQueue = DispatchQueue(label: "com.rooindustries.roosync.network")
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var activeScopes: [String: URL] = [:]
-    @ObservationIgnored private var policyPausedFolders = Set<String>()
+    private var policyPausedFolders = Set<String>()
     @ObservationIgnored private var bookmarksRestored = false
     @ObservationIgnored private var foldersLoaded = false
     @ObservationIgnored private var lastConflictScan: Date?
@@ -206,13 +206,15 @@ final class SyncStore {
                         let transfersActive = self.uploadBytesPerSecond > 1
                             || self.downloadBytesPerSecond > 1
                             || self.statuses.values.contains { $0.isSyncing || $0.needBytes > 0 }
-                        if policyChanged || transfersActive || Date().timeIntervalSince(lastRefresh) >= 30 {
+                        if policyChanged || transfersActive || self.passiveRefreshWarning != nil || Date().timeIntervalSince(lastRefresh) >= 30 {
                             await self.refresh(isPassive: true)
                             lastRefresh = Date()
                         }
                     }
                 } catch {
                     if Task.isCancelled { break }
+                    self.lastEventID = 0
+                    await self.refresh(isPassive: true)
                     try? await Task.sleep(for: .seconds(3))
                 }
             }
@@ -227,10 +229,7 @@ final class SyncStore {
             return
         }
         do {
-            if deviceID.isEmpty {
-                deviceID = try await api.status()
-            }
-            let refreshedDeviceID = deviceID
+            let refreshedDeviceID = deviceID.isEmpty ? try await api.status() : deviceID
             async let configurationsRequest = api.deviceConfigurations()
             async let pendingDevicesRequest = api.pendingDevices()
             async let pendingFoldersResultRequest = fetchPendingFolders()
@@ -298,6 +297,7 @@ final class SyncStore {
                     : "RooSync needs folder access again. Open each affected folder and choose its location."
                 let refreshWarning = reauthorizationWarning ?? statusWarning
 
+                if deviceID != refreshedDeviceID { deviceID = refreshedDeviceID }
                 if folders != refreshedFolders { folders = refreshedFolders }
                 foldersLoaded = true
                 if devices != refreshedDevices { devices = refreshedDevices }
@@ -389,8 +389,10 @@ final class SyncStore {
                     apiKey: apiKey
                 )
             }.value
+            lastEventID = 0
             deviceID = ""
             isE2ECoreStopped = false
+            await refresh(isPassive: true)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1065,6 +1067,7 @@ final class SyncStore {
 
     func savePreferences(_ value: NetworkPreferences) async {
         await networkGate.acquire()
+        let previousPreferences = preferences
         do {
             defer { networkGate.release() }
             let patch = SyncthingOptionsPatch(
@@ -1075,9 +1078,14 @@ final class SyncStore {
                 maxSendKbps: value.maxSendKbps,
                 maxRecvKbps: value.maxReceiveKbps
             )
-            try await api.saveOptions(patch)
-            try await applyLANRestrictionCore(value.lanOnly)
             preferences = value
+            do {
+                try await api.saveOptions(patch)
+                try await applyLANRestrictionCore(value.lanOnly)
+            } catch {
+                preferences = previousPreferences
+                throw error
+            }
             UserDefaults.standard.set(value.discoveryEnabled, forKey: "discoveryEnabled")
             UserDefaults.standard.set(value.relaysEnabled, forKey: "relaysEnabled")
             UserDefaults.standard.set(value.lanOnly, forKey: "lanOnly")
@@ -1090,6 +1098,10 @@ final class SyncStore {
             UserDefaults.standard.set(value.syncHours.rawValue, forKey: "syncHours")
             UserDefaults.standard.set(value.windowStartMinutes, forKey: "windowStartMinutes")
             UserDefaults.standard.set(value.windowEndMinutes, forKey: "windowEndMinutes")
+            if !foldersLoaded {
+                folders = try await loadConfiguredFolders()
+                foldersLoaded = true
+            }
             await applyPowerPolicy()
             updateKeepAwake()
         } catch {

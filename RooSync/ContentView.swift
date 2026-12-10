@@ -141,13 +141,6 @@ private struct FolderListView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selectedFolder) {
-                if store.uploadBytesPerSecond > 1 || store.downloadBytesPerSecond > 1 {
-                    Section {
-                        Text("Transferring: ↑ \(HumanStatus.formatRate(store.uploadBytesPerSecond)) · ↓ \(HumanStatus.formatRate(store.downloadBytesPerSecond))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
                 Section("This device") {
                     DeviceIdentityView(deviceID: store.deviceID)
                 }
@@ -227,7 +220,7 @@ private struct FolderListView: View {
                     onSelectInvite: { invite in reviewInvite = invite },
                     onAddDevice: { showingAddDevice = true }
                 )
-                Section("Folders") {
+                Section {
                     if store.folders.isEmpty {
                         ContentUnavailableView("No folders yet", systemImage: "folder.badge.plus", description: Text("Add a folder to start syncing."))
                     }
@@ -247,6 +240,13 @@ private struct FolderListView: View {
                             )
                         }
                         .accessibilityIdentifier("folder-row-\(folder.id)")
+                    }
+                } header: {
+                    Text("Folders")
+                } footer: {
+                    if store.uploadBytesPerSecond >= 1024 || store.downloadBytesPerSecond >= 1024 {
+                        Text("Transferring: ↑ \(HumanStatus.formatRate(store.uploadBytesPerSecond)) · ↓ \(HumanStatus.formatRate(store.downloadBytesPerSecond))")
+                            .font(.caption.monospacedDigit())
                     }
                 }
                 Section("Devices") {
@@ -427,11 +427,13 @@ private struct DeviceIdentityView: View {
                     .lineLimit(nil)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("device-id")
-                ShareLink(item: deviceID) {
-                    Label("Share ID", systemImage: "square.and.arrow.up")
-                        .font(.subheadline)
+                HStack(spacing: 12) {
+                    ShareLink(item: deviceID) {
+                        Label("Share ID", systemImage: "square.and.arrow.up")
+                            .font(.subheadline)
+                    }
+                    CopyDeviceIDButton(deviceID: deviceID)
                 }
-                CopyDeviceIDButton(deviceID: deviceID)
                 ShareTailscaleInviteButton()
             }
         }
