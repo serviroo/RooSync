@@ -654,6 +654,7 @@ wait_for_file() {
 	fail "Timed out waiting for $description at $path."
 }
 
+
 run_pending_folder_collision_test() {
 	set_folder_paused "$APP_REST" "$APP_API_KEY" true
 	xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
@@ -916,6 +917,10 @@ LEGACY_MARKDOWN_CONTENT="Legacy timestamp-only conflict copy"
 LEGACY_EXTENSIONLESS_CONTENT="Legacy extensionless timestamp-only conflict copy"
 printf '%s\n' "$LEGACY_MARKDOWN_CONTENT" > "$APP_FOLDER/Legacy note.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.md"
 printf '%s\n' "$LEGACY_EXTENSIONLESS_CONTENT" > "$APP_FOLDER/Legacy extensionless.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP"
+ARCHIVED_CONFLICT_NAME="Archived note.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.md"
+mkdir -p "$APP_FOLDER/.stversions"
+printf '%s\n' "Archived conflict copy kept by versioning" > "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME"
+ARCHIVED_CONFLICT_SUM="$(shasum -a 256 "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME" | cut -d' ' -f1)"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
 APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
@@ -934,6 +939,9 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-only-testing:RooSyncUITests/RooSyncUITests/testPauseE2ESyncFolder \
 	-only-testing:RooSyncUITests/RooSyncUITests/testResumeE2ESyncFolder \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictCopyCanBeKept \
+	-only-testing:RooSyncUITests/RooSyncUITests/testScheduledHoursPauseFoldersWithReason \
+	-only-testing:RooSyncUITests/RooSyncUITests/testRenamePairedDevice \
+	-only-testing:RooSyncUITests/RooSyncUITests/testSpeedPresetPersists \
 	-only-testing:RooSyncUITests/RooSyncUITests/testLogsExportRendersCopyActionOnOrdinarySimulator \
 	-only-testing:RooSyncUITests/RooSyncUITests/testFolderStatusHandlesPlusInFolderID \
 	-only-testing:RooSyncUITests/RooSyncUITests/testFolderSubScreensReturnToFolder \
@@ -998,9 +1006,11 @@ grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Conflicted note (conf
 grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Extensionless conflict (conflict copy)" || fail "The kept extensionless conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_MARKDOWN_CONTENT" "$APP_FOLDER/Legacy note (conflict copy).md" || fail "The kept legacy Markdown conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_EXTENSIONLESS_CONTENT" "$APP_FOLDER/Legacy extensionless (conflict copy)" || fail "The kept legacy extensionless conflict copy has unexpected contents."
-if find "$APP_FOLDER" -type f -name '*sync-conflict-*' -print -quit | grep -q .; then
+if find "$APP_FOLDER" -path "$APP_FOLDER/.stversions" -prune -o -type f -name '*sync-conflict-*' -print -quit | grep -q .; then
 	fail "A conflict file remained after choosing Keep copy."
 fi
+[[ "$(shasum -a 256 "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME" 2>/dev/null | cut -d' ' -f1)" == "$ARCHIVED_CONFLICT_SUM" ]] || \
+	fail "Resolving conflicts changed or removed a copy in the .stversions archive."
 [[ -f "$APP_FOLDER/Welcome.md" && -f "$DESKTOP_FOLDER/From iPhone.md" ]] || fail "A two-way synced note is missing after conflict handling."
 
 set_folder_paused "$PEER_REST" "$PEER_API_KEY" false
@@ -1009,7 +1019,7 @@ wait_for_file "$DESKTOP_FOLDER/Extensionless conflict (conflict copy)" "kept ext
 wait_for_file "$DESKTOP_FOLDER/Legacy note (conflict copy).md" "kept legacy Markdown conflict copy on the Docker peer"
 wait_for_file "$DESKTOP_FOLDER/Legacy extensionless (conflict copy)" "kept legacy extensionless conflict copy on the Docker peer"
 for _ in $(seq 1 90); do
-	APP_CONFLICT="$(find "$APP_FOLDER" -type f -name '*sync-conflict-*' ! -name '.syncthing.*.tmp' -print -quit)"
+	APP_CONFLICT="$(find "$APP_FOLDER" -path "$APP_FOLDER/.stversions" -prune -o -type f -name '*sync-conflict-*' ! -name '.syncthing.*.tmp' -print -quit)"
 	PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -type f -name '*sync-conflict-*' ! -name '.syncthing.*.tmp' -print -quit)"
 	[[ -z "$APP_CONFLICT" && -z "$PEER_CONFLICT" ]] && break
 	sleep 1
@@ -1240,16 +1250,15 @@ python3 -c 'import sys,xml.etree.ElementTree as ET; labels={f.get("id"): f.get("
 	fail "Accepted folder offers without a label were not saved with their folder ID as the label."
 printf '%s\n' 'PASS: unnamed devices were saved with an empty name and unlabeled folders with their folder ID.'
 
-APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
-EXISTING_OFFER_PATH="$APP_DATA/Documents/Vaults/Existing E2E Offer"
-UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
-APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
-APP_API_KEY=""
-APP_FOLDER=""
-xcrun simctl launch "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null
-for _ in $(seq 1 30); do
-	if [[ -f "$APP_CONFIG" ]]; then
-		APP_API_KEY="$(python3 - "$APP_CONFIG" <<'PY'
+relaunch_app_and_rebase_vault() {
+	APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+	APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
+	APP_API_KEY=""
+	APP_FOLDER=""
+	xcrun simctl launch "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null
+	for _ in $(seq 1 30); do
+		if [[ -f "$APP_CONFIG" ]]; then
+			APP_API_KEY="$(python3 - "$APP_CONFIG" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
@@ -1257,16 +1266,22 @@ node = ET.parse(sys.argv[1]).getroot().find("./gui/apikey")
 print(node.text if node is not None and node.text else "")
 PY
 )"
-		if [[ -n "$APP_API_KEY" ]] && curl --noproxy '*' --max-time 2 -fsS \
-			-H "X-API-Key: $APP_API_KEY" "$APP_REST/rest/system/status" >/dev/null 2>&1; then
-			APP_FOLDER="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders | python3 -c 'import json,sys; folder_id=sys.argv[1]; folders=json.load(sys.stdin); folder=next((item for item in folders if item.get("id")==folder_id), None); print(folder.get("path", "") if folder else "")' "$APP_FOLDER_ID" || true)"
-			if [[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]]; then break; fi
+			if [[ -n "$APP_API_KEY" ]] && curl --noproxy '*' --max-time 2 -fsS \
+				-H "X-API-Key: $APP_API_KEY" "$APP_REST/rest/system/status" >/dev/null 2>&1; then
+				APP_FOLDER="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders | python3 -c 'import json,sys; folder_id=sys.argv[1]; folders=json.load(sys.stdin); folder=next((item for item in folders if item.get("id")==folder_id), None); print(folder.get("path", "") if folder else "")' "$APP_FOLDER_ID" || true)"
+				if [[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]]; then break; fi
+			fi
 		fi
-	fi
-	sleep 1
-done
-[[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]] || \
-	fail "The simulator did not rebase its E2E vault after the Delete UI-test app container changed."
+		sleep 1
+	done
+	[[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]] || \
+		fail "The simulator did not rebase its E2E vault after the $1 app container changed."
+}
+
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+EXISTING_OFFER_PATH="$APP_DATA/Documents/Vaults/Existing E2E Offer"
+UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
+relaunch_app_and_rebase_vault "Delete UI-test"
 [[ -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" ]] || fail "The Delete action removed the original file on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The simulator's original Delete fixture bytes changed during resolution."
 DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
@@ -1293,6 +1308,42 @@ DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Delete
 [[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] || fail "A Delete fixture conflict reappeared on one or both peers."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the Docker peer."
+
+printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
+mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
+printf 'inner content\n' > "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md"
+printf 'garbage content\n' > "$APP_FOLDER/x.sync-conflict-garbage.md"
+filter_fixture_snapshot() {
+	printf '== filter fixtures %s\n' "$1" >&2
+	find "$APP_FOLDER" -maxdepth 2 -name '*sync-conflict*' -print >&2 || true
+	find "$DESKTOP_FOLDER" -maxdepth 2 -name '*sync-conflict*' -print >&2 || true
+	grep -o '<folder id="roosync-e2e-vault"[^>]*>' "$APP_DATA/Library/Application Support/RooSync/config/config.xml" >&2 || true
+}
+filter_fixture_snapshot "before the UI test"
+xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+sleep 5
+filter_fixture_snapshot "after the app was stopped"
+APP_INSTALLED=1
+xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
+	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
+	-maximum-concurrent-test-simulator-destinations 1 \
+	CODE_SIGNING_ALLOWED=NO test-without-building \
+	-only-testing:RooSyncUITests/RooSyncUITests/testConflictListIgnoresFoldersAndUnparseableNames \
+	-resultBundlePath "$E2E_DIR/FilterConflicts-E2E.xcresult" >"$E2E_DIR/filter-conflicts-test.log" 2>&1 || {
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/filter-conflicts-test.log" | tail -80 >&2 || true
+	fail "Conflict filtering UI test failed; see $E2E_DIR/filter-conflicts-test.log."
+}
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+APP_FOLDER="$APP_DATA/Documents/Vaults/$(basename "$APP_FOLDER")"
+filter_fixture_snapshot "after the UI test"
+[[ -d "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" ]] || fail "The conflict-named directory was removed during conflict resolution."
+grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md" || fail "A file inside the conflict-named directory was lost during conflict resolution."
+grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
+[[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
+rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
+relaunch_app_and_rebase_vault "conflict-filter UI-test"
+printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and Delete left them intact.'
 
 run_pending_folder_collision_test
 

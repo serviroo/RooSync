@@ -1,23 +1,18 @@
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn tailscale_binary_candidates() -> Vec<PathBuf> {
+pub fn tailscale_binary_candidates() -> Vec<String> {
     #[cfg(target_os = "macos")]
     return vec![
         "tailscale".into(),
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale".into(),
     ];
     #[cfg(target_os = "windows")]
-    {
-        let mut out = vec![PathBuf::from("tailscale.exe")];
-        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(dir) = crate::syncconfig::env_dir(var) {
-                out.push(dir.join("Tailscale").join("tailscale.exe"));
-            }
-        }
-        return out;
-    }
+    return vec![
+        "tailscale.exe".into(),
+        "C:\\Program Files\\Tailscale\\tailscale.exe".into(),
+        "C:\\Program Files (x86)\\Tailscale\\tailscale.exe".into(),
+    ];
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     vec![
         "tailscale".into(),
@@ -27,18 +22,18 @@ pub fn tailscale_binary_candidates() -> Vec<PathBuf> {
     ]
 }
 
-fn cli(binary: &Path) -> Command {
-    let mut command = Command::new(binary);
-    if cfg!(target_os = "macos") {
-        command.env("TAILSCALE_BE_CLI", "1");
-    }
-    command
-}
-
-#[derive(Deserialize)]
-struct Prefs {
-    #[serde(rename = "ShieldsUp")]
-    shields_up: bool,
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct TailscalePeer {
+    #[serde(rename = "HostName", default)]
+    pub host_name: String,
+    #[serde(rename = "DNSName", default)]
+    pub dns_name: String,
+    #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_default")]
+    pub tailscale_ips: Vec<String>,
+    #[serde(rename = "Online", default)]
+    pub online: bool,
+    #[serde(rename = "ShareeNode", default, deserialize_with = "null_default")]
+    pub sharee_node: bool,
 }
 
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -49,26 +44,31 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Deserialize, Default)]
+
+#[derive(Debug, Deserialize, Default, Clone)]
 pub struct TailscaleStatus {
     #[serde(rename = "BackendState", default)]
     pub backend_state: String,
     #[serde(rename = "Self", default, deserialize_with = "null_default")]
     pub self_info: TailscaleSelf,
-    #[serde(rename = "TUN", default)]
-    pub tun: Option<bool>,
+    #[serde(rename = "Peer", default, deserialize_with = "null_default")]
+    pub peers: std::collections::HashMap<String, TailscalePeer>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, Clone)]
 pub struct TailscaleSelf {
     #[serde(rename = "TailscaleIPs", default, deserialize_with = "null_default")]
     pub tailscale_ips: Vec<String>,
 }
 
+pub fn tailscale_missing(err: &str) -> bool {
+    err.contains("Tailscale is not installed")
+}
+
 pub fn tailscale_state() -> Result<TailscaleStatus, String> {
     let binary = crate::syncconfig::find_binary(&tailscale_binary_candidates())
         .map_err(|e| format!("Tailscale is not installed or not on PATH: {}", e))?;
-    let output = cli(&binary)
+    let output = Command::new(&binary)
         .args(["status", "--json"])
         .output()
         .map_err(|e| format!("could not query the Tailscale client: {}", e))?;
@@ -78,22 +78,9 @@ pub fn tailscale_state() -> Result<TailscaleStatus, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let status: TailscaleStatus = serde_json::from_slice(&output.stdout)
+    let mut status: TailscaleStatus = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("the Tailscale client returned an unexpected status: {}", e))?;
-    if status.backend_state == "Running" {
-        let prefs = cli(&binary)
-            .args(["debug", "prefs"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| serde_json::from_slice::<Prefs>(&o.stdout).ok())
-            .ok_or("could not read the Tailscale incoming connections setting")?;
-        if prefs.shields_up {
-            return Err(
-                "Tailscale is blocking incoming connections on this device. Turn on Allow incoming connections before creating an invite.".into(),
-            );
-        }
-    }
+    status.peers.retain(|_, peer| !peer.sharee_node);
     Ok(status)
 }
 
@@ -135,4 +122,37 @@ pub fn own_tailscale_addrs(status: &TailscaleStatus) -> Result<Vec<std::net::IpA
         ));
     }
     Ok(out)
+}
+
+pub fn own_tailscale_addr(status: &TailscaleStatus) -> Result<std::net::IpAddr, String> {
+    let addrs = own_tailscale_addrs(status)?;
+    Ok(addrs[0])
+}
+
+pub fn tailscale_download_url() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return "https://tailscale.com/download/mac";
+    #[cfg(target_os = "windows")]
+    return "https://tailscale.com/download/windows";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    "https://tailscale.com/download/linux"
+}
+
+pub fn tailscale_ready() -> bool {
+    match tailscale_state() {
+        Ok(status) => status.backend_state == "Running",
+        Err(_) => false,
+    }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let result = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let result = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let result = Command::new("xdg-open").arg(url).spawn();
+    result.map(|_| ()).map_err(|e| format!("could not open the browser: {}", e))
 }

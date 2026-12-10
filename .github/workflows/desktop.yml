@@ -1,0 +1,33 @@
+name: desktop
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Desktop/**"
+      - "Core/**"
+      - ".github/workflows/desktop.yml"
+  pull_request:
+    paths:
+      - "Desktop/**"
+      - "Core/**"
+      - ".github/workflows/desktop.yml"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - run: ./Desktop/target/debug/roosync help
+        if: runner.os != 'Windows'
+      - run: ./Desktop/target/debug/roosync.exe help
+        if: runner.os == 'Windows'
+        shell: bash

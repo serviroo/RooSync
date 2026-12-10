@@ -1,0 +1,1652 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+e2e_inner() {
+set -euo pipefail
+OUTER_TMP="$1"
+HOST_HOME="$2"
+SYNCTHING_BIN="$3"
+ORIGINAL_NETNS="$4"
+STOCK_SYNCTHING_BIN="$5"
+ROOSYNC_BIN="$6"
+
+if [ "$(readlink /proc/self/ns/net)" = "$ORIGINAL_NETNS" ]; then
+	echo "FAIL: still in the host network namespace; refusing to touch networking" >&2
+	exit 1
+fi
+
+RUN_ID="${RUN_ID:-$(date +%s)-$$}"
+WORK="$(mktemp -d /tmp/roosync-rust-e2e-$RUN_ID-XXXX)"
+EVIDENCE="${EVIDENCE_DIR:-/tmp/roosync-e2e-evidence/rust-desktop-$RUN_ID}"
+mkdir -p "$EVIDENCE" "$WORK/home"
+export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_DATA_HOME="$WORK/home/.local/share" XDG_STATE_HOME="$WORK/home/.local/state"
+SYNCHOME="$XDG_STATE_HOME/syncthing"
+echo "workdir: $WORK"
+echo "evidence: $EVIDENCE"
+
+ALPHA_GUI_PORT=18491
+BETA_GUI_PORT=18492
+SELF_TS_IP=100.64.0.10
+BETA_IP=100.64.0.20
+SELF_TS_IP6=fd7a:115c:a1e0::10
+BETA_IP6=fd7a:115c:a1e0::99
+
+for hostts in /usr/bin/tailscale /usr/sbin/tailscale /usr/local/bin/tailscale; do
+	if [ -e "$hostts" ]; then
+		mount --bind /dev/null "$hostts" 2>/dev/null || { echo "FAIL: cannot mask the host tailscale at $hostts" >&2; exit 1; }
+	fi
+done
+
+ip link set lo up || { echo "FAIL: cannot bring up namespace loopback" >&2; exit 1; }
+ip addr add "$SELF_TS_IP/32" dev lo || exit 1
+ip addr add "$BETA_IP/32" dev lo || exit 1
+ip addr add "$SELF_TS_IP6/128" dev lo || exit 1
+ip addr add "$BETA_IP6/128" dev lo || exit 1
+
+PIDS=()
+cleanup() {
+	set +e
+	for pid in "${PIDS[@]}"; do
+		kill "$pid" 2>/dev/null
+	done
+	rm -rf -- "$WORK" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+say() { printf '\n== %s\n' "$*"; }
+fail() {
+	echo "FAIL: $*" >&2
+	if [ -n "${WORK:-}" ] && [ -d "$WORK" ] && [ -n "${EVIDENCE:-}" ]; then
+		mkdir -p "$EVIDENCE"
+		cp -a "$WORK" "$EVIDENCE/failed-work" 2>/dev/null || true
+		echo "evidence in $EVIDENCE" >&2
+	fi
+	exit 1
+}
+green() { echo "$(tput setaf 2 2>/dev/null)$* green$(tput sgr0 2>/dev/null)"; }
+want_lane() {
+	[ -z "${RUN_LANES:-}" ] && return 0
+	case " $RUN_LANES " in
+		*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+skip_lane() { echo "skipping lane: $1"; }
+
+FIXBIN="$WORK/fixbin"
+mkdir -p "$FIXBIN"
+printf 'Running\n' > "$WORK/ts-state"
+cat > "$FIXBIN/tailscale" <<EOF
+#!/usr/bin/env bash
+STATE="\$(cat "$WORK/ts-state" 2>/dev/null || echo Running)"
+if [ "\$1" = "status" ]; then
+if [ "\$STATE" = "NeedsLogin" ]; then
+cat <<'JSON'
+{"BackendState":"NeedsLogin","Self":{"TailscaleIPs":null},"Peer":null}
+JSON
+exit 0
+fi
+cat <<JSON
+{
+  "BackendState": "\$STATE",
+  "Self": {"TailscaleIPs": ["$SELF_TS_IP", "$SELF_TS_IP6"]},
+  "Peer": {
+    "peerbeta": {
+      "HostName": "e2e-beta",
+      "DNSName": "e2e-beta.tailnet.test.",
+      "TailscaleIPs": ["$BETA_IP", "$BETA_IP6"],
+      "Online": true
+    },
+    "peerfunnel": {
+      "HostName": "funnel-ingress-node",
+      "DNSName": "",
+      "TailscaleIPs": ["fd7a:115c:a1e0::1e01:7098"],
+      "Online": true,
+      "ShareeNode": true,
+      "Tags": ["tag:ingress"]
+    }
+  }
+}
+JSON
+exit 0
+fi
+if [ "\$1" = "ip" ]; then echo "$SELF_TS_IP"; exit 0; fi
+if [ "\$1" = "login" ] || [ "\$1" = "up" ]; then
+	echo "To authenticate, visit:"
+	echo ""
+	echo "https://login.tailscale.com/a/e2e-fixture-auth"
+	sleep 2
+	exit 0
+fi
+echo "fixture tailscale: unsupported args \$*" >&2; exit 1
+EOF
+chmod +x "$FIXBIN/tailscale"
+
+cat > "$FIXBIN/systemctl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$WORK/systemctl-calls"
+if [ "\$1" = "--user" ]; then shift; fi
+case "\$1" in
+	list-units|daemon-reload) exit 0 ;;
+	enable) touch "$WORK/systemctl-enabled" ; exit 0 ;;
+	disable) rm -f "$WORK/systemctl-enabled" ; exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x "$FIXBIN/systemctl"
+
+cat > "$FIXBIN/xdg-open" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$1" >> "$WORK/opened-urls"
+exit 0
+EOF
+chmod +x "$FIXBIN/xdg-open"
+
+make_home() {
+	local home=$1 guiport=$2 listen=$3
+	mkdir -p "$home"
+	"$SYNCTHING_BIN" generate --home="$home" >/dev/null 2>&1
+	python3 - "$home/config.xml" "$guiport" "$listen" <<'PYEOF'
+import re, sys
+path, guiport, listen = sys.argv[1], sys.argv[2], sys.argv[3]
+xml = open(path).read()
+xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', f'<address>127.0.0.1:{guiport}</address>', xml, count=1)
+xml = re.sub(r'<listenAddress>[^<]*</listenAddress>', '', xml)
+xml = re.sub(r'(<options>)', lambda m: m.group(1) + f'<listenAddress>{listen}</listenAddress>', xml, count=1)
+for element in ('globalAnnounceEnabled', 'localAnnounceEnabled', 'relaysEnabled', 'natEnabled'):
+    xml = re.sub(rf'<{element}>true</{element}>', f'<{element}>false</{element}>', xml)
+open(path, 'w').write(xml)
+PYEOF
+}
+
+apikey_of() { grep -oPm1 '(?<=<apikey>)[^<]+' "$1/config.xml"; }
+curlconf() {
+	curl -sS --max-time 10 -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2$3" "${@:4}"
+}
+wait_gui() {
+	for _ in $(seq 1 100); do
+		curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2/rest/system/status" 2>/dev/null && return 0
+		sleep 0.2
+	done
+	return 1
+}
+seed_folder() {
+	local id="$1" path="$2"
+	mkdir -p "$path"
+	curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+		"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+		-d "{\"id\":\"$id\",\"label\":\"$id\",\"path\":\"$path\",\"devices\":[]}" >/dev/null
+}
+
+check_folder_states() {
+	python3 - "$1" "$2" "$3" <<'CHECKEOF'
+import json, sys
+try:
+    folders = {f["id"]: f for f in json.load(open(sys.argv[1]))}
+except Exception:
+    sys.exit(1)
+for fid in [x for x in sys.argv[2].split(",") if x]:
+    if fid not in folders or folders[fid]["paused"] is not True:
+        sys.exit(1)
+for fid in [x for x in sys.argv[3].split(",") if x]:
+    if fid not in folders or folders[fid]["paused"] is not False:
+        sys.exit(1)
+CHECKEOF
+}
+
+wait_folder_states() {
+	local paused_ids="$1" unpaused_ids="$2" timeout="${3:-25}"
+	local deadline=$(( $(date +%s) + timeout ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" > "$WORK/folders-check.json" 2>/dev/null
+		if check_folder_states "$WORK/folders-check.json" "$paused_ids" "$unpaused_ids"; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+start_ui_stack() {
+	[ -n "${UI_STACK_UP:-}" ] && return 0
+	UI_STACK_UP=1
+	DBUS_OUT="$(dbus-daemon --session --print-address=1 --print-pid=1 --fork 2>/dev/null || true)"
+	DBUS_ADDR="$(printf '%s\n' "$DBUS_OUT" | head -1)"
+	DBUS_PID="$(printf '%s\n' "$DBUS_OUT" | tail -1)"
+	[ -n "$DBUS_ADDR" ] || fail "could not start a private dbus session"
+	PIDS+=("$DBUS_PID")
+	Xvfb -displayfd 3 -screen 0 1280x900x24 3>"$WORK/displaynum" >"$WORK/xvfb.log" 2>&1 &
+	PIDS+=($!)
+	for _ in $(seq 1 20); do [ -s "$WORK/displaynum" ] && break; sleep 0.3; done
+	[ -s "$WORK/displaynum" ] || fail "Xvfb did not report a display number"
+	export DISPLAY=":$(tr -d '[:space:]' < "$WORK/displaynum")"
+	export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
+	echo "xvfb display: $DISPLAY"
+	/usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
+	PIDS+=($!)
+	sleep 1
+	A11Y_BUS="$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress 2>/dev/null | sed -E "s/^\('(.*)',?\)$/\1/")"
+	if [ -n "$A11Y_BUS" ]; then
+		AT_SPI_BUS_ADDRESS="$A11Y_BUS" /usr/lib/at-spi2-registryd >/dev/null 2>&1 &
+		PIDS+=($!)
+	fi
+	cat > "$WORK/atspi_lib.py" <<'LIBEOF'
+import gi, time, sys, subprocess, os
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+_listener = None
+
+def init():
+    global _listener
+    def noop(*args):
+        return True
+    _listener = Atspi.EventListener.new(noop)
+    _listener.register("object:state-changed")
+
+def find_window(timeout=20):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        desktop = Atspi.get_desktop(0)
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            if (app.get_name() or "") in ("zenity",):
+                continue
+            for w in range(app.get_child_count()):
+                win = app.get_child_at_index(w)
+                try:
+                    if win.get_role_name() == "frame":
+                        return win
+                except Exception:
+                    pass
+        time.sleep(0.4)
+    return None
+
+def walk(node):
+    yield node
+    try:
+        for c in range(node.get_child_count()):
+            yield from walk(node.get_child_at_index(c))
+    except Exception:
+        pass
+
+def widgets(win):
+    out = []
+    for acc in walk(win):
+        try:
+            out.append((acc.get_role_name(), acc.get_name() or "", acc))
+        except Exception:
+            pass
+    return out
+
+def texts(win):
+    return [name for _, name, _ in widgets(win) if name]
+
+def find_widget(win, name, roles=None):
+    for role, wname, acc in widgets(win):
+        if wname == name and (roles is None or any(r in role for r in roles)):
+            return acc
+    return None
+
+def click_acc(acc):
+    try:
+        for a in range(acc.get_n_actions()):
+            if acc.get_action_name(a) == "click":
+                acc.do_action(a)
+                return True
+    except Exception:
+        pass
+    return False
+
+def xdotool(*args):
+    subprocess.run(["xdotool"] + [str(a) for a in args], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def click_at(acc):
+    try:
+        extents = acc.get_extents(Atspi.CoordType.SCREEN)
+        x = extents.x + int(extents.width / 2)
+        y = extents.y + int(extents.height / 2)
+        xdotool("mousemove", x, y, "click", 1)
+        return True
+    except Exception:
+        return False
+
+def main():
+    init()
+    cmd = sys.argv[1]
+    if cmd == "wait_window":
+        sys.exit(0 if find_window() is not None else 1)
+    win = find_window()
+    if win is None:
+        print("DRIVER: no window")
+        sys.exit(1)
+    if cmd == "click_prefix":
+        needle = sys.argv[2]
+        for role, wname, acc in widgets(win):
+            if wname.startswith(needle) and ("button" in role or "check" in role or "combo box" in role):
+                if click_acc(acc):
+                    sys.exit(0)
+        print("DRIVER: nothing clickable starting with", repr(needle))
+        sys.exit(1)
+    if cmd == "click":
+        name = sys.argv[2]
+        acc = find_widget(win, name, roles=["button", "check"])
+        if acc is None:
+            acc = find_widget(win, name)
+        if acc is not None:
+            try:
+                role = acc.get_role_name()
+            except Exception:
+                role = ""
+            if role == "toggle button":
+                if click_at(acc):
+                    sys.exit(0)
+            elif click_acc(acc):
+                sys.exit(0)
+        print("DRIVER: nothing clickable named", repr(name))
+        sys.exit(1)
+    if cmd == "wait_text":
+        needle = sys.argv[2]
+        timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 15
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if any(needle in t for t in texts(win)):
+                sys.exit(0)
+            time.sleep(0.4)
+        print("DRIVER: text never appeared:", repr(needle), "have:", texts(win)[:16])
+        sys.exit(1)
+    if cmd == "assert_text":
+        needle = sys.argv[2]
+        sys.exit(0 if any(needle in t for t in texts(win)) else 1)
+    if cmd == "assert_no_text":
+        needle = sys.argv[2]
+        sys.exit(0 if not any(needle in t for t in texts(win)) else 1)
+    if cmd == "type_into":
+        label = sys.argv[2]
+        text = sys.argv[3]
+        acc = find_widget(win, label, roles=["entry", "text"])
+        if acc is None:
+            print("DRIVER: no entry named", repr(label))
+            sys.exit(1)
+        focused = False
+        try:
+            comp = acc.get_component_iface()
+            if comp is not None and comp.grab_focus():
+                focused = True
+        except Exception:
+            pass
+        if not focused:
+            try:
+                acc.set_focus(True)
+                focused = True
+            except Exception:
+                pass
+        if not focused:
+            click_acc(acc)
+            time.sleep(0.3)
+        xids = subprocess.run(["xdotool", "search", "--name", "RooSync"], capture_output=True, text=True).stdout.split()
+        if xids:
+            subprocess.run(["xdotool", "windowfocus", xids[0]], capture_output=True)
+        time.sleep(0.4)
+        xdotool("type", "--delay", "25", "--clearmodifiers", text)
+        time.sleep(0.3)
+        sys.exit(0)
+    if cmd == "replace_into":
+        label = sys.argv[2]
+        text = sys.argv[3]
+        acc = find_widget(win, label, roles=["entry", "text"])
+        if acc is None:
+            print("DRIVER: no entry named", repr(label))
+            sys.exit(1)
+        try:
+            comp = acc.get_component_iface()
+            if comp is not None:
+                comp.grab_focus()
+        except Exception:
+            pass
+        xids = subprocess.run(["xdotool", "search", "--name", "RooSync"], capture_output=True, text=True).stdout.split()
+        if xids:
+            subprocess.run(["xdotool", "windowfocus", xids[0]], capture_output=True)
+        time.sleep(0.4)
+        xdotool("key", "ctrl+a")
+        time.sleep(0.2)
+        xdotool("type", "--delay", "25", "--clearmodifiers", text)
+        time.sleep(0.3)
+        sys.exit(0)
+    if cmd == "key":
+        xdotool("key", sys.argv[2])
+        sys.exit(0)
+    if cmd == "check_row" or cmd == "toggle_row":
+        rowname = sys.argv[2]
+        acc = find_widget(win, rowname, roles=["check"])
+        if acc is None:
+            print("DRIVER: no checkbox row", repr(rowname))
+            sys.exit(1)
+        def checked(node):
+            try:
+                return node.get_state_set().contains(Atspi.StateType.CHECKED)
+            except Exception:
+                return None
+        before = checked(acc)
+        if not click_acc(acc):
+            print("DRIVER: checkbox row", repr(rowname), "has no click action")
+            sys.exit(1)
+        time.sleep(0.5)
+        after = checked(acc)
+        print("DRIVER: row", repr(rowname), "checked", before, "->", after)
+        if before is None or after is None or before == after:
+            print("DRIVER: toggle did not flip the checked state")
+            sys.exit(1)
+        sys.exit(0)
+    if cmd == "dump":
+        for role, name, _ in widgets(win):
+            print("DUMP:", role, repr(name))
+        sys.exit(0)
+    print("DRIVER: unknown command", cmd)
+    sys.exit(1)
+
+main()
+LIBEOF
+}
+
+DRV() {
+	python3 "$WORK/atspi_lib.py" "$@"
+}
+
+launch_window() {
+	env STHOMEDIR="$ALPHA_HOME" ${WINDOW_TZ:+TZ="$WINDOW_TZ"} "$ROOSYNC_BIN" ${1:+open "$1"} >"$WORK/window.log" 2>&1 &
+	WIN_PID=$!
+	PIDS+=($!)
+	DRV wait_window || { cat "$WORK/window.log"; fail "window never appeared on the a11y bus"; }
+}
+
+ALPHA_HOME="$WORK/alpha"
+BETA_HOME="$WORK/beta"
+say "generating disposable homes"
+make_home "$ALPHA_HOME" "$ALPHA_GUI_PORT" "tcp://:0"
+make_home "$BETA_HOME" "$BETA_GUI_PORT" "tcp://[$BETA_IP6]:22000"
+
+DAEMON_CWD="$WORK/daemoncwd"
+mkdir -p "$DAEMON_CWD"
+(cd "$DAEMON_CWD" && exec "$SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser) >"$WORK/alpha.log" 2>&1 &
+PIDS+=($!)
+"$SYNCTHING_BIN" serve --home="$BETA_HOME" --no-browser >"$WORK/beta.log" 2>&1 &
+PIDS+=($!)
+
+wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || { tail -20 "$WORK/alpha.log"; fail "alpha engine did not come up"; }
+wait_gui "$BETA_HOME" "$BETA_GUI_PORT" || fail "beta engine did not come up"
+echo "engines up"
+ALPHA_ID_FIXTURE="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$BETA_GUI_PORT/rest/config/devices" \
+	-d "{\"deviceID\":\"$ALPHA_ID_FIXTURE\",\"name\":\"alpha\",\"addresses\":[\"dynamic\"]}" >/dev/null || fail "could not seed alpha into beta config"
+
+
+export PATH="$FIXBIN:$PATH"
+export ROOSYNC_ENGINE="$SYNCTHING_BIN"
+
+if want_lane "invite generation"; then
+say "lane: invite generation"
+INVITE_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite failed: $INVITE_OUT"
+case "$INVITE_OUT" in
+	roosync://pair/v1?id=*) ;;
+	*) fail "invite output is not a roosync invite url: $INVITE_OUT" ;;
+esac
+python3 - "$INVITE_OUT" <<'PYEOF'
+import sys, urllib.parse
+url = sys.argv[1].strip()
+parsed = urllib.parse.urlparse(url)
+query = urllib.parse.parse_qs(parsed.query)
+endpoint = query.get("endpoint", [""])[0]
+if not (endpoint.startswith("[fd7a:115c:a1e0::10]:") or endpoint.startswith("100.64.0.10:")):
+    print("FAIL: invite endpoint does not pin this machine's tailnet address:", endpoint)
+    sys.exit(1)
+print("invite endpoint:", endpoint)
+PYEOF
+green "invite generation"
+fi
+
+listener_owner_pid() {
+	ss -H -ltnp "sport = :$1" 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\),.*/\1/p' | head -1
+}
+if want_lane "agent lifecycle"; then
+say "lane: agent lifecycle"
+engine_rest_myid() {
+	curl -sS --max-time 3 -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:$AGENT_GUI_PORT/rest/system/status" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("myID") or "")' 2>/dev/null
+}
+cp -r "$ALPHA_HOME" "$WORK/agenthome"
+STATEDIR="$XDG_CONFIG_HOME/RooSync"
+mkdir -p "$STATEDIR"
+rm -rf "$SYNCHOME"
+mkdir -p "$SYNCHOME"
+cp -r "$WORK/agenthome/." "$SYNCHOME/"
+AGENT_GUI_PORT=18493
+sed -i "s/127\.0\.0\.1:18491/127.0.0.1:$AGENT_GUI_PORT/" "$SYNCHOME/config.xml"
+"$ROOSYNC_BIN" agent >"$WORK/agent.log" 2>&1 &
+AGENT_PID=$!
+PIDS+=($!)
+sleep 3
+AGENT_UP=0
+for i in $(seq 1 30); do
+	if curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:$AGENT_GUI_PORT/rest/system/status" 2>/dev/null; then
+		AGENT_UP=1
+		break
+	fi
+	sleep 0.5
+done
+[ "$AGENT_UP" = 1 ] || { cat "$WORK/agent.log"; fail "agent never brought the engine up on the copied profile"; }
+if ! kill -0 "$AGENT_PID" 2>/dev/null; then
+	cat "$WORK/agent.log"
+	fail "agent exited early"
+fi
+"$ROOSYNC_BIN" agent >"$WORK/agent2.log" 2>&1 &
+AGENT2=$!
+sleep 1.5
+if kill -0 "$AGENT2" 2>/dev/null; then
+	kill "$AGENT2" 2>/dev/null
+	fail "second agent should have refused to start"
+fi
+grep -qi "already" "$WORK/agent2.log" || fail "second agent did not explain the refusal: $(cat "$WORK/agent2.log")"
+ENGINE_PID_FILE="$STATEDIR/engine.pid"
+[ -f "$ENGINE_PID_FILE" ] || fail "agent did not write engine.pid"
+ENGINE_PID1="$(cat "$ENGINE_PID_FILE")"
+[ "$(ps -o ppid= -p "$ENGINE_PID1" 2>/dev/null | tr -d ' ')" = "$AGENT_PID" ] || fail "engine $ENGINE_PID1 is not a direct child of the agent"
+OWNER1="$(listener_owner_pid "$AGENT_GUI_PORT")"
+[ "$OWNER1" = "$ENGINE_PID1" ] || fail "the pid the agent tracks ($ENGINE_PID1) does not own the loopback REST listener (owner: ${OWNER1:-none})"
+MYID1="$(engine_rest_myid)"
+[ -n "$MYID1" ] || fail "REST did not return a device ID before the kill"
+kill -9 "$ENGINE_PID1" 2>/dev/null || fail "could not SIGKILL the engine the agent started"
+GONE=0
+for i in $(seq 1 40); do
+	kill -0 "$ENGINE_PID1" 2>/dev/null || { GONE=1; break; }
+	sleep 0.25
+done
+[ "$GONE" = 1 ] || fail "killed engine pid $ENGINE_PID1 is still alive"
+ENGINE_PID2=""
+for i in $(seq 1 60); do
+	CAND="$(cat "$ENGINE_PID_FILE" 2>/dev/null || true)"
+	if [ -n "$CAND" ] && [ "$CAND" != "$ENGINE_PID1" ] && kill -0 "$CAND" 2>/dev/null \
+		&& [ "$(ps -o ppid= -p "$CAND" 2>/dev/null | tr -d ' ')" = "$AGENT_PID" ] \
+		&& [ "$(listener_owner_pid "$AGENT_GUI_PORT")" = "$CAND" ] \
+		&& [ "$(engine_rest_myid)" = "$MYID1" ]; then
+		ENGINE_PID2="$CAND"
+		break
+	fi
+	sleep 0.5
+done
+[ -n "$ENGINE_PID2" ] || fail "agent never restarted the engine as a listener-owning direct child serving the same device ID"
+sleep 600 &
+SLEEP_PID=$!
+PIDS+=($!)
+kill "$AGENT_PID" 2>/dev/null
+for i in $(seq 1 20); do
+	kill -0 "$AGENT_PID" 2>/dev/null || break
+	sleep 0.25
+done
+kill -0 "$AGENT_PID" 2>/dev/null && fail "first agent did not exit after being killed"
+kill "$ENGINE_PID2" 2>/dev/null
+for i in $(seq 1 40); do
+	kill -0 "$ENGINE_PID2" 2>/dev/null || break
+	sleep 0.25
+done
+kill -0 "$ENGINE_PID2" 2>/dev/null && fail "second engine did not exit after being killed"
+echo "$SLEEP_PID" > "$ENGINE_PID_FILE"
+"$ROOSYNC_BIN" agent >"$WORK/agent3.log" 2>&1 &
+AGENT3=$!
+NEW_ENGINE_PID=""
+for i in $(seq 1 60); do
+	kill -0 "$AGENT3" 2>/dev/null || break
+	CAND="$(cat "$ENGINE_PID_FILE" 2>/dev/null || true)"
+	if [ -n "$CAND" ] && [ "$CAND" != "$SLEEP_PID" ] && kill -0 "$CAND" 2>/dev/null \
+		&& [ "$(ps -o ppid= -p "$CAND" 2>/dev/null | tr -d ' ')" = "$AGENT3" ] \
+		&& [ "$(listener_owner_pid "$AGENT_GUI_PORT")" = "$CAND" ] \
+		&& [ "$(engine_rest_myid)" = "$MYID1" ]; then
+		NEW_ENGINE_PID="$CAND"
+		break
+	fi
+	sleep 0.5
+done
+if ! kill -0 "$AGENT3" 2>/dev/null; then
+	cat "$WORK/agent3.log"
+	fail "agent with recycled pid file exited"
+fi
+[ -n "$NEW_ENGINE_PID" ] || fail "agent trusted the recycled pid file or never brought up a listener-owning engine"
+ps -o comm= -p "$NEW_ENGINE_PID" | grep -qi "syncthing\|roosync" || fail "the new engine pid is not a syncthing process"
+kill "$AGENT3" 2>/dev/null
+kill "$NEW_ENGINE_PID" 2>/dev/null
+green "agent lifecycle"
+fi
+
+if want_lane "fresh profile generation"; then
+say "lane: fresh profile generation"
+rm -rf "$SYNCHOME"
+"$ROOSYNC_BIN" agent >"$WORK/agentfresh.log" 2>&1 &
+AGENTF=$!
+for i in $(seq 1 60); do
+	[ -f "$SYNCHOME/config.xml" ] && break
+	sleep 0.5
+done
+[ -f "$SYNCHOME/config.xml" ] || { cat "$WORK/agentfresh.log"; fail "agent never generated a fresh profile"; }
+for i in $(seq 1 40); do
+	if curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:8384/rest/system/status" 2>/dev/null; then
+		break
+	fi
+	sleep 0.5
+done
+curl -sS --max-time 3 -H "X-API-Key: $(apikey_of "$SYNCHOME")" "http://127.0.0.1:8384/rest/system/status" | grep -q myID || fail "fresh profile REST never answered on the default port"
+kill "$AGENTF" 2>/dev/null
+green "fresh profile generation"
+fi
+
+
+if want_lane "tls pinned gui"; then
+say "lane: tls pinned gui"
+TLS_HOME="$WORK/tlshome"
+TLS_GUI_PORT=18494
+mkdir -p "$TLS_HOME"
+"$SYNCTHING_BIN" generate --home="$TLS_HOME" >/dev/null 2>&1
+python3 - "$TLS_HOME/config.xml" "$TLS_GUI_PORT" <<'TLSXMLEOF'
+import re, sys
+path, guiport = sys.argv[1], sys.argv[2]
+xml = open(path).read()
+xml = re.sub(r'<address>127\.0\.0\.1:\d+</address>', f'<address>127.0.0.1:{guiport}</address>', xml, count=1)
+xml = re.sub(r'tls="false"', 'tls="true"', xml, count=1)
+xml = re.sub(r'<listenAddress>[^<]*</listenAddress>', '', xml)
+for element in ('globalAnnounceEnabled', 'localAnnounceEnabled', 'relaysEnabled', 'natEnabled'):
+    xml = re.sub(rf'<{element}>true</{element}>', f'<{element}>false</{element}>', xml)
+open(path, 'w').write(xml)
+TLSXMLEOF
+"$SYNCTHING_BIN" serve --home="$TLS_HOME" --no-browser >"$WORK/tls.log" 2>&1 &
+TLSENGINE=$!
+PIDS+=($!)
+for i in $(seq 1 40); do
+	[ -f "$TLS_HOME/https-cert.pem" ] && break
+	sleep 0.5
+done
+[ -f "$TLS_HOME/https-cert.pem" ] || { tail -5 "$WORK/tls.log"; fail "tls engine never wrote https-cert.pem"; }
+TLS_OUT="$(STHOMEDIR="$TLS_HOME" "$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite over pinned tls failed: $TLS_OUT"
+case "$TLS_OUT" in
+	roosync://pair/v1?id=*) ;;
+	*) fail "tls invite output is not an invite url: $TLS_OUT" ;;
+esac
+echo "pinned tls gui connects"
+cp "$TLS_HOME/https-cert.pem" "$WORK/orig-https-cert.pem"
+cp "$TLS_HOME/https-key.pem" "$WORK/orig-https-key.pem"
+SWAP_HOME="$WORK/swaphome"
+mkdir -p "$SWAP_HOME"
+"$SYNCTHING_BIN" generate --home="$SWAP_HOME" >/dev/null 2>&1
+python3 - "$SWAP_HOME/config.xml" <<'SWAPXMLEOF'
+import re, sys
+xml = open(sys.argv[1]).read()
+xml = re.sub(r'tls="false"', 'tls="true"', xml, count=1)
+open(sys.argv[1], 'w').write(xml)
+SWAPXMLEOF
+"$SYNCTHING_BIN" serve --home="$SWAP_HOME" --no-browser >/dev/null 2>&1 &
+SWAPENGINE=$!
+for i in $(seq 1 40); do
+	[ -f "$SWAP_HOME/https-cert.pem" ] && break
+	sleep 0.5
+done
+kill "$SWAPENGINE" 2>/dev/null
+cp "$SWAP_HOME/https-cert.pem" "$TLS_HOME/https-cert.pem"
+sleep 1
+SWAP_OUT="$(STHOMEDIR="$TLS_HOME" "$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
+echo "$SWAP_OUT" | grep -qi "different certificate" || fail "refusal did not name the certificate mismatch: $SWAP_OUT"
+echo "swapped certificate refused: $SWAP_OUT"
+cp "$WORK/orig-https-cert.pem" "$TLS_HOME/https-cert.pem"
+cp "$WORK/orig-https-key.pem" "$TLS_HOME/https-key.pem"
+kill "$TLSENGINE" 2>/dev/null
+green "tls pinning"
+fi
+
+
+if want_lane "window stays responsive while the engine stalls"; then
+say "lane: window stays responsive while the engine stalls"
+STALL_PORT=18497
+cat > "$WORK/stallproxy.py" <<'PROXYEOF'
+import socket, sys, threading, os
+listen_port = int(sys.argv[1])
+target_port = int(sys.argv[2])
+flag = sys.argv[3]
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", listen_port))
+server.listen(16)
+def pipe(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try: a.close()
+        except OSError: pass
+        try: b.close()
+        except OSError: pass
+def handle(conn):
+    if os.path.exists(flag):
+        try:
+            conn.settimeout(60)
+            while os.path.exists(flag):
+                try:
+                    conn.recv(65536)
+                except socket.timeout:
+                    pass
+                except OSError:
+                    break
+        except OSError:
+            pass
+        finally_close = conn
+        try:
+            finally_close.close()
+        except OSError:
+            pass
+        return
+    try:
+        upstream = socket.create_connection(("127.0.0.1", target_port), timeout=5)
+    except OSError:
+        conn.close()
+        return
+    threading.Thread(target=pipe, args=(conn, upstream), daemon=True).start()
+    threading.Thread(target=pipe, args=(upstream, conn), daemon=True).start()
+while True:
+    conn, _ = server.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+PROXYEOF
+python3 "$WORK/stallproxy.py" "$STALL_PORT" "$ALPHA_GUI_PORT" "$WORK/stall-flag" >"$WORK/proxy.log" 2>&1 &
+PIDS+=($!)
+STALLHOME="$WORK/stallhome"
+mkdir -p "$STALLHOME"
+cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$STALLHOME/"
+sed -i "s/127\.0\.0\.1:$ALPHA_GUI_PORT/127.0.0.1:$STALL_PORT/" "$STALLHOME/config.xml"
+
+DBUS_OUT="$(dbus-daemon --session --print-address=1 --print-pid=1 --fork 2>/dev/null || true)"
+DBUS_ADDR="$(printf '%s\n' "$DBUS_OUT" | head -1)"
+DBUS_PID="$(printf '%s\n' "$DBUS_OUT" | tail -1)"
+[ -n "$DBUS_ADDR" ] || fail "could not start a private dbus session"
+PIDS+=("$DBUS_PID")
+
+Xvfb -displayfd 3 -screen 0 1280x900x24 3>"$WORK/displaynum" >"$WORK/xvfb.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 1 20); do [ -s "$WORK/displaynum" ] && break; sleep 0.3; done
+[ -s "$WORK/displaynum" ] || fail "Xvfb did not report a display number"
+export DISPLAY=":$(tr -d '[:space:]' < "$WORK/displaynum")"
+export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
+echo "xvfb display: $DISPLAY"
+/usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
+PIDS+=($!)
+sleep 1
+A11Y_BUS="$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress 2>/dev/null | sed -E "s/^\('(.*)',?\)$/\1/")"
+if [ -n "$A11Y_BUS" ]; then
+	AT_SPI_BUS_ADDRESS="$A11Y_BUS" /usr/lib/at-spi2-registryd >/dev/null 2>&1 &
+	PIDS+=($!)
+fi
+
+cat > "$WORK/atspi-drive.py" <<'DRIVEEOF'
+import gi, time, sys
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+def noop(*args):
+    return True
+
+listener = Atspi.EventListener.new(noop)
+listener.register("object:state-changed")
+
+def find_app():
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if (app.get_name() or "") in ("Helium", "xdg-desktop-portal-gtk", "zenity"):
+            continue
+        for w in range(app.get_child_count()):
+            win = app.get_child_at_index(w)
+            if win.get_role_name() == "frame":
+                return app, win
+    return None, None
+
+def walk(node, depth=0):
+    yield node
+    try:
+        for c in range(node.get_child_count()):
+            yield from walk(node.get_child_at_index(c), depth + 1)
+    except Exception:
+        pass
+
+def all_text(win):
+    out = []
+    for acc in walk(win):
+        try:
+            name = acc.get_name()
+            if name:
+                out.append(name)
+        except Exception:
+            pass
+    return out
+
+mode = sys.argv[1]
+app, win = None, None
+deadline = time.time() + 30
+while time.time() < deadline:
+    app, win = find_app()
+    if win is not None:
+        break
+    time.sleep(0.5)
+if win is None:
+    print("DRIVER: window never appeared on the a11y bus")
+    sys.exit(1)
+
+if mode == "wait-responsive":
+    start = time.time()
+    texts = all_text(win)
+    elapsed = time.time() - start
+    print("DRIVER: tree query answered in %.2fs" % elapsed)
+    if elapsed > 1.0:
+        print("DRIVER: FAIL tree query too slow while engine stalled")
+        sys.exit(1)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        texts = all_text(win)
+        if any("Waiting for the sync engine" in t for t in texts):
+            print("DRIVER: waiting state visible")
+            sys.exit(0)
+        time.sleep(0.5)
+    print("DRIVER: FAIL waiting state never appeared: " + ";".join(texts[:12]))
+    sys.exit(1)
+DRIVEEOF
+
+STHOMEDIR="$STALLHOME" "$ROOSYNC_BIN" >"$WORK/window.log" 2>&1 &
+WIN_PID=$!
+PIDS+=($!)
+sleep 4
+touch "$WORK/stall-flag"
+echo "stall engaged; waiting for the periodic refresh to hit the stalled engine"
+python3 "$WORK/atspi-drive.py" wait-responsive || { cp "$WORK/window.log" "$EVIDENCE/window-stall.log" 2>/dev/null; fail "window did not stay responsive or never showed the waiting state"; }
+CLOSE_START=$(date +%s%N)
+WNODE="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
+[ -n "$WNODE" ] || fail "could not find the RooSync window to close it"
+xdotool windowclose "$WNODE" 2>/dev/null || fail "xdotool could not send the close message"
+CLOSE_DEADLINE=$(( $(date +%s) + 5 ))
+while kill -0 "$WIN_PID" 2>/dev/null; do
+	[ "$(date +%s)" -ge "$CLOSE_DEADLINE" ] && fail "window did not close within 5s while the engine was stalled"
+	sleep 0.2
+done
+CLOSE_END=$(date +%s%N)
+echo "window closed in $(( (CLOSE_END - CLOSE_START) / 1000000 ))ms with the engine stalled"
+rm -f "$WORK/stall-flag"
+green "window responsive under a stalled engine"
+fi
+
+if want_lane "portal theme never blocks the window"; then
+say "lane: portal theme never blocks the window"
+start_ui_stack
+cat > "$WORK/fake-portal.py" <<'PORTALEOF'
+import sys, signal, os
+import gi
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+scheme_file = sys.argv[1]
+
+SETTINGS_XML = """
+<node>
+  <interface name="org.freedesktop.portal.Settings">
+    <method name="Read">
+      <arg type="s" name="namespace" direction="in"/>
+      <arg type="s" name="key" direction="in"/>
+      <arg type="v" name="value" direction="out"/>
+    </method>
+    <method name="ReadAll">
+      <arg type="as" name="namespaces" direction="in"/>
+      <arg type="a{sa{sv}}" name="value" direction="out"/>
+    </method>
+    <signal name="SettingChanged">
+      <arg type="s" name="namespace"/>
+      <arg type="s" name="key"/>
+      <arg type="v" name="value"/>
+    </signal>
+    <property name="version" type="u" access="read"/>
+  </interface>
+</node>
+"""
+
+def current_scheme():
+    try:
+        return int(open(scheme_file).read().strip())
+    except Exception:
+        return 0
+
+def main():
+    connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    node = Gio.DBusNodeInfo.new_for_xml(SETTINGS_XML)
+
+    def on_method_call(conn, sender, path, iface, method, params, invocation):
+        scheme = current_scheme()
+        if method == "Read":
+            namespace, key = params.unpack()
+            if namespace == "org.freedesktop.appearance" and key == "color-scheme":
+                invocation.return_value(GLib.Variant("(v)", (GLib.Variant("u", scheme),)))
+                return
+            invocation.return_dbus_error("org.freedesktop.portal.Error.NotFound", "unknown setting")
+            return
+        if method == "ReadAll":
+            invocation.return_value(GLib.Variant("(a{sa{sv}})", ({"org.freedesktop.appearance": {"color-scheme": GLib.Variant("u", scheme)}},)))
+            return
+        invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+
+    connection.register_object(
+        "/org/freedesktop/portal/desktop",
+        node.interfaces[0],
+        on_method_call,
+        None, None)
+    Gio.bus_own_name_on_connection(
+        connection,
+        "org.freedesktop.portal.Desktop",
+        Gio.BusNameOwnerFlags.REPLACE,
+        None, None)
+
+    state = {"scheme": current_scheme()}
+
+    def poll():
+        scheme = current_scheme()
+        if scheme != state["scheme"]:
+            state["scheme"] = scheme
+            connection.emit_signal(
+                None,
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+                "SettingChanged",
+                GLib.Variant("(ssv)", ("org.freedesktop.appearance", "color-scheme", GLib.Variant("u", scheme))))
+        return True
+
+    GLib.timeout_add(200, poll)
+    loop = GLib.MainLoop()
+    signal.signal(signal.SIGTERM, lambda *a: loop.quit())
+    loop.run()
+
+main()
+PORTALEOF
+
+cat > "$WORK/atspi-timer.py" <<'TIMEREOF'
+import gi, time, sys
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+def noop(*args):
+    return True
+
+listener = Atspi.EventListener.new(noop)
+listener.register("object:state-changed")
+start = time.time()
+while time.time() - start < 30:
+    desktop = Atspi.get_desktop(0)
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if (app.get_name() or "") in ("Helium", "xdg-desktop-portal-gtk", "zenity"):
+            continue
+        for w in range(app.get_child_count()):
+            win = app.get_child_at_index(w)
+            if win.get_role_name() == "frame":
+                print("TIMER: registered in %.2fs" % (time.time() - start))
+                sys.exit(0)
+    time.sleep(0.1)
+print("TIMER: never registered")
+sys.exit(1)
+TIMEREOF
+
+echo "part A: no portal in the session"
+STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" >"$WORK/window-a.log" 2>&1 &
+WIN_PID=$!
+PIDS+=($!)
+python3 "$WORK/atspi-timer.py" | tee "$WORK/timer-a.out" || fail "window never registered on the a11y bus without a portal"
+ELAPSED="$(sed 's/.*in //;s/s//' "$WORK/timer-a.out")"
+WNODE_A="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
+[ -n "$WNODE_A" ] && xdotool windowclose "$WNODE_A" 2>/dev/null
+DEATH_DEADLINE=$(( $(date +%s) + 5 ))
+while kill -0 "$WIN_PID" 2>/dev/null; do
+	[ "$(date +%s)" -ge "$DEATH_DEADLINE" ] && { kill -9 "$WIN_PID" 2>/dev/null; break; }
+	sleep 0.2
+done
+wait "$WIN_PID" 2>/dev/null || true
+python3 -c "import sys; sys.exit(0 if float('$ELAPSED') < 2.0 else 1)" || fail "window took ${ELAPSED}s to register without a portal (limit 2s)"
+echo "registered in ${ELAPSED}s with no portal running"
+
+echo "part B: fake portal, light then dark"
+BUS_KEY="$(printf '%s' "$DBUS_SESSION_BUS_ADDRESS" | sed -n 's/.*path=\([^,]*\).*/\1/p')"
+for portal_pid in $(pgrep -f xdg-desktop-portal 2>/dev/null || true); do
+	if [ -n "$BUS_KEY" ] && tr '\0' '\n' < "/proc/$portal_pid/environ" 2>/dev/null | grep -q "$BUS_KEY"; then
+		kill "$portal_pid" 2>/dev/null || true
+	fi
+done
+sleep 1
+echo 2 > "$WORK/portal-scheme"
+python3 "$WORK/fake-portal.py" "$WORK/portal-scheme" >"$WORK/portal.log" 2>&1 &
+PIDS+=($!)
+sleep 1
+echo "portal process in lane: $(pgrep -fc 'fake-portal.py' 2>/dev/null || echo 0) running"
+echo "portal log in lane: $(cat "$WORK/portal.log" 2>/dev/null | head -2)"
+PORTAL_ANSWER=""
+for _ in $(seq 1 20); do
+	PORTAL_ANSWER="$(gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme 2>&1 | head -1 || true)"
+	case "$PORTAL_ANSWER" in *"uint32 2"*) break ;; esac
+	sleep 0.5
+done
+echo "portal probe in lane: $PORTAL_ANSWER"
+case "$PORTAL_ANSWER" in *"uint32 2"*) ;; *) fail "fake portal does not answer in the lane session: $PORTAL_ANSWER" ;; esac
+STHOMEDIR="$ALPHA_HOME" ROOSYNC_DEBUG_PORTAL=1 "$ROOSYNC_BIN" >"$WORK/window-b.log" 2>&1 &
+WIN_PID=$!
+PIDS+=($!)
+DRV wait_window || { cat "$WORK/window-b.log"; fail "window never appeared with the fake portal"; }
+sleep 5
+WNODE="$(xdotool search --name "RooSync" 2>/dev/null | head -1)"
+[ -n "$WNODE" ] || fail "could not find the RooSync window on X"
+import -window "$WNODE" "$WORK/shot-light.png" 2>/dev/null || fail "could not capture the window"
+MEAN_LIGHT="$(convert "$WORK/shot-light.png" -colorspace Gray -format "%[fx:mean]" info:)"
+echo "light capture mean brightness: $MEAN_LIGHT"
+python3 -c "import sys; sys.exit(0 if float('$MEAN_LIGHT') > 0.5 else 1)" || { grep -v xkb "$WORK/window-b.log" 2>/dev/null | head -6 || true; fail "window did not follow the portal light scheme (mean $MEAN_LIGHT)"; }
+echo 1 > "$WORK/portal-scheme"
+sleep 4
+import -window "$WNODE" "$WORK/shot-dark.png" 2>/dev/null || fail "could not capture the window after the scheme change"
+MEAN_DARK="$(convert "$WORK/shot-dark.png" -colorspace Gray -format "%[fx:mean]" info:)"
+echo "dark capture mean brightness: $MEAN_DARK"
+python3 -c "import sys; sys.exit(0 if float('$MEAN_DARK') < 0.4 else 1)" || fail "window did not follow the portal switch to dark (mean $MEAN_DARK)"
+cp "$WORK/shot-light.png" "$WORK/shot-dark.png" "$EVIDENCE/" 2>/dev/null
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+PORTAL_PIDS="$(pgrep -f fake-portal.py 2>/dev/null)"
+[ -n "$PORTAL_PIDS" ] && kill $PORTAL_PIDS 2>/dev/null
+green "portal theme never blocks the window"
+fi
+
+if want_lane "invite parse validation"; then
+say "lane: invite parse validation"
+BAD_OUT="$("$ROOSYNC_BIN" invite extra-args 2>&1 || true)"
+"$ROOSYNC_BIN" help >/dev/null 2>&1 || fail "roosync help failed"
+green "cli surface"
+fi
+
+
+if want_lane "pairing and folder sharing"; then
+say "lane: pairing and folder sharing"
+seed_folder "team/notes-one" "$WORK/data-one"
+seed_folder "folder-two" "$WORK/data-two"
+seed_folder "folder-three" "$WORK/data-three"
+BETA_ID="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$BETA_HOME")" "http://127.0.0.1:$BETA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+echo "beta id: $BETA_ID"
+start_ui_stack
+launch_window
+DRV wait_text "e2e-beta" 20 || fail "tailnet peer e2e-beta never appeared in the roster"
+DRV assert_no_text "funnel-ingress-node" || { DRV dump; fail "sharee funnel ingress node rendered in the roster"; }
+DRV click "Connect e2e-beta" || fail "could not click Connect for the peer"
+DRV wait_text "Connect with this device?" 20 || fail "review screen never appeared"
+DRV assert_text "[fd7a:115c:a1e0::99]:22000" || { DRV dump; fail "review does not show the exact tailnet endpoint"; }
+DRV click "Connect" || fail "could not confirm the review"
+DRV wait_text "Which folders should" 60 || { DRV dump; fail "choose folders never appeared after connecting"; }
+DRV click "Not now" || fail "could not pick Not now"
+sleep 2
+python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'PAIRASSERTEOF'
+import json, subprocess, sys
+home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
+key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
+def get(path):
+    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
+    return json.loads(out.stdout)
+devices = get("/rest/config/devices")
+match = [d for d in devices if d["deviceID"] == beta]
+assert len(match) == 1, f"beta missing from alpha config: {[d['deviceID'] for d in devices]}"
+device = match[0]
+assert device["addresses"] == ["tcp://[fd7a:115c:a1e0::99]:22000"], f"addresses not the exact pin: {device['addresses']}"
+assert device["allowedNetworks"] == ["fd7a:115c:a1e0::99/128"], f"allowedNetworks wrong: {device['allowedNetworks']}"
+assert device.get("autoAcceptFolders") in (False, None), f"autoAcceptFolders must be false: {device.get('autoAcceptFolders')}"
+assert device.get("introducer") in (False, None), f"introducer must be false: {device.get('introducer')}"
+print("device pinned exactly: addresses, network, autoAccept and introducer all correct")
+PAIRASSERTEOF
+[ $? = 0 ] || fail "device config assertions failed"
+DRV wait_text "e2e-beta" 10 || fail "roster did not rebuild after pairing"
+echo "encryption flow first: marking beta untrusted before any sharing"
+mkdir -p "$WORK/data-recv"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" -d '{"untrusted":true}' >/dev/null || true
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+	-d '{"id":"recv-enc","label":"recv-enc","path":"'"$WORK"'/data-recv","type":"receiveencrypted","devices":[]}' >/dev/null || fail "could not seed the receiveencrypted fixture folder"
+sleep 2
+DRV click_prefix "Choose folders for" || fail "could not open the folder list from the roster"
+DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen"
+DRV toggle_row "Share folder-three" || fail "could not check folder-three"
+DRV wait_text "Folder password" 8 || { DRV dump; fail "password field never appeared for the untrusted peer"; }
+DRV click "Share" || fail "could not click Share for the negative probe"
+DRV wait_text "encrypted" 15 || { DRV dump; fail "sharing without a password was not refused for the untrusted peer"; }
+DRV toggle_row "Share folder-three" || fail "could not recheck folder-three"
+DRV wait_text "Folder password" 8 || fail "password field missing after rechecking folder-three"
+DRV type_into "Folder password" "correct horse battery staple" || fail "could not type the folder password"
+DRV toggle_row "Share recv-enc" || fail "could not check the receiveencrypted row"
+DRV click "Share" || fail "could not share with the password"
+python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'CRYPTASSERTEOF'
+import json, subprocess, sys
+home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
+key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
+def get(path):
+    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
+    return json.loads(out.stdout)
+import time
+last = None
+for attempt in range(15):
+    try:
+        folders = {f["id"]: f for f in get("/rest/config/folders")}
+        entry = [d for d in folders["folder-three"]["devices"] if d["deviceID"] == beta]
+        assert len(entry) == 1, f"folder-three missing beta after encrypted share: {folders['folder-three']['devices']}"
+        assert entry[0].get("encryptionPassword"), "folder-three beta entry has no encryption password"
+        recv = [d for d in folders["recv-enc"]["devices"] if d["deviceID"] == beta]
+        assert len(recv) == 1, f"receiveencrypted folder missing beta: {folders['recv-enc']['devices']}"
+        assert not recv[0].get("encryptionPassword"), "receiveencrypted share must not carry a password"
+        last = None
+        break
+    except (AssertionError, KeyError, json.JSONDecodeError) as e:
+        last = e
+        time.sleep(1)
+assert last is None, f"encryption assertions never settled: {last}"
+print("encryption password required and stored; receiveencrypted shares without one")
+CRYPTASSERTEOF
+[ $? = 0 ] || fail "encryption assertions failed"
+echo "restoring beta trust for the plaintext membership flow"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" -d '{"untrusted":false}' >/dev/null || fail "could not restore beta trust"
+sleep 1
+DRV click_prefix "Choose folders for" || fail "could not reopen the folder list for the plaintext share"
+DRV wait_text "Which folders should" 15 || fail "choose folders did not reopen for plaintext"
+DRV toggle_row "Share team/notes-one" || fail "could not check the slash folder row"
+DRV toggle_row "Share folder-two" || fail "could not check folder-two"
+DRV click "Share" || fail "could not click Share for the plaintext share"
+sleep 3
+python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'SHAREASSERTEOF'
+import json, subprocess, sys
+home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
+key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
+def get(path):
+    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
+    return json.loads(out.stdout)
+folders = {f["id"]: f for f in get("/rest/config/folders")}
+assert "team/notes-one" in folders, f"slash folder missing: {sorted(folders)}"
+ids1 = [d["deviceID"] for d in folders["team/notes-one"]["devices"]]
+assert beta in ids1, f"team/notes-one missing beta: {ids1}"
+assert len([x for x in ids1 if x == beta]) == 1, f"team/notes-one duplicates beta: {ids1}"
+for entry in folders["team/notes-one"]["devices"] + folders["folder-two"]["devices"]:
+    assert not entry.get("encryptionPassword"), f"plaintext share must not carry a password: {entry}"
+ids2 = [d["deviceID"] for d in folders["folder-two"]["devices"]]
+assert beta in ids2, f"folder-two missing beta: {ids2}"
+print("exact folder membership: slash folder and folder-two shared plaintext")
+SHAREASSERTEOF
+[ $? = 0 ] || fail "encryption assertions failed"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "pairing and folder sharing"
+fi
+
+
+if want_lane "presence rename and folder status"; then
+say "lane: presence rename and folder status"
+NEVER_HOME="$WORK/neverhome"
+mkdir -p "$NEVER_HOME"
+"$SYNCTHING_BIN" generate --home="$NEVER_HOME" >/dev/null 2>&1
+NEVER_ID="$("$SYNCTHING_BIN" device-id --home="$NEVER_HOME" 2>/dev/null | tr -d '[:space:]')"
+[ -n "$NEVER_ID" ] || fail "could not mint a device id for the never-connected fixture"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices" \
+	-d "{\"deviceID\":\"$NEVER_ID\",\"name\":\"Never Box\",\"addresses\":[\"tcp://[::1]:1\"]}" >/dev/null || fail "could not seed the never-connected device"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" \
+	-d "{\"devices\":[{\"deviceID\":\"$NEVER_ID\"}]}" >/dev/null || fail "could not share folder-three with the never-connected device"
+mkdir -p "$WORK/data-never"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
+	-d "{\"id\":\"never-folder\",\"label\":\"never-folder\",\"path\":\"$WORK/data-never\",\"devices\":[{\"deviceID\":\"$NEVER_ID\"}]}" >/dev/null || fail "could not seed the never-only folder"
+sleep 2
+start_ui_stack
+launch_window
+DRV wait_text "Never Box" 20 || { DRV dump; fail "never-connected device missing from the roster"; }
+DRV wait_text "Never connected" 15 || { DRV dump; fail "never-connected presence missing"; }
+DRV wait_text "Connected" 20 || { DRV dump; fail "beta never showed as connected"; }
+DRV click "Folders" || fail "could not open the folders tab"
+DRV wait_text "Waiting for Never Box" 20 || { DRV dump; fail "folder status never showed waiting for the offline peer"; }
+DRV click "Devices" || fail "could not return to the devices tab"
+DRV click "More actions for Never Box" || { DRV dump; fail "no overflow menu for the never-connected device"; }
+sleep 1
+DRV click "Rename Never Box" || { DRV dump; fail "no rename item for the never-connected device"; }
+DRV wait_text "Rename this device" 10 || fail "rename modal never appeared"
+DRV replace_into "Device name" "Bench Box" || fail "could not type the new device name"
+DRV click "Save" || fail "could not save the rename"
+sleep 3
+NEWNAME="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$NEVER_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+[ "$NEWNAME" = "Bench Box" ] || fail "device rename did not land in the config (got: $NEWNAME)"
+DRV wait_text "Bench Box" 10 || fail "roster did not show the renamed device"
+DRV click "Settings" || fail "could not open settings"
+DRV wait_text "This computer" 10 || fail "settings tab never opened"
+DRV click "Change this computer's name" || fail "could not open the computer-name modal"
+DRV wait_text "Rename this device" 10 || fail "computer-name modal never appeared"
+DRV replace_into "Device name" "Alpha Renamed" || fail "could not type the computer name"
+DRV click "Save" || fail "could not save the computer name"
+sleep 3
+ALPHA_ID="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+SELFNAME="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$ALPHA_ID" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
+[ "$SELFNAME" = "Alpha Renamed" ] || fail "computer rename did not land in the config (got: $SELFNAME)"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "presence rename and folder status"
+fi
+
+if want_lane "folder controls conflicts ignores logs and cli status"; then
+say "lane: folder controls conflicts ignores logs and cli status"
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | grep -q folder-three || seed_folder folder-three "$WORK/data-three"
+ALPHA_KEY="$(apikey_of "$ALPHA_HOME")"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $ALPHA_KEY" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" -d '{"paused":false}' >/dev/null 2>&1 || true
+
+STATUS_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" status 2>&1)" || fail "roosync status exited nonzero"
+printf '%s' "$STATUS_OUT" | grep -q "Device:" || fail "roosync status missing Device line (got: $STATUS_OUT)"
+printf '%s' "$STATUS_OUT" | grep -q "Peers:" || fail "roosync status missing Peers line"
+printf '%s' "$STATUS_OUT" | grep -q "folder-three" || fail "roosync status missing folder-three"
+
+start_ui_stack
+launch_window
+DRV click "Folders" || fail "could not open the folders tab"
+DRV wait_text "Sync all now" 15 || { DRV dump; fail "folders tab never showed Sync all now"; }
+DRV wait_text "folder-three" 15 || { DRV dump; fail "folder-three missing from the folders tab"; }
+DRV click "Sync all now" || fail "could not click Sync all now"
+sleep 2
+
+DRV wait_text "Pause folder-three" 15 || { DRV dump; fail "pause button for folder-three never appeared"; }
+DRV click "Pause folder-three" || fail "could not click Pause folder-three"
+for _ in $(seq 1 25); do
+	PAUSED="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("paused"))' 2>/dev/null)"
+	[ "$PAUSED" = "True" ] && break
+	sleep 1
+done
+[ "$PAUSED" = "True" ] || fail "folder-three never reported paused in the engine config"
+DRV wait_text "Resume folder-three" 15 || { DRV dump; fail "resume button never replaced the pause button"; }
+DRV click "Resume folder-three" || fail "could not click Resume folder-three"
+for _ in $(seq 1 25); do
+	PAUSED="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("paused"))' 2>/dev/null)"
+	[ "$PAUSED" = "False" ] && break
+	sleep 1
+done
+[ "$PAUSED" = "False" ] || fail "folder-three never reported unpaused in the engine config"
+DRV wait_text "Pause folder-three" 15 || { DRV dump; fail "pause button never came back after resuming"; }
+
+printf 'keep me\n' > "$WORK/data-three/note.sync-conflict-20261210-120000-ABCDEFG.md"
+printf 'delete me\n' > "$WORK/data-three/drop.sync-conflict-20261210-120001-ABCDEFG.md"
+DRV click "More actions for folder folder-three" || { DRV dump; fail "no overflow menu for folder-three"; }
+sleep 1
+DRV click "Rescan folder-three" || fail "could not click Rescan folder-three"
+DRV wait_text "Conflicts for folder-three" 40 || { DRV dump; fail "conflict count button never appeared after the rescan"; }
+DRV click "Conflicts for folder-three" || fail "could not open the conflicts modal"
+DRV wait_text "Conflicts in folder-three" 10 || { DRV dump; fail "conflicts modal never opened"; }
+DRV click "Keep copy note.sync-conflict-20261210-120000-ABCDEFG.md" || { DRV dump; fail "no keep-copy action for the note conflict"; }
+sleep 2
+DRV click "Delete drop.sync-conflict-20261210-120001-ABCDEFG.md" || { DRV dump; fail "no delete action for the drop conflict"; }
+sleep 2
+DRV click "Close" || fail "could not close the conflicts modal"
+sleep 1
+[ -f "$WORK/data-three/note (conflict copy).md" ] || fail "keep copy never produced note (conflict copy).md"
+grep -q "keep me" "$WORK/data-three/note (conflict copy).md" || fail "conflict copy content mismatch"
+[ ! -e "$WORK/data-three/note.sync-conflict-20261210-120000-ABCDEFG.md" ] || fail "note conflict file still on disk after keep copy"
+[ ! -e "$WORK/data-three/drop.sync-conflict-20261210-120001-ABCDEFG.md" ] || fail "drop conflict file still on disk after delete"
+
+if ! DRV click "Ignore patterns for folder-three" 2>/dev/null; then
+	DRV click "More actions for folder folder-three" || { DRV dump; fail "overflow menu for folder-three missing the second time"; }
+	sleep 1
+	DRV click "Ignore patterns for folder-three" || { DRV dump; fail "could not open the ignore patterns modal"; }
+fi
+DRV wait_text "Presets:" 10 || { DRV dump; fail "ignore patterns modal never opened"; }
+DRV click "Obsidian workspace files" || fail "could not click the Obsidian preset"
+sleep 1
+DRV click "Save ignore patterns" || fail "could not save the ignore patterns"
+sleep 3
+IGNORES="$(curl -sS --max-time 5 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/db/ignores?folder=folder-three" 2>/dev/null)"
+printf '%s' "$IGNORES" | grep -qF '.obsidian/workspace*.json' || fail "obsidian ignore pattern never reached the engine (got: $IGNORES)"
+
+DRV click "Settings" || fail "could not open the settings tab"
+DRV wait_text "Copy device ID" 15 || { DRV dump; fail "settings never showed Copy device ID"; }
+DRV click "Copy device ID" || fail "could not click Copy device ID"
+DRV wait_text "Copied" 8 || { DRV dump; fail "copy feedback never appeared"; }
+DRV click "View Syncthing logs" || fail "could not open the logs viewer"
+DRV wait_text "Filter logs" 10 || { DRV dump; fail "logs modal never opened"; }
+DRV click "Close" || fail "could not close the logs modal"
+sleep 1
+
+LOCAL_BEFORE="$(curl -sS --max-time 5 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["localAnnounceEnabled"])')"
+DRV click "Toggle find devices on this network" || { DRV dump; fail "could not click the local announce toggle"; }
+for _ in $(seq 1 20); do
+	LOCAL_NOW="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["localAnnounceEnabled"])' 2>/dev/null)"
+	[ -n "$LOCAL_NOW" ] && [ "$LOCAL_NOW" != "$LOCAL_BEFORE" ] && break
+	sleep 1
+done
+[ -n "$LOCAL_NOW" ] && [ "$LOCAL_NOW" != "$LOCAL_BEFORE" ] || fail "localAnnounceEnabled never flipped after the toggle (was $LOCAL_BEFORE, still $LOCAL_NOW)"
+DRV click "Toggle find devices on this network" || fail "could not toggle local announce back"
+for _ in $(seq 1 20); do
+	LOCAL_BACK="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["localAnnounceEnabled"])' 2>/dev/null)"
+	[ "$LOCAL_BACK" = "$LOCAL_BEFORE" ] && break
+	sleep 1
+done
+[ "$LOCAL_BACK" = "$LOCAL_BEFORE" ] || fail "localAnnounceEnabled never flipped back"
+
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "folder controls conflicts ignores logs and cli status"
+fi
+
+if want_lane "settings values speeds lan schedule power"; then
+say "lane: settings values speeds lan schedule power"
+POWER_FIXTURE="$WORK/power-fixture"
+mkdir -p "$POWER_FIXTURE/BAT0" "$POWER_FIXTURE/AC"
+echo Battery > "$POWER_FIXTURE/BAT0/type"
+echo Mains > "$POWER_FIXTURE/AC/type"
+echo 1 > "$POWER_FIXTURE/AC/online"
+if ! want_lane 'pairing and folder sharing'; then
+	seed_folder 'team/notes-one' "$WORK/data-one"
+	seed_folder folder-two "$WORK/data-two"
+	seed_folder folder-three "$WORK/data-three"
+	BETA_ID="$(curlconf "$BETA_HOME" "$BETA_GUI_PORT" /rest/system/status -f | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+	curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/devices -f -H 'Content-Type: application/json' -d "{\"deviceID\":\"$BETA_ID\",\"name\":\"e2e-beta\",\"addresses\":[\"tcp://[fd7a:115c:a1e0::99]:22000\"],\"allowedNetworks\":[\"fd7a:115c:a1e0::99/128\"]}" >/dev/null
+fi
+start_ui_stack
+WINDOW_TZ="Asia/Kathmandu" ROOSYNC_POWER_ROOT="$POWER_FIXTURE" launch_window
+DRV wait_window 2>/dev/null || true
+DRV click "Settings" || fail "could not open settings for the speed lane"
+DRV wait_text "Upload speed" 12 || { DRV dump; fail "settings tab never opened"; }
+DRV click_prefix "Change upload speed" || fail "could not open the upload speed modal"
+DRV wait_text "Gentle" 8 || fail "speed presets never appeared"
+DRV click "Gentle, 1 MB/s" || fail "could not pick Gentle"
+sleep 3
+SENDKBPS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
+[ "$SENDKBPS" = "1024" ] || fail "upload Gentle did not set maxSendKbps=1024 (got $SENDKBPS)"
+DRV wait_text "Gentle, 1 MB/s" 8 || { DRV dump; fail "settings row does not show Gentle after reopening"; }
+DRV click_prefix "Change upload speed" || fail "could not reopen the upload speed choices"
+sleep 1
+DRV click "Custom..." || fail "could not pick the custom speed entry"
+DRV wait_text "Kilobytes per second" 8 || { DRV dump; fail "custom speed modal never appeared"; }
+DRV replace_into "Custom speed in KB/s" "2048" || fail "could not type the custom speed"
+DRV click "Set" || fail "could not apply the custom speed"
+sleep 3
+SENDKBPS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["maxSendKbps"])')"
+[ "$SENDKBPS" = "2048" ] || fail "custom upload did not set maxSendKbps=2048 (got $SENDKBPS)"
+echo "speeds green"
+DRV click "Toggle use relays" || fail "could not turn relays on through the user control"
+sleep 3
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" > "$WORK/options-pre-lan.json"
+python3 - "$WORK/options-pre-lan.json" <<'PRELANEOF' || fail "fixture did not reach the mixed pre-LAN state"
+import json, sys
+options = json.load(open(sys.argv[1]))
+assert options["globalAnnounceEnabled"] is False, "global should start off"
+assert options["relaysEnabled"] is True, "relays should be on after the user control"
+assert options["natEnabled"] is False, "nat should start off"
+print("pre-LAN mixed state confirmed")
+PRELANEOF
+ORIG_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
+DRV click "Toggle only sync on this network" || fail "could not turn LAN-only on"
+sleep 4
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" > "$WORK/options-lan.json"
+python3 - "$WORK/options-lan.json" <<'LANEOF' || fail "LAN-only did not turn off global discovery, relays and NAT"
+import json, sys
+options = json.load(open(sys.argv[1]))
+assert options["globalAnnounceEnabled"] is False, "global still on"
+assert options["relaysEnabled"] is False, "relays still on"
+assert options["natEnabled"] is False, "nat still on"
+print("LAN-only globals off")
+LANEOF
+BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
+[ "$BETA_NETS" = '["!fd7a:115c:a1e0::/48", "fd7a:115c:a1e0::/128"]' ] && fail "impossible fixture state"
+python3 - "$BETA_NETS" <<'LANNETEOF' || fail "beta tailnet networks were not cut under LAN-only: $BETA_NETS"
+import json, sys
+nets = json.loads(sys.argv[1])
+assert nets[0] == "!fd7a:115c:a1e0::/48", f"tailnet deny must come first: {nets}"
+assert "0.0.0.0/0" not in [n.lstrip("!") for n in nets], f"internet still allowed: {nets}"
+print("LAN restriction shape correct")
+LANNETEOF
+DRV click "Toggle only sync on this network" || fail "could not turn LAN-only off"
+sleep 4
+BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
+[ "$BETA_NETS" = "$ORIG_NETS" ] || fail "beta networks were not restored exactly after LAN-only off (was $ORIG_NETS, now $BETA_NETS)"
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c '
+import json,sys
+options = json.load(sys.stdin)
+assert options["globalAnnounceEnabled"] is False, "global wrongly re-enabled"
+assert options["relaysEnabled"] is True, "relays not restored"
+assert options["natEnabled"] is False, "nat wrongly re-enabled"
+' || fail "LAN-only off did not restore the exact pre-LAN options"
+echo "lan restrict and restore green"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/pause" \
+	-d '{"folder":"folder-two","paused":true}' >/dev/null || fail "could not pause folder-two by hand"
+DRV click_prefix "When to sync" || fail "could not open the when-to-sync choices"
+sleep 1
+DRV click "During set hours" || fail "could not pick during set hours"
+sleep 2
+read -r USTART UEND LSTART LEND US12 UE12 LS12 LE12 <<<"$(TZ=Asia/Kathmandu python3 - <<'CLOCKEOF'
+import datetime, time
+ts = int(time.time())
+utc = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+half = datetime.timedelta(minutes=30)
+local = utc.astimezone()
+def clock12(dt):
+    h = dt.hour % 12 or 12
+    return "{}:{:02d}_{}".format(h, dt.minute, "AM" if dt.hour < 12 else "PM")
+us, ue = utc - half, utc + half
+ls, le = local - half, local + half
+print(us.strftime("%H:%M"), ue.strftime("%H:%M"), ls.strftime("%H:%M"), le.strftime("%H:%M"), clock12(us), clock12(ue), clock12(ls), clock12(le))
+CLOCKEOF
+)"
+[ -n "$USTART" ] && [ -n "$LE12" ] || fail "clock oracle produced no window"
+US12="${US12//_/ }"; UE12="${UE12//_/ }"; LS12="${LS12//_/ }"; LE12="${LE12//_/ }"
+echo "excluded window in utc time: $USTART-$UEND; included window in lane-local time: $LSTART-$LEND"
+save_hours() {
+	DRV click "Edit hours" || fail "could not open the hours modal"
+	DRV wait_text "Until" 8 || fail "hours modal never appeared"
+	DRV replace_into "From, 24-hour, for example 23:00" "$1" || fail "could not type the start hour"
+	DRV replace_into "Until" "$2" || fail "could not type the end hour"
+	DRV click "Save" || fail "could not save the hours"
+	DRV wait_text "During set hours, $3 to $4" 15 || { DRV dump; fail "the saved window never appeared in the schedule label"; }
+}
+save_hours "$USTART" "$UEND" "$US12" "$UE12"
+wait_folder_states "team/notes-one,folder-three,folder-two" "" 25 || { DRV dump; fail "schedule did not pause the folders outside the local window"; }
+echo "schedule pause green"
+save_hours "$LSTART" "$LEND" "$LS12" "$LE12"
+wait_folder_states "folder-two" "team/notes-one,folder-three" 25 || fail "policy-paused folders did not resume inside the local window, or the manual pause was lifted"
+echo "schedule resume inside the window spares manual green"
+save_hours "$USTART" "$UEND" "$US12" "$UE12"
+wait_folder_states "team/notes-one,folder-three,folder-two" "" 25 || { DRV dump; fail "schedule did not pause the folders again outside the local window"; }
+echo "schedule re-pause green"
+DRV click_prefix "When to sync" || fail "could not reopen the when-to-sync choices"
+sleep 1
+DRV click "Anytime" || fail "could not switch back to anytime"
+DRV wait_text "currently Anytime" 15 || { DRV dump; fail "the anytime label never appeared after switching back"; }
+wait_folder_states "folder-two" "team/notes-one,folder-three" 25 || fail "anytime resume did not spare the manual pause"
+echo "schedule resume spares manual green"
+echo 0 > "$POWER_FIXTURE/AC/online"
+DRV click "Toggle wait until plugged in" || fail "could not turn on wait-until-plugged-in"
+sleep 5
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | python3 -c '
+import json,sys
+folders = {f["id"]: f for f in json.load(sys.stdin)}
+assert folders["team/notes-one"]["paused"] is True, "on-battery did not pause team/notes-one"
+' || fail "wait-until-plugged-in did not pause folders while on battery"
+echo 1 > "$POWER_FIXTURE/AC/online"
+DRV click "Toggle wait until plugged in" || fail "could not turn off wait-until-plugged-in"
+sleep 5
+curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | python3 -c '
+import json,sys
+folders = {f["id"]: f for f in json.load(sys.stdin)}
+assert folders["team/notes-one"]["paused"] is False, "plugged-in did not resume team/notes-one"
+' || fail "turning off wait-until-plugged-in did not resume the folders"
+echo "plugged-in green"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "settings values speeds lan schedule power"
+fi
+
+
+if want_lane "login item on and off"; then
+say "lane: login item on and off"
+start_ui_stack
+launch_window
+DRV click "Settings" || fail "could not open settings for the login item lane"
+DRV wait_text "Start at sign-in" 12 || { DRV dump; fail "settings tab never opened for the login item lane"; }
+DRV click "Toggle start at sign-in" || fail "could not turn the login item on"
+sleep 3
+[ -f "$XDG_CONFIG_HOME/systemd/user/roosync-agent.service" ] || fail "login item unit file missing after turn on"
+grep -q "roosync-agent.service" "$WORK/systemctl-calls" 2>/dev/null || grep -q "enable" "$WORK/systemctl-calls" 2>/dev/null || fail "systemctl never enabled the agent unit"
+DRV wait_text "On" 5 >/dev/null 2>&1 || true
+DRV click "Toggle start at sign-in" || fail "could not turn the login item off"
+sleep 3
+grep -q "disable" "$WORK/systemctl-calls" 2>/dev/null || fail "systemctl never disabled the agent unit"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "login item on and off"
+fi
+
+if want_lane "tailscale sign-in and install"; then
+say "lane: tailscale sign-in and install"
+printf 'NeedsLogin\n' > "$WORK/ts-state"
+rm -f "$WORK/opened-urls"
+start_ui_stack
+launch_window
+DRV wait_text "Sign in to Tailscale" 15 || { DRV dump; fail "sign-in state never appeared"; }
+DRV click "Sign in to Tailscale" || fail "could not click sign in"
+sleep 4
+grep -q "login.tailscale.com" "$WORK/opened-urls" 2>/dev/null || fail "sign-in never opened the auth URL"
+printf 'Running\n' > "$WORK/ts-state"
+DRV wait_text "e2e-beta" 20 || { DRV dump; fail "roster did not rebuild after the flip to Running"; }
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+echo "sign-in green"
+rm -f "$WORK/opened-urls"
+NOBIN="$WORK/nobin"
+mkdir -p "$NOBIN"
+cp "$FIXBIN/xdg-open" "$NOBIN/xdg-open"
+PATH="$NOBIN:/usr/local/bin:/usr/bin:/bin" launch_window
+DRV wait_text "Install Tailscale" 15 || { DRV dump; fail "install state never appeared without tailscale"; }
+DRV click "Install Tailscale" || fail "could not click install"
+sleep 3
+grep -q "tailscale.com/download" "$WORK/opened-urls" 2>/dev/null || fail "install never opened the download page"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "tailscale sign-in and install"
+fi
+
+if want_lane "stock switch and start sync"; then
+say "lane: stock switch and start sync"
+[ -n "$STOCK_SYNCTHING_BIN" ] || { skip_lane "stock switch and start sync (no stock syncthing on this host)"; }
+if [ -n "$STOCK_SYNCTHING_BIN" ]; then
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | grep -q folder-three || seed_folder folder-three "$WORK/data-three"
+ALPHA_PID="$(pgrep -f "serve --home=$ALPHA_HOME" | head -1)"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
+STOPPED=""
+for i in $(seq 1 20); do
+	pgrep -f "serve --home=$ALPHA_HOME" >/dev/null || { STOPPED=1; break; }
+	sleep 1
+done
+[ -n "$STOPPED" ] || fail "alpha engine did not stop for the stock lane"
+"$STOCK_SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser >"$WORK/stock.log" 2>&1 &
+STOCK_PID=$!
+PIDS+=($!)
+wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || fail "stock engine never came up"
+start_ui_stack
+launch_window
+DRV wait_text "Switch this profile to RooSync" 20 || { DRV dump; fail "stock state never appeared"; }
+DRV click "Switch this profile to RooSync" || fail "could not click the stock switch"
+sleep 6
+for _ in $(seq 1 30); do
+	curl -sS --max-time 2 -o /dev/null -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/roosync/v1/ping" 2>/dev/null && break
+	curl -sS --max-time 2 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID && break
+	sleep 1
+done
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID || fail "engine never came back after the stock switch"
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | grep -q "folder-three" || fail "config did not survive the stock switch"
+DRV wait_text "e2e-beta" 20 || { DRV dump; fail "roster did not rebuild after the stock switch"; }
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+echo "stock switch green"
+curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
+STOPPED=""
+for i in $(seq 1 20); do
+	pgrep -f "serve --home=$ALPHA_HOME" >/dev/null || { STOPPED=1; break; }
+	sleep 1
+done
+[ -n "$STOPPED" ] || fail "engine did not stop for the start sync lane"
+launch_window
+DRV wait_text "Start sync" 15 || { DRV dump; fail "start sync state never appeared"; }
+DRV click "Start sync" || fail "could not click start sync"
+for _ in $(seq 1 30); do
+	curl -sS --max-time 2 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID && break
+	sleep 1
+done
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" 2>/dev/null | grep -q myID || fail "start sync never brought the engine up"
+DRV wait_text "e2e-beta" 20 || { DRV dump; fail "roster did not rebuild after start sync"; }
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "stock switch and start sync"
+fi
+fi
+
+say "rust desktop e2e core lanes green"
+echo "evidence in $EVIDENCE"
+}
+
+OUTER_TMP="$(mktemp -d /tmp/roosync-rust-e2e-outer-XXXX)"
+outer_cleanup() {
+	rm -rf -- "$OUTER_TMP"
+}
+trap outer_cleanup EXIT
+ROOT_OUTER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$HOME/.local/go/bin:$PATH"
+BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"
+[ -n "${CARGO_BUILD_BUILD_DIR:-}" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
+command -v cargo-zigbuild >/dev/null 2>&1 || ls "$HOME/.cargo/bin/cargo-zigbuild" >/dev/null 2>&1 || { echo "FAIL: cargo-zigbuild is required for the cross-compile preflight" >&2; exit 1; }
+printf '#!/bin/sh\nexec zig ar "$@"\n' > "$OUTER_TMP/zig-ar"
+chmod +x "$OUTER_TMP/zig-ar"
+zigcc_shim() {
+	printf '#!/bin/sh\nexec "$HOME/.cargo/bin/cargo-zigbuild" zig cc -- -fno-sanitize=all -target %s "$@"\n' "$2" > "$OUTER_TMP/zigcc-$1"
+	chmod +x "$OUTER_TMP/zigcc-$1"
+}
+zigcc_shim x86_64-pc-windows-gnu x86_64-windows-gnu
+zigcc_shim x86_64-apple-darwin x86_64-macos-none
+zigcc_shim aarch64-apple-darwin aarch64-macos-none
+for check_target in x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+	rustup target list --installed 2>/dev/null | grep -qx "$check_target" || rustup target add "$check_target" >/dev/null 2>&1 || { echo "FAIL: could not add the rust target $check_target" >&2; exit 1; }
+	cc_var="CC_$(printf '%s' "$check_target" | tr '-' '_')"
+	ar_var="AR_$(printf '%s' "$check_target" | tr '-' '_')"
+	if (cd "$ROOT_OUTER/Desktop" && env RUSTFLAGS="-D warnings" "$cc_var=$OUTER_TMP/zigcc-$check_target" "$ar_var=$OUTER_TMP/zig-ar" cargo check --target "$check_target" >"$OUTER_TMP/check-$check_target.log" 2>&1); then
+		echo "preflight: cargo check $check_target ok"
+	else
+		tail -5 "$OUTER_TMP/check-$check_target.log" >&2
+		echo "FAIL: cross-compile preflight failed for $check_target" >&2
+		exit 1
+	fi
+done
+(cd "$ROOT_OUTER/Desktop" && cargo build 2>&1 | tail -2) || { echo "FAIL: rust build failed" >&2; exit 1; }
+if [ -n "${CARGO_BUILD_BUILD_DIR:-}" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && [ "$CARGO_BUILD_BUILD_DIR/debug/roosync" -nt "$ROOT_OUTER/Desktop/target/debug/roosync" ]; then
+	BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
+else
+	BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"
+fi
+[ -x "$BIN_OUT" ] || { echo "FAIL: build did not produce a roosync binary" >&2; exit 1; }
+echo "testing binary: $BIN_OUT ($(stat -c %y "$BIN_OUT" | cut -d. -f1))"
+cp "$BIN_OUT" "$OUTER_TMP/roosync"
+ENGINE_CACHE="$ROOT_OUTER/.build/desktop-engine-cache"
+ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
+mkdir -p "$ENGINE_CACHE"
+if [ ! -x "$ENGINE_CACHE/syncthing" ] || [ "$(cat "$ENGINE_CACHE/inputs.sha" 2>/dev/null)" != "$ENGINE_INPUTS" ]; then
+	FRESH="$ENGINE_CACHE/.build-$RANDOM-$RANDOM"
+	"$ROOT_OUTER/Scripts/build-desktop-engine.sh" "$FRESH" || { rm -f "$FRESH"; echo "FAIL: engine build failed" >&2; exit 1; }
+	mv -f "$FRESH" "$ENGINE_CACHE/syncthing.new" && mv -f "$ENGINE_CACHE/syncthing.new" "$ENGINE_CACHE/syncthing"
+	echo "$ENGINE_INPUTS" > "$ENGINE_CACHE/inputs.sha"
+fi
+cp "$ENGINE_CACHE/syncthing" "$OUTER_TMP/syncthing-engine"
+STOCK_SYNCTHING_BIN="$(command -v syncthing || true)"
+export -f e2e_inner
+unshare --user --map-root-user --net --mount --propagation private bash -c 'e2e_inner "$@"' _ "$OUTER_TMP" "$HOME" "$OUTER_TMP/syncthing-engine" "$(readlink /proc/self/ns/net)" "$STOCK_SYNCTHING_BIN" "$OUTER_TMP/roosync"

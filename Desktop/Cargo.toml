@@ -1,13 +1,50 @@
 [package]
 name = "roosync"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MPL-2.0"
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "roosync"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-quick-xml = { version = "0.38", features = ["serialize"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"], optional = true }
+
+
+sha2 = "0.10"
+base32 = "0.5"
+
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
-sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
+
+eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "accesskit", "default_fonts"], optional = true }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+dirs = "6"
+fd-lock = "4"
+
+[features]
+
+default = ["ui"]
+ui = ["eframe", "rfd", "zbus"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "4", default-features = false, features = ["blocking"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.52"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

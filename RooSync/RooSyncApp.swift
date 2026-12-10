@@ -1,5 +1,6 @@
 import BackgroundTasks
 import SwiftUI
+import RooSyncCore
 
 @main
 struct RooSyncApp: App {
@@ -27,6 +28,9 @@ final class RooSyncAppDelegate: NSObject, UIApplicationDelegate {
     func applicationDidEnterBackground(_ application: UIApplication) {
         scheduleRefresh()
         scheduleProcessing()
+        Task.detached {
+            RoosyncmobileFreeMemory()
+        }
     }
 
     private func registerBackgroundTasks() {

@@ -4,9 +4,12 @@ struct SyncthingDevice: Decodable, Identifiable, Equatable, Sendable {
     let deviceID: String
     let name: String
     let addresses: [String]?
+    let untrusted: Bool?
+    let allowedNetworks: [String]?
 
     var id: String { deviceID }
     var displayName: String { nonBlank(name, or: String(deviceID.prefix(7))) }
+    var isUntrusted: Bool { untrusted ?? false }
 }
 
 struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
@@ -15,6 +18,7 @@ struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
     let path: String
     let paused: Bool
     let devices: [FolderShare]
+    let type: String
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -23,18 +27,31 @@ struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
         path = try values.decodeIfPresent(String.self, forKey: .path) ?? ""
         paused = try values.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         devices = try values.decodeIfPresent([FolderShare].self, forKey: .devices) ?? []
+        type = try values.decodeIfPresent(String.self, forKey: .type) ?? "sendreceive"
     }
 
     var displayName: String { nonBlank(label, or: id) }
 
     private enum CodingKeys: String, CodingKey {
-        case id, label, path, paused, devices
+        case id, label, path, paused, devices, type
     }
 }
 
 struct FolderShare: Decodable, Identifiable, Equatable, Sendable {
     let deviceID: String
+    let isEncrypted: Bool
     var id: String { deviceID }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try values.decode(String.self, forKey: .deviceID)
+        let secret = try values.decodeIfPresent(String.self, forKey: .encryptionPassword) ?? ""
+        isEncrypted = !secret.isEmpty
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceID, encryptionPassword
+    }
 }
 
 struct FolderStatus: Decodable, Equatable, Sendable {
@@ -43,6 +60,29 @@ struct FolderStatus: Decodable, Equatable, Sendable {
     let inSyncBytes: Int64
     let needBytes: Int64
     let pullErrors: Int
+    let needFiles: Int
+    let stateChanged: Date?
+    let sequence: Int64
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        state = try values.decode(String.self, forKey: .state)
+        globalBytes = try values.decodeIfPresent(Int64.self, forKey: .globalBytes) ?? 0
+        inSyncBytes = try values.decodeIfPresent(Int64.self, forKey: .inSyncBytes) ?? 0
+        needBytes = try values.decodeIfPresent(Int64.self, forKey: .needBytes) ?? 0
+        pullErrors = try values.decodeIfPresent(Int.self, forKey: .pullErrors) ?? 0
+        needFiles = try values.decodeIfPresent(Int.self, forKey: .needFiles) ?? 0
+        sequence = try values.decodeIfPresent(Int64.self, forKey: .sequence) ?? 0
+        if let raw = try values.decodeIfPresent(String.self, forKey: .stateChanged) {
+            stateChanged = parseSyncthingDate(raw)
+        } else {
+            stateChanged = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, globalBytes, inSyncBytes, needBytes, pullErrors, needFiles, stateChanged, sequence
+    }
 
     var fractionComplete: Double {
         guard globalBytes > 0 else { return 1 }
@@ -69,6 +109,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
 struct PendingDevice: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
+    let address: String
 
     var displayName: String { nonBlank(name, or: String(id.prefix(7))) }
 }
@@ -78,24 +119,146 @@ struct PendingFolder: Identifiable, Equatable, Sendable {
     let name: String
     let deviceID: String
 
+    var rowID: String { id + "\u{1F}" + deviceID }
     var displayName: String { nonBlank(name, or: id) }
+}
+
+struct DeviceConfigurationRecord: Decodable, Equatable, Sendable {
+    let deviceID: String
+    let name: String
+    let addresses: [String]
+    let allowedNetworks: [String]
+    let autoAcceptFolders: Bool
+    let introducer: Bool
+    let untrusted: Bool
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try values.decode(String.self, forKey: .deviceID)
+        name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
+        addresses = try values.decodeIfPresent([String].self, forKey: .addresses) ?? []
+        allowedNetworks = try values.decodeIfPresent([String].self, forKey: .allowedNetworks) ?? []
+        autoAcceptFolders = try values.decodeIfPresent(Bool.self, forKey: .autoAcceptFolders) ?? false
+        introducer = try values.decodeIfPresent(Bool.self, forKey: .introducer) ?? false
+        untrusted = try values.decodeIfPresent(Bool.self, forKey: .untrusted) ?? false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceID, name, addresses, allowedNetworks, autoAcceptFolders, introducer, untrusted
+    }
+}
+
+struct SystemStatusPayload: Sendable {
+    let myID: String
+    let rawJSON: String
+}
+
+struct SyncthingOptions: Decodable, Equatable, Sendable {
+    let localAnnounceEnabled: Bool
+    let globalAnnounceEnabled: Bool
+    let relaysEnabled: Bool
+    let natEnabled: Bool
+    let maxSendKbps: Int
+    let maxRecvKbps: Int
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        localAnnounceEnabled = try values.decodeIfPresent(Bool.self, forKey: .localAnnounceEnabled) ?? true
+        globalAnnounceEnabled = try values.decodeIfPresent(Bool.self, forKey: .globalAnnounceEnabled) ?? true
+        relaysEnabled = try values.decodeIfPresent(Bool.self, forKey: .relaysEnabled) ?? true
+        natEnabled = try values.decodeIfPresent(Bool.self, forKey: .natEnabled) ?? true
+        maxSendKbps = try values.decodeIfPresent(Int.self, forKey: .maxSendKbps) ?? 0
+        maxRecvKbps = try values.decodeIfPresent(Int.self, forKey: .maxRecvKbps) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case localAnnounceEnabled, globalAnnounceEnabled, relaysEnabled, natEnabled, maxSendKbps, maxRecvKbps
+    }
+}
+
+struct SyncthingOptionsPatch: Encodable, Sendable {
+    let localAnnounceEnabled: Bool
+    let globalAnnounceEnabled: Bool
+    let relaysEnabled: Bool
+    let natEnabled: Bool
+    let maxSendKbps: Int
+    let maxRecvKbps: Int
+}
+
+struct ConnectionEntry: Equatable, Sendable {
+    let connected: Bool
+    let type: String
+    let inBytesTotal: Int64
+    let outBytesTotal: Int64
+}
+
+struct ConnectionsSnapshot: Equatable, Sendable {
+    let devices: [String: ConnectionEntry]
+    let totalInBytes: Int64
+    let totalOutBytes: Int64
+}
+
+struct SyncthingEvent: Decodable, Sendable {
+    let id: Int
+    let type: String
+}
+
+func parseSyncthingDate(_ raw: String) -> Date? {
+    var normalized = raw
+    if let tIndex = raw.firstIndex(of: "T"),
+       let dotIndex = raw[tIndex...].firstIndex(of: ".") {
+        var digitEnd = raw.index(after: dotIndex)
+        var digits = 0
+        while digitEnd < raw.endIndex, raw[digitEnd].isNumber {
+            digits += 1
+            digitEnd = raw.index(after: digitEnd)
+        }
+        if digits > 3 {
+            let keepEnd = raw.index(dotIndex, offsetBy: 4)
+            normalized = String(raw[..<keepEnd]) + String(raw[digitEnd...])
+        }
+    }
+    if let parsed = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(normalized) {
+        return parsed
+    }
+    return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(normalized)
 }
 
 func nonBlank(_ name: String, or fallback: String) -> String {
     name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : name
 }
 
-@MainActor
-final class SyncthingAPI {
+final class SyncthingAPI: Sendable {
     private let apiKey: String
     private let session: URLSession
+    private let eventSession: URLSession
+    private let host: String
+    private let port: Int
 
-    init(apiKey: String) {
+    private static let pathComponentCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+
+    init(apiKey: String, apiAddress: String = "127.0.0.1:8384") {
         self.apiKey = apiKey
+        var parsedHost = apiAddress
+        if let closing = parsedHost.firstIndex(of: "]"), parsedHost.hasPrefix("[") {
+            parsedHost = String(parsedHost[parsedHost.index(after: parsedHost.startIndex)..<closing])
+        } else if let colon = parsedHost.lastIndex(of: ":") {
+            parsedHost = String(parsedHost[..<colon])
+        }
+        var parsedPort = 8384
+        if let colon = apiAddress.lastIndex(of: ":"), let parsed = Int(apiAddress[apiAddress.index(after: colon)...]) {
+            parsedPort = parsed
+        }
+        host = parsedHost
+        port = parsedPort
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 3
-        configuration.timeoutIntervalForResource = 5
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 15
         session = URLSession(configuration: configuration)
+        let eventConfiguration = URLSessionConfiguration.ephemeral
+        eventConfiguration.timeoutIntervalForRequest = 35
+        eventConfiguration.timeoutIntervalForResource = 40
+        eventSession = URLSession(configuration: eventConfiguration)
     }
 
     func status() async throws -> String {
@@ -104,8 +267,94 @@ final class SyncthingAPI {
         return deviceID
     }
 
+    func systemStatus() async throws -> SystemStatusPayload {
+        let data = try await request("/rest/system/status")
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let myID = value["myID"] as? String, !myID.isEmpty else {
+            throw APIError.invalidResponse
+        }
+        return SystemStatusPayload(myID: myID, rawJSON: String(decoding: data, as: UTF8.self))
+    }
+
+    func ping() async throws {
+        _ = try await request("/rest/system/ping")
+    }
+
+    func pinDevice(_ deviceID: String, address: String, networks: [String]) async throws {
+        try await send(try deviceConfigPath(deviceID), method: "PATCH", json: [
+            "addresses": [address],
+            "allowedNetworks": networks
+        ])
+    }
+
+    func addPairedDevice(id: String, address: String, allowedNetworks: [String]) async throws {
+        var value = try await json("/rest/config/defaults/device") as? [String: Any] ?? [:]
+        value["deviceID"] = id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        value["name"] = ""
+        value["addresses"] = [address]
+        value["allowedNetworks"] = allowedNetworks
+        value["autoAcceptFolders"] = false
+        value["introducer"] = false
+        try await send("/rest/config/devices", method: "POST", json: value)
+    }
+
     func devices() async throws -> [SyncthingDevice] {
         try await decoded("/rest/config/devices")
+    }
+
+    func connectionsSnapshot() async throws -> ConnectionsSnapshot {
+        struct TotalPayload: Decodable {
+            let inBytesTotal: Int64?
+            let outBytesTotal: Int64?
+        }
+        struct EntryPayload: Decodable {
+            let connected: Bool?
+            let type: String?
+            let inBytesTotal: Int64?
+            let outBytesTotal: Int64?
+        }
+        struct ResponsePayload: Decodable {
+            let connections: [String: EntryPayload]?
+            let total: TotalPayload?
+        }
+        let data = try await request("/rest/system/connections")
+        let payload = try JSONDecoder().decode(ResponsePayload.self, from: data)
+        var devices: [String: ConnectionEntry] = [:]
+        for (id, entry) in payload.connections ?? [:] {
+            devices[id] = ConnectionEntry(
+                connected: entry.connected ?? false,
+                type: entry.type ?? "",
+                inBytesTotal: entry.inBytesTotal ?? 0,
+                outBytesTotal: entry.outBytesTotal ?? 0
+            )
+        }
+        return ConnectionsSnapshot(
+            devices: devices,
+            totalInBytes: payload.total?.inBytesTotal ?? 0,
+            totalOutBytes: payload.total?.outBytesTotal ?? 0
+        )
+    }
+
+    func connections() async throws -> Set<String> {
+        let snapshot = try await connectionsSnapshot()
+        return Set(snapshot.devices.filter { $0.value.connected }.map(\.key))
+    }
+
+    func deviceStats() async throws -> [String: Date] {
+        let value = try await json("/rest/stats/device") as? [String: Any] ?? [:]
+        var seen: [String: Date] = [:]
+        for (id, entry) in value {
+            guard let record = entry as? [String: Any],
+                  let raw = record["lastSeen"] as? String,
+                  let date = parseSyncthingDate(raw),
+                  date.timeIntervalSince1970 > 0 else { continue }
+            seen[id] = date
+        }
+        return seen
+    }
+
+    func renameDevice(_ id: String, name: String) async throws {
+        try await send(try deviceConfigPath(id), method: "PATCH", json: ["name": name])
     }
 
     func folders() async throws -> [SyncthingFolder] {
@@ -122,11 +371,29 @@ final class SyncthingAPI {
         value["name"] = nonBlank(name, or: "")
         if let address, !address.isEmpty { value["addresses"] = [address] }
         if let allowedNetworks { value["allowedNetworks"] = allowedNetworks }
+        value["autoAcceptFolders"] = false
+        value["introducer"] = false
         try await send("/rest/config/devices", method: "POST", json: value)
     }
 
-    func deviceConfigurations() async throws -> [[String: Any]] {
-        try await json("/rest/config/devices") as? [[String: Any]] ?? []
+    func discovery() async throws -> [String: [String]] {
+        let value = try await json("/rest/system/discovery") as? [String: Any] ?? [:]
+        var out: [String: [String]] = [:]
+        for (key, entry) in value {
+            guard let record = entry as? [String: Any],
+                  let addresses = record["addresses"] as? [String] else { continue }
+            out[key] = addresses
+        }
+        return out
+    }
+
+    func deviceDefaultNetworks() async throws -> [String] {
+        let value = try await json("/rest/config/defaults/device") as? [String: Any] ?? [:]
+        return value["allowedNetworks"] as? [String] ?? []
+    }
+
+    func deviceConfigurations() async throws -> [DeviceConfigurationRecord] {
+        try await decoded("/rest/config/devices")
     }
 
     func setAllowedNetworks(_ networks: [String], deviceID: String) async throws {
@@ -140,6 +407,11 @@ final class SyncthingAPI {
         value["path"] = path
         value["devices"] = sharedWith.map { ["deviceID": $0] }
         try await send("/rest/config/folders", method: "POST", json: value)
+    }
+
+    func folderDefaultType() async throws -> String {
+        let value = try await json("/rest/config/defaults/folder") as? [String: Any] ?? [:]
+        return value["type"] as? String ?? "sendreceive"
     }
 
     func updateFolderPath(_ folderID: String, path: String) async throws {
@@ -161,6 +433,10 @@ final class SyncthingAPI {
         try await send("/rest/db/scan", query: [URLQueryItem(name: "folder", value: folderID)], method: "POST")
     }
 
+    func scanAll() async throws {
+        try await send("/rest/db/scan", method: "POST")
+    }
+
     func ignores(_ folderID: String) async throws -> String {
         let data = try await request("/rest/db/ignores", query: [URLQueryItem(name: "folder", value: folderID)])
         if let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -178,11 +454,22 @@ final class SyncthingAPI {
     func pendingDevices() async throws -> [PendingDevice] {
         let value = try await json("/rest/cluster/pending/devices") as? [String: [String: Any]] ?? [:]
         return value.map { key, info in
-            PendingDevice(id: key, name: info["name"] as? String ?? info["deviceName"] as? String ?? key)
+            PendingDevice(id: key, name: info["name"] as? String ?? info["deviceName"] as? String ?? key, address: info["address"] as? String ?? "")
         }.sorted {
             let order = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
+    }
+
+    func dismissPendingDevice(_ deviceID: String) async throws {
+        try await send("/rest/cluster/pending/devices", query: [URLQueryItem(name: "device", value: deviceID)], method: "DELETE")
+    }
+
+    func dismissPendingFolder(folderID: String, deviceID: String) async throws {
+        try await send("/rest/cluster/pending/folders", query: [
+            URLQueryItem(name: "folder", value: folderID),
+            URLQueryItem(name: "device", value: deviceID)
+        ], method: "DELETE")
     }
 
     func pendingFolders() async throws -> [PendingFolder] {
@@ -205,96 +492,123 @@ final class SyncthingAPI {
         }
     }
 
-    private func topLevelObjectKeys(in data: Data) throws -> [String] {
-        let bytes = Array(data)
-        var index = 0
-
-        func skipWhitespace() {
-            while index < bytes.count && [0x20, 0x09, 0x0A, 0x0D].contains(bytes[index]) {
-                index += 1
-            }
+    func events(since: Int, limit: Int? = nil, timeout: Int = 20) async throws -> [SyncthingEvent] {
+        var query = [
+            URLQueryItem(name: "since", value: String(since)),
+            URLQueryItem(name: "timeout", value: String(timeout)),
+            URLQueryItem(name: "events", value: "StateChanged,FolderSummary,DeviceConnected,DeviceDisconnected,ConfigSaved,PendingDevicesChanged,PendingFoldersChanged")
+        ]
+        if let limit {
+            query.append(URLQueryItem(name: "limit", value: String(limit)))
         }
+        return try await decoded("/rest/events", query: query, longPoll: true)
+    }
 
-        func parseString() throws -> String {
-            guard index < bytes.count, bytes[index] == 0x22 else { throw APIError.invalidResponse }
-            let start = index
-            index += 1
-            var escaped = false
-            while index < bytes.count {
-                let byte = bytes[index]
-                index += 1
-                if escaped {
-                    escaped = false
-                } else if byte == 0x5C {
-                    escaped = true
-                } else if byte == 0x22 {
-                    return try JSONDecoder().decode(String.self, from: Data(bytes[start..<index]))
+    private func topLevelObjectKeys(in data: Data) throws -> [String] {
+        try data.withUnsafeBytes { buffer -> [String] in
+            let bytes = buffer.bindMemory(to: UInt8.self)
+            var index = 0
+
+            func skipWhitespace() {
+                while index < bytes.count {
+                    switch bytes[index] {
+                    case 0x20, 0x09, 0x0A, 0x0D:
+                        index += 1
+                    default:
+                        return
+                    }
                 }
             }
-            throw APIError.invalidResponse
-        }
 
-        func skipValue() throws {
-            skipWhitespace()
-            guard index < bytes.count else { throw APIError.invalidResponse }
-            if bytes[index] == 0x22 {
-                _ = try parseString()
-                return
-            }
-
-            var depth = 0
-            var insideString = false
-            var escaped = false
-            while index < bytes.count {
-                let byte = bytes[index]
-                if insideString {
+            func parseString() throws -> String {
+                guard index < bytes.count, bytes[index] == 0x22 else { throw APIError.invalidResponse }
+                let start = index + 1
+                index += 1
+                var escaped = false
+                var hasEscape = false
+                while index < bytes.count {
+                    let byte = bytes[index]
                     if escaped {
                         escaped = false
                     } else if byte == 0x5C {
                         escaped = true
+                        hasEscape = true
                     } else if byte == 0x22 {
-                        insideString = false
+                        if !hasEscape {
+                            let key = String(decoding: bytes[start..<index], as: UTF8.self)
+                            index += 1
+                            return key
+                        }
+                        index += 1
+                        return try JSONDecoder().decode(String.self, from: Data(bytes[(start - 1)..<index]))
                     }
-                } else if byte == 0x22 {
-                    insideString = true
-                } else if byte == 0x7B || byte == 0x5B {
-                    depth += 1
-                } else if byte == 0x7D || byte == 0x5D {
-                    if depth == 0 { return }
-                    depth -= 1
                     index += 1
-                    if depth == 0 { return }
-                    continue
-                } else if byte == 0x2C && depth == 0 {
+                }
+                throw APIError.invalidResponse
+            }
+
+            func skipValue() throws {
+                skipWhitespace()
+                guard index < bytes.count else { throw APIError.invalidResponse }
+                if bytes[index] == 0x22 {
+                    _ = try parseString()
                     return
                 }
-                index += 1
-            }
-        }
 
-        skipWhitespace()
-        guard index < bytes.count, bytes[index] == 0x7B else { throw APIError.invalidResponse }
-        index += 1
-        var keys: [String] = []
-        while true {
-            skipWhitespace()
-            guard index < bytes.count else { throw APIError.invalidResponse }
-            if bytes[index] == 0x7D {
-                return keys
+                var depth = 0
+                var insideString = false
+                var escaped = false
+                while index < bytes.count {
+                    let byte = bytes[index]
+                    if insideString {
+                        if escaped {
+                            escaped = false
+                        } else if byte == 0x5C {
+                            escaped = true
+                        } else if byte == 0x22 {
+                            insideString = false
+                        }
+                    } else if byte == 0x22 {
+                        insideString = true
+                    } else if byte == 0x7B || byte == 0x5B {
+                        depth += 1
+                    } else if byte == 0x7D || byte == 0x5D {
+                        if depth == 0 { return }
+                        depth -= 1
+                        index += 1
+                        if depth == 0 { return }
+                        continue
+                    } else if byte == 0x2C && depth == 0 {
+                        return
+                    }
+                    index += 1
+                }
             }
-            keys.append(try parseString())
+
             skipWhitespace()
-            guard index < bytes.count, bytes[index] == 0x3A else { throw APIError.invalidResponse }
+            guard index < bytes.count, bytes[index] == 0x7B else { throw APIError.invalidResponse }
             index += 1
-            try skipValue()
-            skipWhitespace()
-            guard index < bytes.count else { throw APIError.invalidResponse }
-            if bytes[index] == 0x2C {
+            var keys: [String] = []
+            while true {
+                skipWhitespace()
+                guard index < bytes.count else { throw APIError.invalidResponse }
+                if bytes[index] == 0x7D {
+                    return keys
+                }
+                keys.append(try parseString())
+                skipWhitespace()
+                guard index < bytes.count, bytes[index] == 0x3A else { throw APIError.invalidResponse }
                 index += 1
-            } else if bytes[index] == 0x7D {
-                return keys
-            } else {
-                throw APIError.invalidResponse
+                try skipValue()
+                skipWhitespace()
+                guard index < bytes.count else { throw APIError.invalidResponse }
+                if bytes[index] == 0x2C {
+                    index += 1
+                } else if bytes[index] == 0x7D {
+                    return keys
+                } else {
+                    throw APIError.invalidResponse
+                }
             }
         }
     }
@@ -309,12 +623,13 @@ final class SyncthingAPI {
         return false
     }
 
-    func options() async throws -> [String: Any] {
-        try await json("/rest/config/options") as? [String: Any] ?? [:]
+    func options() async throws -> SyncthingOptions {
+        try await decoded("/rest/config/options")
     }
 
-    func saveOptions(_ options: [String: Any]) async throws {
-        try await send("/rest/config/options", method: "PUT", json: options)
+    func saveOptions(_ patch: SyncthingOptionsPatch) async throws {
+        let body = try JSONEncoder().encode(patch)
+        _ = try await request("/rest/config/options", method: "PATCH", body: body)
     }
 
     func logs() async throws -> String {
@@ -322,8 +637,8 @@ final class SyncthingAPI {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private func decoded<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
-        let data = try await request(path, query: query)
+    private func decoded<T: Decodable>(_ path: String, query: [URLQueryItem] = [], longPoll: Bool = false) async throws -> T {
+        let data = try await request(path, query: query, longPoll: longPoll)
         return try JSONDecoder().decode(T.self, from: data)
     }
 
@@ -338,11 +653,11 @@ final class SyncthingAPI {
         _ = try await request(path, query: query, method: method, body: body)
     }
 
-    private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil) async throws -> Data {
+    private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil, longPoll: Bool = false) async throws -> Data {
         var components = URLComponents()
         components.scheme = "http"
-        components.host = "127.0.0.1"
-        components.port = 8384
+        components.host = host
+        components.port = port
         components.percentEncodedPath = path
         components.queryItems = query.isEmpty ? nil : query
         components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
@@ -352,7 +667,7 @@ final class SyncthingAPI {
         request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         request.httpBody = body
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await (longPoll ? eventSession : session).data(for: request)
         guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse }
         guard (200..<300).contains(response.statusCode) else {
             throw APIError.server(String(decoding: data, as: UTF8.self))
@@ -361,16 +676,14 @@ final class SyncthingAPI {
     }
 
     private func folderConfigPath(_ id: String) throws -> String {
-        let pathComponentCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-        guard let encodedID = id.addingPercentEncoding(withAllowedCharacters: pathComponentCharacters) else {
+        guard let encodedID = id.addingPercentEncoding(withAllowedCharacters: Self.pathComponentCharacters) else {
             throw APIError.invalidURL
         }
         return "/rest/config/folders/\(encodedID)"
     }
 
     private func deviceConfigPath(_ id: String) throws -> String {
-        let pathComponentCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-        guard let encodedID = id.addingPercentEncoding(withAllowedCharacters: pathComponentCharacters) else {
+        guard let encodedID = id.addingPercentEncoding(withAllowedCharacters: Self.pathComponentCharacters) else {
             throw APIError.invalidURL
         }
         return "/rest/config/devices/\(encodedID)"

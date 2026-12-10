@@ -1,47 +1,24 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-const MAX_RESPONSE: usize = 8 << 20;
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn nested(base: PathBuf, parts: &[&str]) -> PathBuf {
-    parts.iter().fold(base, |path, part| path.join(part))
-}
-
-pub fn syncthing_binary_candidates() -> Vec<PathBuf> {
+pub fn syncthing_binary_candidates() -> Vec<String> {
     #[cfg(target_os = "macos")]
-    {
-        let mut apps = vec![PathBuf::from("/Applications")];
-        apps.extend(env_dir("HOME").map(|home| home.join("Applications")));
-        let mut out = vec![PathBuf::from("syncthing")];
-        for dir in apps {
-            let bundle = nested(dir, &["Syncthing.app", "Contents", "Resources"]);
-            out.push(nested(bundle, &["syncthing", "syncthing"]));
-        }
-        out.push("/opt/homebrew/bin/syncthing".into());
-        out.push("/usr/local/bin/syncthing".into());
-        return out;
-    }
+    return vec![
+        "syncthing".into(),
+        "/Applications/Syncthing.app/Contents/Resources/syncthing".into(),
+        "/opt/homebrew/bin/syncthing".into(),
+        "/usr/local/bin/syncthing".into(),
+    ];
     #[cfg(target_os = "windows")]
-    {
-        let mut out = vec![PathBuf::from("syncthing.exe")];
-        if let Some(local) = env_dir("LOCALAPPDATA") {
-            out.push(nested(local, &["Programs", "Syncthing", "syncthing.exe"]));
-        }
-        if let Some(programs) = env_dir("ProgramFiles") {
-            out.push(nested(programs, &["Syncthing", "syncthing.exe"]));
-        }
-        return out;
-    }
+    return vec![
+        "syncthing.exe".into(),
+        "C:\\Program Files\\Syncthing\\syncthing.exe".into(),
+    ];
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     vec![
         "syncthing".into(),
@@ -70,48 +47,63 @@ fn looks_executable(path: &Path) -> bool {
     }
 }
 
-fn find_binaries(candidates: &[PathBuf]) -> Vec<PathBuf> {
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let path_dirs: Vec<PathBuf> = std::env::split_paths(&path_var)
-        .filter(|d| d.is_absolute())
-        .collect();
-    let mut found = Vec::new();
+fn find_binary_uncached(candidates: &[String]) -> Result<String, String> {
+    let mut tried = Vec::new();
     for candidate in candidates {
-        let probes = if candidate.is_absolute() {
-            vec![candidate.clone()]
+        if candidate.contains('/') || candidate.contains('\\') {
+            if looks_executable(Path::new(candidate)) {
+                return Ok(candidate.clone());
+            }
         } else {
-            path_dirs.iter().map(|d| d.join(candidate)).collect()
-        };
-        for probe in probes {
-            if looks_executable(&probe) && !found.contains(&probe) {
-                found.push(probe);
+            let path_var = std::env::var("PATH").unwrap_or_default();
+            for dir in path_var.split(if cfg!(windows) { ';' } else { ':' }) {
+                let probe = Path::new(dir).join(candidate);
+                if looks_executable(&probe) {
+                    return Ok(probe.to_string_lossy().into_owned());
+                }
+            }
+        }
+        tried.push(candidate.clone());
+    }
+    Err(format!("no executable found (tried {})", tried.join(", ")))
+}
+
+pub fn find_binary(candidates: &[String]) -> Result<String, String> {
+    static CACHE: OnceLock<Mutex<HashMap<(Vec<String>, String), String>>> = OnceLock::new();
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let key = (candidates.to_vec(), path_var);
+    {
+        let guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some(hit) = guard.get(&key) {
+            if looks_executable(Path::new(hit)) {
+                return Ok(hit.clone());
             }
         }
     }
-    found
+    let found = find_binary_uncached(candidates)?;
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    guard.insert(key, found.clone());
+    Ok(found)
 }
 
-pub fn find_binary(candidates: &[PathBuf]) -> Result<PathBuf, String> {
-    match find_binaries(candidates).into_iter().next() {
-        Some(found) => Ok(found),
-        None => Err(format!("no executable found (tried {:?})", candidates)),
-    }
+const CONFIG_ENV_KEYS: [&str; 6] = ["STCONFDIR", "STHOMEDIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "ROOSYNC_ENGINE", "HOME"];
+
+fn config_env_snapshot() -> Vec<Option<String>> {
+    CONFIG_ENV_KEYS.iter().map(|k| std::env::var(k).ok()).collect()
 }
 
-fn syncthing_config_path(binary: &Path) -> Result<PathBuf, String> {
-    let query = |arg: &str| {
-        Command::new(binary)
-            .arg(arg)
-            .output()
-            .map_err(|e| format!("could not query Syncthing paths: {}", e))
-    };
-    let mut output = query("paths")?;
-    if !output.status.success() {
-        output = query("--paths")?;
+fn syncthing_config_path_uncached() -> Result<String, String> {
+    let mut candidates = syncthing_binary_candidates();
+    if let Ok(engine) = crate::engine::engine_binary() {
+        candidates.insert(0, engine);
     }
-    if !output.status.success() {
-        return Err("could not query Syncthing paths: the `syncthing paths` command failed".into());
-    }
+    let binary = find_binary(&candidates).map_err(|e| {
+        format!("Syncthing is not installed or not on PATH: {}\nInstall it from https://syncthing.net/downloads/ first", e)
+    })?;
+    let output = Command::new(&binary)
+        .arg("paths")
+        .output()
+        .map_err(|e| format!("could not query Syncthing paths: {}", e))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
@@ -119,94 +111,142 @@ fn syncthing_config_path(binary: &Path) -> Result<PathBuf, String> {
         if !trimmed.starts_with("Configuration file") {
             continue;
         }
-        let rest = trimmed
-            .trim_start_matches("Configuration file")
-            .trim()
-            .trim_start_matches(':')
-            .trim();
+        let rest = trimmed.trim_start_matches("Configuration file").trim().trim_start_matches(':').trim();
         if !rest.is_empty() {
-            return Ok(crate::runtime::profile_path(PathBuf::from(rest)));
+            return Ok(rest.to_string());
         }
         for candidate in lines.iter().skip(i + 1) {
             let candidate = candidate.trim();
             if !candidate.is_empty() {
-                return Ok(crate::runtime::profile_path(PathBuf::from(candidate)));
+                return Ok(candidate.to_string());
             }
         }
     }
     Err("could not find the configuration file path in `syncthing paths` output".into())
 }
 
+static CONFIG_PATH_CACHE: OnceLock<Mutex<Option<(Vec<Option<String>>, String)>>> = OnceLock::new();
+
+pub fn syncthing_config_path() -> Result<String, String> {
+    let env = config_env_snapshot();
+    {
+        let guard = CONFIG_PATH_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if let Some((cached_env, path)) = &*guard {
+            if *cached_env == env {
+                return Ok(path.clone());
+            }
+        }
+    }
+    let path = syncthing_config_path_uncached()?;
+    let mut guard = CONFIG_PATH_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    *guard = Some((env, path.clone()));
+    Ok(path)
+}
+
+#[derive(Debug, Clone)]
 pub struct GuiConfig {
-    pub unix: bool,
     pub address: String,
     pub api_key: String,
+    pub tls: bool,
     pub config_dir: PathBuf,
 }
 
-#[derive(serde::Deserialize)]
-struct XmlConfiguration {
-    gui: XmlGui,
-}
-
-#[derive(serde::Deserialize)]
-struct XmlGui {
-    #[serde(default)]
-    address: String,
-    #[serde(default)]
-    apikey: String,
-}
-
-fn effective_gui(xml: &XmlGui, gui_override: Option<&str>) -> Result<(bool, String), String> {
-    let Some(raw) = gui_override else {
-        return Ok((xml.address.starts_with('/'), xml.address.clone()));
-    };
-    let invalid = "the Syncthing GUI override is not a bare host and port or an http, https, unix or unixs address";
-    if let Some((scheme, rest)) = raw.split_once("://") {
-        match scheme {
-            "unix" | "unixs" => {
-                if rest.contains('?') || rest.contains('#') {
-                    return Err(invalid.into());
-                }
-                return Ok((true, rest.to_string()));
+fn parse_gui_config(data: &str, path: &str) -> Result<GuiConfig, String> {
+    let mut address = String::new();
+    let mut api_key = String::new();
+    let mut tls = false;
+    if let Some(gui_start) = data.find("<gui") {
+        let gui_section = &data[gui_start..];
+        if let Some(attr_pos) = gui_section.find("tls=\"true\"") {
+            if attr_pos < gui_section.find('>').unwrap_or(usize::MAX) {
+                tls = true;
             }
-            "http" | "https" => {
-                let rest = rest.strip_suffix('/').unwrap_or(rest);
-                if rest.contains(['@', '/', '?', '#']) {
-                    return Err(invalid.into());
-                }
-                return Ok((false, rest.to_string()));
+        }
+        if let Some(addr_start) = gui_section.find("<address>") {
+            if let Some(addr_end) = gui_section[addr_start..].find("</address>") {
+                address = gui_section[addr_start + 9..addr_start + addr_end].to_string();
             }
-            _ => return Err(invalid.into()),
+        }
+        if let Some(key_start) = gui_section.find("<apikey>") {
+            if let Some(key_end) = gui_section[key_start..].find("</apikey>") {
+                api_key = gui_section[key_start + 8..key_start + key_end].to_string();
+            }
         }
     }
-    if raw.contains(['@', '/', '?', '#']) {
-        return Err(invalid.into());
+    if address.is_empty() || api_key.is_empty() {
+        return Err("the Syncthing configuration has no GUI address or API key yet; open Syncthing once to finish its setup".into());
     }
-    Ok((false, raw.to_string()))
-}
-
-pub fn load_gui_config(path: &Path, gui_override: Option<&str>) -> Result<GuiConfig, String> {
-    let data = std::fs::read_to_string(path)
-        .map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
-    let parsed: XmlConfiguration = quick_xml::de::from_str(&data)
-        .map_err(|e| format!("could not parse the Syncthing configuration: {}", e))?;
-    let (unix, address) = effective_gui(&parsed.gui, gui_override)?;
-    if address.is_empty() || parsed.gui.apikey.is_empty() {
-        return Err(
-            "the Syncthing configuration has no GUI address or API key yet; open Syncthing once to finish its setup".into(),
-        );
-    }
-    if parsed.gui.apikey.bytes().any(|b| b == b'\r' || b == b'\n') {
-        return Err("the Syncthing configuration is not valid".into());
-    }
-    let config_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let config_dir = Path::new(path).parent().unwrap_or(Path::new("/")).to_path_buf();
     Ok(GuiConfig {
-        unix,
         address,
-        api_key: parsed.gui.apikey,
+        api_key,
+        tls,
         config_dir,
     })
+}
+
+static GUI_CONFIG_CACHE: OnceLock<Mutex<HashMap<String, (Option<std::time::SystemTime>, u64, GuiConfig)>>> = OnceLock::new();
+
+pub fn load_gui_config(path: &str) -> Result<GuiConfig, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    {
+        let guard = GUI_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some((cached_mtime, cached_len, config)) = guard.get(path) {
+            if *cached_mtime == mtime && *cached_len == len {
+                return Ok(config.clone());
+            }
+        }
+    }
+    let data = std::fs::read_to_string(path).map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
+    let config = parse_gui_config(&data, path)?;
+    let mut guard = GUI_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    guard.insert(path.to_string(), (mtime, len, config.clone()));
+    Ok(config)
+}
+
+static CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, Option<std::time::SystemTime>, u64, String, String, bool), Arc<RestClient>>>> = OnceLock::new();
+
+pub fn invalidate_config_cache() {
+    if let Some(lock) = CONFIG_PATH_CACHE.get() {
+        *lock.lock().unwrap() = None;
+    }
+    if let Some(lock) = GUI_CONFIG_CACHE.get() {
+        lock.lock().unwrap().clear();
+    }
+    if let Some(lock) = CLIENT_CACHE.get() {
+        lock.lock().unwrap().clear();
+    }
+}
+
+pub fn open_cached_syncthing() -> Result<Arc<RestClient>, String> {
+    let path = syncthing_config_path()?;
+    let config = load_gui_config(&path)?;
+    let meta = std::fs::metadata(&path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.map(|m| m.len()).unwrap_or(0);
+    let key = (path.clone(), mtime, len, config.address.clone(), config.api_key.clone(), config.tls);
+    {
+        let guard = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+    let client = Arc::new(new_rest_client(&config)?);
+    let mut guard = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    guard.insert(key, client.clone());
+    Ok(client)
+}
+
+fn build_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 pub struct RestClient {
@@ -214,173 +254,204 @@ pub struct RestClient {
     pub api_key: String,
     pub config_dir: PathBuf,
     pub unix_socket: Option<String>,
+    agent: ureq::Agent,
+    long_poll_agent: ureq::Agent,
+    tls_cache: Mutex<Option<(Option<std::time::SystemTime>, u64, Arc<rustls::ClientConfig>)>>,
 }
 
 pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
-    if config.unix {
-        let socket = config.address.as_str();
+    let agent = build_agent(10);
+    let long_poll_agent = build_agent(35);
+    if config.address.starts_with('/') || config.address.starts_with("unix://") {
+        let socket = config.address.trim_start_matches("unix://");
         if !Path::new(socket).is_absolute() {
-            return Err(format!(
-                "the Syncthing GUI socket {:?} is not an absolute path",
-                socket
-            ));
+            return Err(format!("the Syncthing GUI socket {:?} is not an absolute path", socket));
         }
+        let scheme = if config.tls { "https" } else { "http" };
         return Ok(RestClient {
-            base: "localhost".to_string(),
+            base: format!("{}://localhost", scheme),
             api_key: config.api_key.clone(),
             config_dir: config.config_dir.clone(),
             unix_socket: Some(socket.to_string()),
+            agent,
+            long_poll_agent,
+            tls_cache: Mutex::new(None),
         });
     }
-    let (host_raw, port_text) = match config.address.rsplit_once(':') {
+    let (host_raw, port) = match config.address.rsplit_once(':') {
         Some((h, p)) => (h, p),
-        None => {
-            return Err(format!(
-                "the Syncthing GUI address {:?} is not a host and port",
-                config.address
-            ))
-        }
+        None => return Err(format!("the Syncthing GUI address {:?} is not a host and port", config.address)),
     };
-    let port: u16 = port_text
-        .parse()
-        .ok()
-        .filter(|p: &u16| *p != 0)
-        .ok_or("the Syncthing GUI needs a numeric TCP port between 1 and 65535")?;
     let mut host = host_raw.trim_matches(['[', ']']).to_string();
     if host.is_empty() || host == "0.0.0.0" {
         host = "127.0.0.1".into();
     } else if host == "::" {
         host = "::1".into();
-    } else if host.eq_ignore_ascii_case("localhost") {
-        host = "127.0.0.1".into();
     }
-    let ip: std::net::IpAddr = host.parse().map_err(|_| {
-        format!(
-            "the Syncthing GUI listens on {:?}, not a numeric loopback or wildcard address; roosync only manages a loopback GUI for safety",
-            config.address
-        )
-    })?;
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| format!("the Syncthing GUI listens on {:?}, not a numeric loopback or wildcard address; roosync only manages a loopback GUI for safety", config.address))?;
     if !ip.is_loopback() {
-        return Err(format!(
-            "the Syncthing GUI listens on {:?}, not a numeric loopback or wildcard address; roosync only manages a loopback GUI for safety",
-            config.address
-        ));
+        return Err(format!("the Syncthing GUI listens on {:?}, not a numeric loopback or wildcard address; roosync only manages a loopback GUI for safety", config.address));
     }
-    let hostport = std::net::SocketAddr::new(ip, port);
+    let scheme = if config.tls { "https" } else { "http" };
+    let hostport = if ip.is_ipv6() {
+        format!("[{}]:{}", ip, port)
+    } else {
+        format!("{}:{}", ip, port)
+    };
     Ok(RestClient {
-        base: hostport.to_string(),
+        base: format!("{}://{}", scheme, hostport),
         api_key: config.api_key.clone(),
         config_dir: config.config_dir.clone(),
         unix_socket: None,
+        agent,
+        long_poll_agent,
+        tls_cache: Mutex::new(None),
     })
 }
 
-impl RestClient {
-    pub fn get(&self, path: &str) -> Result<Vec<u8>, String> {
-        if let Some(socket) = &self.unix_socket {
-            return self.get_unix(socket, path);
-        }
-        self.get_tls(path)
-    }
+pub struct RestStatusError {
+    pub status_code: u16,
+    pub status: String,
+    pub body: String,
+}
 
-    #[cfg(unix)]
-    fn get_unix(&self, socket: &str, path: &str) -> Result<Vec<u8>, String> {
-        use std::os::unix::net::UnixStream;
-        let stream = UnixStream::connect(socket)
-            .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
-        self.exchange_tls(stream, path)
-    }
-
-    #[cfg(not(unix))]
-    fn get_unix(&self, _socket: &str, _path: &str) -> Result<Vec<u8>, String> {
-        Err("unix sockets are not supported on this platform".into())
-    }
-
-    fn get_tls(&self, path: &str) -> Result<Vec<u8>, String> {
-        let hostport = self.base.as_str();
-        let address: std::net::SocketAddr = hostport
-            .parse()
-            .map_err(|_| "the Syncthing GUI address is not numeric".to_string())?;
-        let stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10))
-            .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("could not configure the Syncthing GUI connection: {}", e))?;
-        self.exchange_tls(stream, path)
-    }
-
-    fn exchange_tls<S: std::io::Read + std::io::Write>(
-        &self,
-        mut stream: S,
-        path: &str,
-    ) -> Result<Vec<u8>, String> {
-        use std::io::Write;
-        let leaf = match pinned_leaf_der(&self.config_dir)? {
-            Some(leaf) => leaf,
-            None => {
-                return Err(
-                    "the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into(),
-                )
-            }
-        };
-        let provider = rustls::crypto::ring::default_provider();
-        let verifier = PinnedLeafVerifier {
-            leaf,
-            algorithms: provider.signature_verification_algorithms,
-        };
-        let config = rustls::ClientConfig::builder_with_provider(provider.into())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
-            .with_no_client_auth();
-        let server_name = match rustls::pki_types::ServerName::try_from("localhost") {
-            Ok(n) => n.to_owned(),
-            Err(_) => return Err("invalid server name".into()),
-        };
-        let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
-            .map_err(|e| format!("TLS setup failed: {}", e))?;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut stream)
-                .map_err(|e| format!("the Syncthing GUI TLS handshake failed: {}", e))?;
-        }
-        let mut tls = rustls::StreamOwned::new(conn, stream);
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: close\r\n\r\n",
-            path, self.api_key
-        );
-        tls.write_all(request.as_bytes())
-            .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 16384];
-        loop {
-            match tls.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.len() > MAX_RESPONSE {
-                        return Err("the Syncthing GUI response is unreasonably large".into());
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => {
-                    return Err(format!("could not read the Syncthing GUI response: {}", e));
-                }
-            }
-        }
-        parse_raw_http(&raw)
+impl std::fmt::Display for RestStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the Syncthing GUI answered {}: {}", self.status, self.body)
     }
 }
 
+pub enum RestOutcome {
+    Ok(Vec<u8>),
+    Status(RestStatusError),
+    Failed(String),
+}
+
+impl RestClient {
+    pub fn do_request(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        match self.do_full(method, path, body) {
+            RestOutcome::Ok(data) => Ok(data),
+            RestOutcome::Status(err) => Err(err.to_string()),
+            RestOutcome::Failed(err) => Err(err),
+        }
+    }
+
+    pub fn do_request_timeout(&self, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> Result<Vec<u8>, String> {
+        match self.do_full_timeout(method, path, body, timeout) {
+            RestOutcome::Ok(data) => Ok(data),
+            RestOutcome::Status(err) => Err(err.to_string()),
+            RestOutcome::Failed(err) => Err(err),
+        }
+    }
+
+    pub fn do_full(&self, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
+        self.do_full_timeout(method, path, body, Duration::from_secs(10))
+    }
+
+    fn do_full_timeout(&self, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> RestOutcome {
+        if let Some(socket) = &self.unix_socket {
+            return self.do_unix(socket, method, path, body, timeout);
+        }
+        if self.base.starts_with("https://") {
+            if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
+                eprintln!("routing through pinned tls: {}", self.base);
+            }
+            return self.do_tls(method, path, body, timeout);
+        }
+        if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
+            eprintln!("routing plain: {}", self.base);
+        }
+        let url = format!("{}{}", self.base, path);
+        let agent = if timeout > Duration::from_secs(10) { &self.long_poll_agent } else { &self.agent };
+        let result = match (method, body) {
+            ("GET", None) => agent.get(&url).header("X-API-Key", &self.api_key).call(),
+            ("DELETE", None) => agent.delete(&url).header("X-API-Key", &self.api_key).call(),
+            ("POST", data) => {
+                let bytes: &[u8] = data.unwrap_or(b"");
+                agent
+                    .post(&url)
+                    .header("X-API-Key", &self.api_key)
+                    .header("Content-Type", "application/json")
+                    .send(bytes)
+            }
+            (_, data) => {
+                let bytes: &[u8] = data.unwrap_or(b"");
+                agent
+                    .patch(&url)
+                    .header("X-API-Key", &self.api_key)
+                    .header("Content-Type", "application/json")
+                    .send(bytes)
+            }
+        };
+        match result {
+            Ok(mut response) => {
+                let code = response.status().as_u16();
+                let mut data = Vec::new();
+                match response.body_mut().as_reader().take(8 << 20).read_to_end(&mut data) {
+                    Ok(_) => {
+                        if (200..300).contains(&code) {
+                            RestOutcome::Ok(data)
+                        } else {
+                            RestOutcome::Status(RestStatusError {
+                                status_code: code,
+                                status: code.to_string(),
+                                body: String::from_utf8_lossy(&data).trim().to_string(),
+                            })
+                        }
+                    }
+                    Err(e) => RestOutcome::Failed(format!("could not read the Syncthing GUI response: {}", e)),
+                }
+            }
+            Err(e) => RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn do_unix(&self, socket: &str, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> RestOutcome {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let stream = UnixStream::connect(socket);
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        if self.base.starts_with("https://") {
+            return self.exchange_tls(stream, method, path, body);
+        }
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: close\r\n",
+            method, path, self.api_key
+        );
+        if let Some(data) = body {
+            let _ = write!(request, "Content-Type: application/json\r\nContent-Length: {}\r\n", data.len());
+        }
+        request.push_str("\r\n");
+        if stream.write_all(request.as_bytes()).is_err() {
+            return RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into());
+        }
+        if let Some(data) = body {
+            if stream.write_all(data).is_err() {
+                return RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into());
+            }
+        }
+        let mut raw = Vec::new();
+        if stream.take(8 << 20).read_to_end(&mut raw).is_err() {
+            return RestOutcome::Failed("could not read the Syncthing GUI response".into());
+        }
+        parse_raw_http(&raw)
+    }
+
+    #[cfg(not(unix))]
+    fn do_unix(&self, _socket: &str, _method: &str, _path: &str, _body: Option<&[u8]>, _timeout: Duration) -> RestOutcome {
+        RestOutcome::Failed("unix sockets are not supported on this platform".into())
+    }
+}
+
+#[derive(Debug)]
 struct PinnedLeafVerifier {
     leaf: Vec<u8>,
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
@@ -395,6 +466,9 @@ impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
+            eprintln!("pinned-leaf-verify: presented {} bytes, pinned {} bytes, equal={}", end_entity.as_ref().len(), self.leaf.len(), end_entity.as_ref() == self.leaf.as_slice());
+        }
         if end_entity.as_ref() == self.leaf.as_slice() {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
@@ -427,234 +501,227 @@ impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
     }
 }
 
-impl std::fmt::Debug for PinnedLeafVerifier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PinnedLeafVerifier")
-    }
-}
-
 pub fn pinned_leaf_der(config_dir: &Path) -> Result<Option<Vec<u8>>, String> {
     let cert_path = config_dir.join("https-cert.pem");
     let data = match std::fs::read(&cert_path) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "could not read the Syncthing GUI certificate: {}",
-                e
-            ))
-        }
+        Err(e) => return Err(format!("could not read the Syncthing GUI certificate: {}", e)),
     };
     let mut cursor = std::io::Cursor::new(data);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cursor)
-        .filter_map(|c| c.ok())
-        .collect();
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cursor).filter_map(|c| c.ok()).collect();
     match certs.first() {
         Some(cert) => Ok(Some(cert.as_ref().to_vec())),
-        None => Err(format!(
-            "the Syncthing GUI certificate {} is not valid PEM",
-            cert_path.display()
-        )),
+        None => Err(format!("the Syncthing GUI certificate {} is not valid PEM", cert_path.display())),
     }
 }
 
-fn parse_raw_http(raw: &[u8]) -> Result<Vec<u8>, String> {
+impl RestClient {
+    fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        let cert_path = self.config_dir.join("https-cert.pem");
+        let meta = std::fs::metadata(&cert_path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.map(|m| m.len()).unwrap_or(0);
+        {
+            let guard = self.tls_cache.lock().unwrap();
+            if let Some((cached_mtime, cached_len, config)) = &*guard {
+                if *cached_mtime == mtime && *cached_len == len && mtime.is_some() {
+                    return Ok(config.clone());
+                }
+            }
+        }
+        let leaf = match pinned_leaf_der(&self.config_dir)? {
+            Some(leaf) => leaf,
+            None => return Err("the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into()),
+        };
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = PinnedLeafVerifier { leaf, algorithms: provider.signature_verification_algorithms };
+        let config = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        let shared = Arc::new(config);
+        let mut guard = self.tls_cache.lock().unwrap();
+        *guard = Some((mtime, len, shared.clone()));
+        Ok(shared)
+    }
+
+    fn do_tls(&self, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> RestOutcome {
+        let hostport = self.base.trim_start_matches("https://").to_string();
+        let stream = std::net::TcpStream::connect(&hostport);
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        self.exchange_tls(stream, method, path, body)
+    }
+
+    fn exchange_tls<S: std::io::Read + std::io::Write>(&self, mut stream: S, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
+        use std::io::Write;
+        let config = match self.tls_config() {
+            Ok(c) => c,
+            Err(e) => return RestOutcome::Failed(e),
+        };
+        let server_name = match rustls::pki_types::ServerName::try_from("localhost") {
+            Ok(n) => n.to_owned(),
+            Err(_) => return RestOutcome::Failed("invalid server name".into()),
+        };
+        let conn = rustls::ClientConnection::new(config, server_name);
+        let mut conn = match conn {
+            Ok(c) => c,
+            Err(e) => return RestOutcome::Failed(format!("TLS setup failed: {}", e)),
+        };
+        while conn.is_handshaking() {
+            match conn.complete_io(&mut stream) {
+                Ok(_) => {}
+                Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI TLS handshake failed: {}", e)),
+            }
+        }
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: close\r\n",
+            method, path, self.api_key
+        );
+        if let Some(data) = body {
+            let _ = write!(request, "Content-Type: application/json\r\nContent-Length: {}\r\n", data.len());
+        }
+        request.push_str("\r\n");
+        if tls.write_all(request.as_bytes()).is_err() {
+            return RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into());
+        }
+        if let Some(data) = body {
+            if tls.write_all(data).is_err() {
+                return RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into());
+            }
+        }
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > 8 << 20 {
+                        return RestOutcome::Failed("the Syncthing GUI response is unreasonably large".into());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    if raw.is_empty() {
+                        return RestOutcome::Failed(format!("could not read the Syncthing GUI response: {}", e));
+                    }
+                    break;
+                }
+            }
+        }
+        parse_raw_http(&raw)
+    }
+}
+
+fn parse_raw_http(raw: &[u8]) -> RestOutcome {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("the Syncthing GUI response is not a complete HTTP message")?;
-    let head = std::str::from_utf8(&raw[..split])
-        .map_err(|_| "the Syncthing GUI response headers are not valid text")?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    if !status_line.starts_with("HTTP/") {
-        return Err("the Syncthing GUI response is not a complete HTTP message".into());
-    }
-    let status_code = status_line
+        .map(|pos| pos + 4);
+    let (head_bytes, body) = match split {
+        Some(at) => (&raw[..at - 4], &raw[at..]),
+        None => (raw, &[][..]),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
+    let status_code = head
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or("the Syncthing GUI response has no valid status code")?;
-    let mut chunked = false;
-    let mut content_length: Option<usize> = None;
-    for line in lines {
-        let (name, value) = match line.split_once(':') {
-            Some(pair) => pair,
-            None => continue,
-        };
-        if name.trim().eq_ignore_ascii_case("transfer-encoding")
-            && value.trim().eq_ignore_ascii_case("chunked")
-        {
-            chunked = true;
-        }
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            let parsed: usize = value
-                .trim()
-                .parse()
-                .map_err(|_| "the Syncthing GUI response has an invalid content length")?;
-            if let Some(existing) = content_length {
-                if existing != parsed {
-                    return Err("the Syncthing GUI response has conflicting content lengths".into());
-                }
-            }
-            content_length = Some(parsed);
-        }
-    }
-    let body_raw = &raw[split + 4..];
-    let body = if chunked {
-        decode_chunked(body_raw)?
-    } else if let Some(expected) = content_length {
-        if body_raw.len() != expected {
-            return Err("the Syncthing GUI response body is incomplete".into());
-        }
-        body_raw.to_vec()
-    } else {
-        return Err("the Syncthing GUI response is not explicitly framed".into());
-    };
+        .unwrap_or(0);
+    let status = head.lines().next().unwrap_or("").to_string();
+    let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
+    let body = if chunked { decode_chunked(body) } else { body.to_vec() };
     if !(200..300).contains(&status_code) {
-        return Err(format!("the Syncthing GUI answered status {}", status_code));
+        return RestOutcome::Status(RestStatusError {
+            status_code,
+            status: status.trim_start_matches("HTTP/1.1 ").trim_start_matches("HTTP/1.0 ").to_string(),
+            body: String::from_utf8_lossy(&body).trim().to_string(),
+        });
     }
-    Ok(body)
+    RestOutcome::Ok(body)
 }
 
-fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
+    let mut pos = 0;
     loop {
-        let rest = raw
-            .get(pos..)
-            .ok_or("the Syncthing GUI response has truncated chunk framing")?;
-        let line_end = rest
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or("the Syncthing GUI response has truncated chunk framing")?;
-        let size_text = std::str::from_utf8(&rest[..line_end])
-            .map_err(|_| "the Syncthing GUI response has a malformed chunk size")?;
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "the Syncthing GUI response has a malformed chunk size")?;
-        pos += line_end + 2;
-        let rest = raw
-            .get(pos..)
-            .ok_or("the Syncthing GUI response has truncated chunk framing")?;
-        if size == 0 {
-            let mut cursor = rest;
-            loop {
-                let end = cursor
-                    .windows(2)
-                    .position(|w| w == b"\r\n")
-                    .ok_or("the Syncthing GUI response has a truncated chunk terminator")?;
-                if end == 0 {
-                    return Ok(out);
-                }
-                cursor = cursor
-                    .get(end + 2..)
-                    .ok_or("the Syncthing GUI response has a truncated chunk terminator")?;
-            }
+        let mut end = pos;
+        while end + 1 < raw.len() && !(raw[end] == b'\r' && raw[end + 1] == b'\n') {
+            end += 1;
         }
-        let chunk = rest
-            .get(..size)
-            .ok_or("the Syncthing GUI response has a truncated chunk")?;
-        let terminator = rest
-            .get(size..)
-            .and_then(|s| s.strip_prefix(b"\r\n"))
-            .ok_or("the Syncthing GUI response has malformed chunk framing")?;
-        out.extend_from_slice(chunk);
-        let _ = terminator;
+        if end + 1 >= raw.len() {
+            break;
+        }
+        let size_text = String::from_utf8_lossy(&raw[pos..end]);
+        let size = usize::from_str_radix(size_text.trim(), 16).unwrap_or(0);
+        pos = end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
         pos += size + 2;
     }
+    out
 }
 
-fn all_users_service(path: PathBuf, eligible: bool) -> Result<PathBuf, String> {
-    #[cfg(target_os = "windows")]
-    if let Some(service) = env_dir("ProgramData")
-        .map(|d| d.join("Syncthing").join("config.xml"))
-        .filter(|p| eligible && std::fs::File::open(p).is_ok())
-    {
-        if path.is_file() {
-            return Err(format!(
-                "both your Syncthing profile {} and the all-users service profile {} exist and neither is running as you; set STHOMEDIR to the folder of the one to use",
-                path.display(),
-                service.display()
-            ));
-        }
-        return Ok(service);
+pub fn rest_status_of(err: &str) -> Option<u16> {
+    if err.contains("404") {
+        return Some(404);
     }
-    let _ = eligible;
-    Ok(path)
+    None
+}
+
+pub fn require_roosync(client: &RestClient) -> Result<(), String> {
+    match client.do_full("GET", "/rest/roosync/v1/folders", None) {
+        RestOutcome::Ok(_) => Ok(()),
+        RestOutcome::Status(err) if err.status_code == 404 => Err("this Syncthing daemon does not carry the RooSync profile extension; pairing and folder sharing need the RooSync desktop engine running the existing profile, not a stock syncthing".into()),
+        RestOutcome::Status(err) => Err(err.to_string()),
+        RestOutcome::Failed(err) => Err(err),
+    }
 }
 
 pub fn open_local_syncthing() -> Result<RestClient, String> {
-    use crate::runtime::Instance;
-    let candidates = syncthing_binary_candidates();
-    let binaries = find_binaries(&candidates);
-    if binaries.is_empty() {
-        return Err(format!(
-            "Syncthing is not installed or not on PATH: no executable found (tried {:?})\nInstall it from https://syncthing.net/downloads/ first",
-            candidates
-        ));
+    let path = syncthing_config_path()?;
+    let config = load_gui_config(&path)?;
+    new_rest_client(&config)
+}
+
+pub fn load_local_gui_config() -> Result<GuiConfig, String> {
+    let path = syncthing_config_path()?;
+    load_gui_config(&path)
+}
+
+fn ping_engine(client: &RestClient) -> bool {
+    match client.do_full("GET", "/rest/roosync/v1/ping", None) {
+        RestOutcome::Ok(_) => return true,
+        RestOutcome::Status(err) if err.status_code == 404 => {}
+        RestOutcome::Status(_) => return false,
+        RestOutcome::Failed(_) => return false,
     }
-    let (binary, running) = crate::runtime::select(&binaries)?;
-    let explicit = ["STHOMEDIR", "STCONFDIR"]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
-    let custom = match running.as_slice() {
-        [only] if !explicit => only.config.clone(),
-        _ => None,
+    matches!(client.do_full("GET", "/rest/system/ping", None), RestOutcome::Ok(_))
+}
+
+pub fn rest_alive(config: &GuiConfig) -> bool {
+    let client = match new_rest_client(config) {
+        Ok(c) => c,
+        Err(_) => return false,
     };
-    let (path, matching): (PathBuf, Vec<&Instance>) = match custom {
-        Some(path) => (path, running.iter().collect()),
-        None => {
-            let eligible = !explicit && running.is_empty();
-            let path = all_users_service(syncthing_config_path(&binary)?, eligible)?;
-            let plausible: Vec<&Instance> = running
-                .iter()
-                .filter(|i| i.config.as_ref().map_or(true, |c| *c == path))
-                .collect();
-            let exact: Vec<&Instance> = plausible
-                .iter()
-                .copied()
-                .filter(|i| i.config.is_some())
-                .collect();
-            let matching = if exact.is_empty() { plausible } else { exact };
-            (path, matching)
-        }
-    };
-    if matching.len() > 1 {
-        return Err(
-            "several running Syncthing instances use this profile with different GUI addresses; stop the extra one first".into(),
-        );
-    }
-    let flag = matching.first().and_then(|i| i.gui_address.clone());
-    let caller = std::env::var("STGUIADDRESS").ok();
-    let gui_override = flag.or(caller).filter(|g| !g.is_empty());
-    let client = new_rest_client(&load_gui_config(&path, gui_override.as_deref())?)?;
-    if matching.is_empty() && !running.is_empty() {
-        return Err(format!(
-            "Syncthing is running with a different profile than {}; set STHOMEDIR to the folder of the running profile",
-            path.display()
-        ));
-    }
-    if matching.iter().any(|i| i.config.is_none()) {
-        let data = client.get("/rest/system/paths")?;
-        let paths: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-            format!(
-                "the Syncthing GUI returned an unexpected paths response: {}",
-                e
-            )
-        })?;
-        let actual = paths
-            .get("config")
-            .and_then(|v| v.as_str())
-            .filter(|c| !c.is_empty())
-            .ok_or("the Syncthing GUI did not report its configuration path")?;
-        if crate::runtime::profile_path(PathBuf::from(actual))
-            != crate::runtime::profile_path(path.clone())
-        {
-            return Err(format!(
-                "Syncthing is running with a different profile than {}; set STHOMEDIR to the folder of the running profile",
-                path.display()
-            ));
-        }
-    }
-    Ok(client)
+    ping_engine(&client)
+}
+
+pub fn rest_reachable_now(client: &RestClient) -> bool {
+    ping_engine(client)
 }

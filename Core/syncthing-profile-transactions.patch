@@ -1,0 +1,125 @@
+diff --git a/lib/api/api.go b/lib/api/api.go
+index 5fa3e43..1fa091a 100644
+--- a/lib/api/api.go
++++ b/lib/api/api.go
+@@ -328,6 +328,8 @@ func (s *service) Serve(ctx context.Context) error {
+ 	configBuilder.registerOptions("/rest/config/options")
+ 	configBuilder.registerLDAP("/rest/config/ldap")
+ 	configBuilder.registerGUI("/rest/config/gui")
++	configBuilder.registerRooSync()
++	s.registerRooSyncService(restMux)
+ 
+ 	// Deprecated config endpoints
+ 	configBuilder.registerConfigDeprecated("/rest/system/config") // POST instead of PUT
+diff --git a/lib/api/confighandler.go b/lib/api/confighandler.go
+index 2f6b1f3..b44297e 100644
+--- a/lib/api/confighandler.go
++++ b/lib/api/confighandler.go
+@@ -144,12 +144,44 @@ func (c *configMuxBuilder) registerFolder(path string) {
+ 	})
+ 
+ 	c.Handle(http.MethodPatch, path, func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+-		folder, ok := c.cfg.Folder(p.ByName("id"))
+-		if !ok {
+-			http.Error(w, "No folder with given ID", http.StatusNotFound)
++		body, readErr := io.ReadAll(r.Body)
++		r.Body.Close()
++		if readErr != nil {
++			http.Error(w, readErr.Error(), http.StatusBadRequest)
+ 			return
+ 		}
+-		c.adjustFolder(w, r, folder, false)
++		id := p.ByName("id")
++		var errMsg string
++		var status int
++		waiter, err := c.cfg.Modify(func(cfg *config.Configuration) {
++			folder, _, ok := cfg.Folder(id)
++			if !ok {
++				errMsg = "No folder with given ID"
++				status = http.StatusNotFound
++				return
++			}
++			updated := folder.Copy()
++			if err := json.Unmarshal(body, &updated); err != nil {
++				errMsg = err.Error()
++				status = http.StatusBadRequest
++				return
++			}
++			if updated.ID != id {
++				errMsg = "the request body must not retarget the folder ID"
++				status = http.StatusBadRequest
++				return
++			}
++			cfg.SetFolder(updated)
++		})
++		if errMsg != "" {
++			http.Error(w, errMsg, status)
++			return
++		}
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusInternalServerError)
++			return
++		}
++		c.finish(w, waiter)
+ 	})
+ 
+ 	c.Handle(http.MethodDelete, path, func(w http.ResponseWriter, _ *http.Request, p httprouter.Params) {
+@@ -188,9 +220,56 @@ func (c *configMuxBuilder) registerDevice(path string) {
+ 	})
+ 
+ 	c.Handle(http.MethodPatch, path, func(w http.ResponseWriter, r *http.Request, p httprouter.Params) {
+-		if device, ok := deviceFromParams(w, p); ok {
+-			c.adjustDevice(w, r, device, false)
++		id, err := protocol.DeviceIDFromString(p.ByName("id"))
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusBadRequest)
++			return
++		}
++		body, readErr := io.ReadAll(r.Body)
++		r.Body.Close()
++		if readErr != nil {
++			http.Error(w, readErr.Error(), http.StatusBadRequest)
++			return
++		}
++		var errMsg string
++		var status int
++		waiter, err := c.cfg.Modify(func(cfg *config.Configuration) {
++			var current config.DeviceConfiguration
++			found := false
++			for _, candidate := range cfg.Devices {
++				if candidate.DeviceID == id {
++					current = candidate
++					found = true
++					break
++				}
++			}
++			if !found {
++				errMsg = "No device with given ID"
++				status = http.StatusNotFound
++				return
++			}
++			updated := current.Copy()
++			if err := json.Unmarshal(body, &updated); err != nil {
++				errMsg = err.Error()
++				status = http.StatusBadRequest
++				return
++			}
++			if updated.DeviceID != id {
++				errMsg = "the request body must not retarget the device ID"
++				status = http.StatusBadRequest
++				return
++			}
++			cfg.SetDevice(updated)
++		})
++		if errMsg != "" {
++			http.Error(w, errMsg, status)
++			return
+ 		}
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusInternalServerError)
++			return
++		}
++		c.finish(w, waiter)
+ 	})
+ 
+ 	c.Handle(http.MethodDelete, path, func(w http.ResponseWriter, _ *http.Request, p httprouter.Params) {
