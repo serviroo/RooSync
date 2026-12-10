@@ -252,8 +252,8 @@ final class SyncthingAPI: Sendable {
         host = parsedHost
         port = parsedPort
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 3
-        configuration.timeoutIntervalForResource = 5
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 15
         session = URLSession(configuration: configuration)
         let eventConfiguration = URLSessionConfiguration.ephemeral
         eventConfiguration.timeoutIntervalForRequest = 35

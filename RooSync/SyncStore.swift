@@ -82,6 +82,7 @@ final class SyncStore {
     @ObservationIgnored private var wasPolicyRestricted = false
     @ObservationIgnored private var lastTrafficSample: (date: Date, incoming: Int64, outgoing: Int64)?
     @ObservationIgnored private var lastEventID = 0
+    @ObservationIgnored private var passiveRefreshInFlight = false
     @ObservationIgnored private var connectableNameLookups = Set<String>()
 
     nonisolated static func resolvedGUIAddress() -> String {
@@ -199,6 +200,13 @@ final class SyncStore {
                         self.lastEventID = max(self.lastEventID, newest)
                     }
                     if !events.isEmpty {
+                        let sinceLastRefresh = Date().timeIntervalSince(lastRefresh)
+                        if sinceLastRefresh < 1.5 {
+                            try? await Task.sleep(for: .milliseconds(Int((1.5 - sinceLastRefresh) * 1000)))
+                            if let extra = try? await self.api.events(since: self.lastEventID, timeout: 0), let newest = extra.map(\.id).max() {
+                                self.lastEventID = max(self.lastEventID, newest)
+                            }
+                        }
                         await self.refresh(isPassive: true)
                         lastRefresh = Date()
                     } else {
@@ -206,7 +214,8 @@ final class SyncStore {
                         let transfersActive = self.uploadBytesPerSecond > 1
                             || self.downloadBytesPerSecond > 1
                             || self.statuses.values.contains { $0.isSyncing || $0.needBytes > 0 }
-                        if policyChanged || transfersActive || self.passiveRefreshWarning != nil || Date().timeIntervalSince(lastRefresh) >= 30 {
+                        let transferRefreshDue = transfersActive && Date().timeIntervalSince(lastRefresh) >= 3
+                        if policyChanged || transferRefreshDue || self.passiveRefreshWarning != nil || Date().timeIntervalSince(lastRefresh) >= 30 {
                             await self.refresh(isPassive: true)
                             lastRefresh = Date()
                         }
@@ -222,6 +231,11 @@ final class SyncStore {
     }
 
     func refresh(isPassive: Bool = false) async {
+        if isPassive {
+            if passiveRefreshInFlight { return }
+            passiveRefreshInFlight = true
+            defer { passiveRefreshInFlight = false }
+        }
         do {
             try await coreStartupTask.value
         } catch {

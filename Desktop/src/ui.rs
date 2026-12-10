@@ -622,6 +622,13 @@ fn watch_events(self_tx: mpsc::Sender<Command>) {
                     let ids = parse_event_ids(&data);
                     if let Some(last) = ids.iter().max() {
                         since = *last;
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let drain_path = format!("/rest/events?since={}&timeout=0&events={}", since, EVENT_FILTER);
+                        if let Ok(extra) = client.do_request_timeout("GET", &drain_path, None, std::time::Duration::from_secs(5)) {
+                            if let Some(newer) = parse_event_ids(&extra).into_iter().max() {
+                                since = newer;
+                            }
+                        }
                         let _ = self_tx.send(Command::QuickRefresh);
                     }
                 }
