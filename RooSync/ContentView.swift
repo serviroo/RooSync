@@ -308,12 +308,6 @@ private struct FolderListView: View {
                     Menu {
                         Button("Add app folder", systemImage: "folder.badge.plus") { showingAddFolder = true }
                         Button("Add device", systemImage: "plus.viewfinder") { showingAddDevice = true }
-                        if !store.folders.isEmpty {
-                            let allPaused = store.folders.allSatisfy(\.paused)
-                            Button(allPaused ? "Resume all" : "Pause all", systemImage: allPaused ? "play.fill" : "pause.fill") {
-                                Task { await store.pauseAllFolders(!allPaused) }
-                            }
-                        }
                     } label: {
                         Label("Add", systemImage: "plus")
                     }
@@ -1051,6 +1045,12 @@ private struct NetworkSettingsView: View {
                     Toggle("Wait for Wi-Fi", isOn: $draft.pauseOnCellular)
                     Toggle("Wait until plugged in", isOn: $draft.pauseOnBattery)
                     Toggle("Keep screen on while charging", isOn: $draft.keepAliveWhileCharging)
+                    if !store.folders.isEmpty {
+                        let allPaused = store.folders.allSatisfy(\.paused)
+                        Button(allPaused ? "Resume all" : "Pause all", systemImage: allPaused ? "play.fill" : "pause.fill") {
+                            Task { await store.pauseAllFolders(!allPaused) }
+                        }
+                    }
                 } header: {
                     Text("When to sync")
                 } footer: {
