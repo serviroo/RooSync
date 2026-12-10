@@ -42,13 +42,18 @@ pub fn agent_loop() -> Result<(), String> {
         }
         if last_policy.elapsed() >= Duration::from_secs(15) {
             last_policy = Instant::now();
-            if let Ok(client) = crate::syncconfig::open_local_syncthing() {
-                if crate::syncconfig::rest_reachable_now(&client) {
-                    if let Err(e) = crate::policy::apply_power_policy(&client) {
-                        crate::engine::log_line(&format!("roosync agent: {}", e));
-                    }
-                    if let Err(e) = crate::policy::restrict_new_devices(&client) {
-                        crate::engine::log_line(&format!("roosync agent: {}", e));
+            match crate::syncconfig::open_cached_syncthing() {
+                Err(_) => crate::syncconfig::invalidate_config_cache(),
+                Ok(client) => {
+                    if crate::syncconfig::rest_reachable_now(&client) {
+                        if let Err(e) = crate::policy::apply_power_policy(&client) {
+                            crate::engine::log_line(&format!("roosync agent: {}", e));
+                        }
+                        if let Err(e) = crate::policy::restrict_new_devices(&client) {
+                            crate::engine::log_line(&format!("roosync agent: {}", e));
+                        }
+                    } else {
+                        crate::syncconfig::invalidate_config_cache();
                     }
                 }
             }

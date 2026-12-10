@@ -32,7 +32,7 @@ pub(crate) fn plain_path(program: &str) -> String {
 fn check_rule(program: &str) -> bool {
     let escaped = powershell_escape(program);
     let script = format!(
-        "$p='{}';$found=$false;Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue | ForEach-Object {{ $app = $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; if ($app.Program -eq $p) {{ $found = $true }} }}; if ($found) {{ 'yes' }} else {{ 'no' }}",
+        "$p='{}';$found=[bool](Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' }}); if ($found) {{ 'yes' }} else {{ 'no' }}",
         escaped
     );
     let output = hidden(&mut Command::new("powershell.exe"))
@@ -52,7 +52,7 @@ pub fn engine_rule_exists(program: &str) -> bool {
     {
         let guard = CACHE.lock().unwrap();
         if let Some((when, cached_program, value)) = &*guard {
-            if when.elapsed() < std::time::Duration::from_secs(15) && cached_program == program {
+            if when.elapsed() < std::time::Duration::from_secs(300) && cached_program == program {
                 return *value;
             }
         }

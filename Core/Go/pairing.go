@@ -327,6 +327,7 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath st
 	peerUntrusted := false
 	needsPassword := false
 	staleEncryption := false
+	mutated := false
 	waiter, err := active.cfg.Modify(func(c *config.Configuration) {
 		if shared {
 			for i := range c.Devices {
@@ -370,11 +371,15 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath st
 				} else {
 					devices = append(devices, config.FolderDeviceConfiguration{DeviceID: peer})
 				}
+				mutated = true
 			}
 			if !shared && index >= 0 {
 				devices = append(devices[:index], devices[index+1:]...)
+				mutated = true
 			}
-			c.Folders[i].Devices = devices
+			if mutated {
+				c.Folders[i].Devices = devices
+			}
 			return
 		}
 	})
@@ -397,7 +402,124 @@ func ShareFolderWithPeer(folderID, deviceID string, shared bool, expectedPath st
 	if !found {
 		return fmt.Errorf("no folder with ID %q is configured", folderID)
 	}
+	if !mutated {
+		return nil
+	}
 	return active.cfg.Save()
+}
+
+func ShareFoldersBatch(deviceID, requestsJSON string) (string, error) {
+	mu.Lock()
+	active := current
+	mu.Unlock()
+	if active == nil {
+		return "", fmt.Errorf("Syncthing is not running")
+	}
+	peer, err := protocol.DeviceIDFromString(deviceID)
+	if err != nil {
+		return "", fmt.Errorf("the device ID is invalid: %w", err)
+	}
+	local := protocol.NewDeviceID(active.cert.Certificate[0])
+	if peer == local {
+		return "", fmt.Errorf("the local device cannot be a share target")
+	}
+	type shareRequest struct {
+		FolderID     string `json:"folderID"`
+		ExpectedPath string `json:"expectedPath"`
+		Password     string `json:"password"`
+	}
+	var requests []shareRequest
+	if err := json.Unmarshal([]byte(requestsJSON), &requests); err != nil {
+		return "", fmt.Errorf("the batch share request is not valid JSON: %w", err)
+	}
+	type shareResult struct {
+		FolderID string `json:"folderID"`
+		OK       bool   `json:"ok"`
+		Error    string `json:"error"`
+	}
+	results := make([]shareResult, len(requests))
+	for i, req := range requests {
+		results[i].FolderID = req.FolderID
+	}
+	mutated := false
+	peerConfigured := true
+	waiter, err := active.cfg.Modify(func(c *config.Configuration) {
+		peerConfigured = false
+		peerUntrusted := false
+		for i := range c.Devices {
+			if c.Devices[i].DeviceID == peer {
+				peerConfigured = true
+				peerUntrusted = c.Devices[i].Untrusted
+				break
+			}
+		}
+		if !peerConfigured {
+			return
+		}
+		for r, req := range requests {
+			folderIndex := -1
+			for i := range c.Folders {
+				if c.Folders[i].ID == req.FolderID {
+					folderIndex = i
+					break
+				}
+			}
+			if folderIndex < 0 {
+				results[r].Error = fmt.Sprintf("no folder with ID %q is configured", req.FolderID)
+				continue
+			}
+			folder := c.Folders[folderIndex]
+			if req.ExpectedPath != "" && folder.Path != req.ExpectedPath {
+				results[r].Error = fmt.Sprintf("the folder %q no longer has the expected path; refusing to share a changed item", req.FolderID)
+				continue
+			}
+			index := -1
+			for j := range folder.Devices {
+				if folder.Devices[j].DeviceID == peer {
+					index = j
+					break
+				}
+			}
+			if index >= 0 {
+				results[r].OK = true
+				continue
+			}
+			var entry config.FolderDeviceConfiguration
+			if peerUntrusted && folder.Type != config.FolderTypeReceiveEncrypted {
+				if req.Password == "" {
+					results[r].Error = fmt.Sprintf("the device %s is untrusted, so the folder %q can only be shared encrypted with a password", deviceID, req.FolderID)
+					continue
+				}
+				entry = config.FolderDeviceConfiguration{DeviceID: peer, EncryptionPassword: req.Password}
+			} else if req.Password != "" {
+				results[r].Error = fmt.Sprintf("the share of %q no longer needs encryption; refusing to fall back to plaintext, review the device and try again", req.FolderID)
+				continue
+			} else {
+				entry = config.FolderDeviceConfiguration{DeviceID: peer}
+			}
+			c.Folders[folderIndex].Devices = append(folder.Devices, entry)
+			mutated = true
+			results[r].OK = true
+		}
+	})
+	if err != nil {
+		return "", err
+	}
+	waiter.Wait()
+	if !peerConfigured {
+		for r := range results {
+			results[r].Error = fmt.Sprintf("the device %s is not configured anymore", deviceID)
+		}
+	} else if mutated {
+		if err := active.cfg.Save(); err != nil {
+			return "", err
+		}
+	}
+	out, err := json.Marshal(results)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 func CreateFolderForPeer(folderID, label, path, deviceID, password string) error {

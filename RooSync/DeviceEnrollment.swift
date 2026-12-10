@@ -14,7 +14,7 @@ struct DeviceFolderPicker: View {
     var onFinished: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var store = SyncStore.shared
+    private var store = SyncStore.shared
     @State private var staged: [String: String] = [:]
     @State private var passwords: [String: String] = [:]
     @State private var defaultsType: String?
@@ -205,18 +205,31 @@ struct DeviceFolderPicker: View {
         var failures: [String] = []
         var primaryError: String?
         let snapshotFolders = store.folders
+        var batchItems: [(folderID: String, path: String, password: String)] = []
         for (folderID, path) in staged {
-            guard let folder = snapshotFolders.first(where: { $0.id == folderID }) else {
+            guard snapshotFolders.contains(where: { $0.id == folderID }) else {
                 failures.append(folderID)
                 continue
             }
-            let password = passwords[folderID] ?? ""
+            batchItems.append((folderID: folderID, path: path, password: passwords[folderID] ?? ""))
+        }
+        if !batchItems.isEmpty {
             do {
-                try await store.updateSharing(folder, deviceID: canonicalID, shared: true, expectedPath: path, password: password)
-                expected[folder.id] = path
-                if !password.isEmpty { passwordRequiredIDs.insert(folder.id) }
+                let batchFailures = try await store.shareConfiguredFolders(batchItems, deviceID: canonicalID)
+                for item in batchItems {
+                    if let message = batchFailures[item.folderID] {
+                        let display = snapshotFolders.first(where: { $0.id == item.folderID })?.displayName ?? item.folderID
+                        failures.append(display)
+                        if primaryError == nil { primaryError = message }
+                    } else {
+                        expected[item.folderID] = item.path
+                        if !item.password.isEmpty { passwordRequiredIDs.insert(item.folderID) }
+                    }
+                }
             } catch {
-                failures.append(folder.displayName)
+                for item in batchItems {
+                    failures.append(snapshotFolders.first(where: { $0.id == item.folderID })?.displayName ?? item.folderID)
+                }
                 if primaryError == nil { primaryError = error.localizedDescription }
             }
         }
@@ -366,7 +379,7 @@ struct PendingDeviceReview: View {
 }
 
 struct ConnectDevicesSection: View {
-    @StateObject private var store = SyncStore.shared
+    private var store = SyncStore.shared
     var onSelectInvite: (PairingInvite) -> Void
     var onAddDevice: () -> Void
 

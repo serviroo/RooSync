@@ -33,13 +33,16 @@ fn exe_path() -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 fn systemd_reachable() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "list-units"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    static REACHABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REACHABLE.get_or_init(|| {
+        Command::new("systemctl")
+            .args(["--user", "list-units"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -362,7 +365,7 @@ pub fn register_agent() -> Result<(), String> {
     }
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.roosync.agent</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>agent</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n",
-        quick_xml::escape::escape(&exe)
+        xml_escape(&exe)
     );
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -456,4 +459,20 @@ pub fn unregister_agent() -> Result<(), String> {
         }
     }
     std::fs::remove_file(&path).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }

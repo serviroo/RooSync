@@ -1240,6 +1240,106 @@ wait "$WIN_PID" 2>/dev/null || true
 green "presence rename and folder status"
 fi
 
+if want_lane "folder controls conflicts ignores logs and cli status"; then
+say "lane: folder controls conflicts ignores logs and cli status"
+curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | grep -q folder-three || seed_folder folder-three "$WORK/data-three"
+ALPHA_KEY="$(apikey_of "$ALPHA_HOME")"
+curl -sS --max-time 5 -X PATCH -H "X-API-Key: $ALPHA_KEY" -H 'Content-Type: application/json' \
+	"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" -d '{"paused":false}' >/dev/null 2>&1 || true
+
+STATUS_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" status 2>&1)" || fail "roosync status exited nonzero"
+printf '%s' "$STATUS_OUT" | grep -q "Device:" || fail "roosync status missing Device line (got: $STATUS_OUT)"
+printf '%s' "$STATUS_OUT" | grep -q "Peers:" || fail "roosync status missing Peers line"
+printf '%s' "$STATUS_OUT" | grep -q "folder-three" || fail "roosync status missing folder-three"
+
+start_ui_stack
+launch_window
+DRV click "Folders" || fail "could not open the folders tab"
+DRV wait_text "Sync all now" 15 || { DRV dump; fail "folders tab never showed Sync all now"; }
+DRV wait_text "folder-three" 15 || { DRV dump; fail "folder-three missing from the folders tab"; }
+DRV click "Sync all now" || fail "could not click Sync all now"
+sleep 2
+
+DRV wait_text "Pause folder-three" 15 || { DRV dump; fail "pause button for folder-three never appeared"; }
+DRV click "Pause folder-three" || fail "could not click Pause folder-three"
+for _ in $(seq 1 25); do
+	PAUSED="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("paused"))' 2>/dev/null)"
+	[ "$PAUSED" = "True" ] && break
+	sleep 1
+done
+[ "$PAUSED" = "True" ] || fail "folder-three never reported paused in the engine config"
+DRV wait_text "Resume folder-three" 15 || { DRV dump; fail "resume button never replaced the pause button"; }
+DRV click "Resume folder-three" || fail "could not click Resume folder-three"
+for _ in $(seq 1 25); do
+	PAUSED="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders/folder-three" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("paused"))' 2>/dev/null)"
+	[ "$PAUSED" = "False" ] && break
+	sleep 1
+done
+[ "$PAUSED" = "False" ] || fail "folder-three never reported unpaused in the engine config"
+DRV wait_text "Pause folder-three" 15 || { DRV dump; fail "pause button never came back after resuming"; }
+
+printf 'keep me\n' > "$WORK/data-three/note.sync-conflict-20261210-120000-ABCDEFG.md"
+printf 'delete me\n' > "$WORK/data-three/drop.sync-conflict-20261210-120001-ABCDEFG.md"
+DRV click "More actions for folder folder-three" || { DRV dump; fail "no overflow menu for folder-three"; }
+sleep 1
+DRV click "Rescan folder-three" || fail "could not click Rescan folder-three"
+DRV wait_text "Conflicts for folder-three" 40 || { DRV dump; fail "conflict count button never appeared after the rescan"; }
+DRV click "Conflicts for folder-three" || fail "could not open the conflicts modal"
+DRV wait_text "Conflicts in folder-three" 10 || { DRV dump; fail "conflicts modal never opened"; }
+DRV click "Keep copy note.sync-conflict-20261210-120000-ABCDEFG.md" || { DRV dump; fail "no keep-copy action for the note conflict"; }
+sleep 2
+DRV click "Delete drop.sync-conflict-20261210-120001-ABCDEFG.md" || { DRV dump; fail "no delete action for the drop conflict"; }
+sleep 2
+DRV click "Close" || fail "could not close the conflicts modal"
+sleep 1
+[ -f "$WORK/data-three/note (conflict copy).md" ] || fail "keep copy never produced note (conflict copy).md"
+grep -q "keep me" "$WORK/data-three/note (conflict copy).md" || fail "conflict copy content mismatch"
+[ ! -e "$WORK/data-three/note.sync-conflict-20261210-120000-ABCDEFG.md" ] || fail "note conflict file still on disk after keep copy"
+[ ! -e "$WORK/data-three/drop.sync-conflict-20261210-120001-ABCDEFG.md" ] || fail "drop conflict file still on disk after delete"
+
+if ! DRV click "Ignore patterns for folder-three" 2>/dev/null; then
+	DRV click "More actions for folder folder-three" || { DRV dump; fail "overflow menu for folder-three missing the second time"; }
+	sleep 1
+	DRV click "Ignore patterns for folder-three" || { DRV dump; fail "could not open the ignore patterns modal"; }
+fi
+DRV wait_text "Presets:" 10 || { DRV dump; fail "ignore patterns modal never opened"; }
+DRV click "Obsidian workspace files" || fail "could not click the Obsidian preset"
+sleep 1
+DRV click "Save ignore patterns" || fail "could not save the ignore patterns"
+sleep 3
+IGNORES="$(curl -sS --max-time 5 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/db/ignores?folder=folder-three" 2>/dev/null)"
+printf '%s' "$IGNORES" | grep -qF '.obsidian/workspace*.json' || fail "obsidian ignore pattern never reached the engine (got: $IGNORES)"
+
+DRV click "Settings" || fail "could not open the settings tab"
+DRV wait_text "Copy device ID" 15 || { DRV dump; fail "settings never showed Copy device ID"; }
+DRV click "Copy device ID" || fail "could not click Copy device ID"
+DRV wait_text "Copied" 8 || { DRV dump; fail "copy feedback never appeared"; }
+DRV click "View Syncthing logs" || fail "could not open the logs viewer"
+DRV wait_text "Filter logs" 10 || { DRV dump; fail "logs modal never opened"; }
+DRV click "Close" || fail "could not close the logs modal"
+sleep 1
+
+LOCAL_BEFORE="$(curl -sS --max-time 5 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" | python3 -c 'import json,sys; print(json.load(sys.stdin)["localAnnounceEnabled"])')"
+DRV click "Toggle find devices on this network" || { DRV dump; fail "could not click the local announce toggle"; }
+for _ in $(seq 1 20); do
+	LOCAL_NOW="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["localAnnounceEnabled"])' 2>/dev/null)"
+	[ -n "$LOCAL_NOW" ] && [ "$LOCAL_NOW" != "$LOCAL_BEFORE" ] && break
+	sleep 1
+done
+[ -n "$LOCAL_NOW" ] && [ "$LOCAL_NOW" != "$LOCAL_BEFORE" ] || fail "localAnnounceEnabled never flipped after the toggle (was $LOCAL_BEFORE, still $LOCAL_NOW)"
+DRV click "Toggle find devices on this network" || fail "could not toggle local announce back"
+for _ in $(seq 1 20); do
+	LOCAL_BACK="$(curl -sS --max-time 4 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/options" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["localAnnounceEnabled"])' 2>/dev/null)"
+	[ "$LOCAL_BACK" = "$LOCAL_BEFORE" ] && break
+	sleep 1
+done
+[ "$LOCAL_BACK" = "$LOCAL_BEFORE" ] || fail "localAnnounceEnabled never flipped back"
+
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "folder controls conflicts ignores logs and cli status"
+fi
+
 if want_lane "settings values speeds lan schedule power"; then
 say "lane: settings values speeds lan schedule power"
 POWER_FIXTURE="$WORK/power-fixture"

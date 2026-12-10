@@ -1,5 +1,5 @@
 import Foundation
-import Combine
+import Observation
 import Network
 import Security
 import UIKit
@@ -25,54 +25,64 @@ struct NetworkPreferences: Equatable {
 }
 
 @MainActor
-final class SyncStore: ObservableObject {
+@Observable
+final class SyncStore {
     private static let sharedFolderGate = NetworkConfigGate()
 
     static let shared = SyncStore()
 
-    @Published private(set) var deviceID = ""
-    @Published private(set) var folders: [SyncthingFolder] = []
-    @Published private(set) var devices: [SyncthingDevice] = []
-    @Published private(set) var statuses: [String: FolderStatus] = [:]
-    @Published private(set) var pendingDevices: [PendingDevice] = []
-    @Published private(set) var pendingFolders: [PendingFolder] = []
-    @Published private(set) var connectableDevices: [ConnectableDevice] = []
-    @Published private(set) var connectableNames: [String: String] = [:]
-    private var connectableNameLookups = Set<String>()
-    @Published private(set) var pendingFolderWarning: String?
-    @Published private(set) var foldersNeedingReauthorization = Set<String>()
-    @Published private(set) var errorMessage: String?
-    @Published private(set) var passiveRefreshWarning: String?
+    private(set) var deviceID = ""
+    private(set) var folders: [SyncthingFolder] = []
+    private(set) var devices: [SyncthingDevice] = []
+    private(set) var statuses: [String: FolderStatus] = [:]
+    private(set) var pendingDevices: [PendingDevice] = []
+    private(set) var pendingFolders: [PendingFolder] = []
+    private(set) var connectableDevices: [ConnectableDevice] = []
+    private(set) var connectableNames: [String: String] = [:]
+    private(set) var pendingFolderWarning: String?
+    private(set) var foldersNeedingReauthorization = Set<String>()
+    private(set) var errorMessage: String?
+    private(set) var passiveRefreshWarning: String?
 #if DEBUG
-    @Published private(set) var isE2ECoreStopped = false
+    private(set) var isE2ECoreStopped = false
 #endif
-    @Published private(set) var isCellular = false
-    @Published private(set) var isOnBattery = false
-    @Published private(set) var conflictCounts: [String: Int] = [:]
-    @Published private(set) var connectedDeviceIDs = Set<String>()
-    @Published private(set) var deviceLastSeen: [String: Date] = [:]
-    @Published var preferences = NetworkPreferences()
-    @Published var sceneIsActive = false
+    private(set) var isCellular = false
+    private(set) var isOnBattery = false
+    private(set) var conflictCounts: [String: Int] = [:]
+    private(set) var connectedDeviceIDs = Set<String>()
+    private(set) var deviceLastSeen: [String: Date] = [:]
+    private(set) var deviceConnectionTypes: [String: String] = [:]
+    private(set) var uploadBytesPerSecond: Double = 0
+    private(set) var downloadBytesPerSecond: Double = 0
+    private(set) var cachedConflicts: [String: [ConflictFile]] = [:]
+    var preferences = NetworkPreferences()
+    var sceneIsActive = false
 
-    let api: SyncthingAPI
-    private let apiKey: String
-    let coreStartupTask: Task<Void, Error>
+    @ObservationIgnored let api: SyncthingAPI
+    @ObservationIgnored private let apiKey: String
+    @ObservationIgnored let coreStartupTask: Task<Void, Error>
 #if DEBUG
-    private let coreConfigDirectory: URL
-    private let coreDataDirectory: URL
-    private let coreDefaultFolder: URL
-    let e2eCoreControlsEnabled: Bool
+    @ObservationIgnored private let coreConfigDirectory: URL
+    @ObservationIgnored private let coreDataDirectory: URL
+    @ObservationIgnored private let coreDefaultFolder: URL
+    @ObservationIgnored let e2eCoreControlsEnabled: Bool
 #endif
-    private let pathMonitor = NWPathMonitor()
-    private let pathQueue = DispatchQueue(label: "com.rooindustries.roosync.network")
-    private var refreshTask: Task<Void, Never>?
-    private var activeScopes: [String: URL] = [:]
-    private var policyPausedFolders = Set<String>()
-    private var bookmarksRestored = false
-    private var foldersLoaded = false
-    private var lastConflictScan: Date?
-    private var conflictScanning = false
-    private var wasPolicyRestricted = false
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private let pathQueue = DispatchQueue(label: "com.rooindustries.roosync.network")
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var activeScopes: [String: URL] = [:]
+    @ObservationIgnored private var policyPausedFolders = Set<String>()
+    @ObservationIgnored private var bookmarksRestored = false
+    @ObservationIgnored private var foldersLoaded = false
+    @ObservationIgnored private var lastConflictScan: Date?
+    @ObservationIgnored private var lastConflictScanSequences: [String: Int64] = [:]
+    @ObservationIgnored private var conflictScanning = false
+    @ObservationIgnored private var conflictScanFolderIDs = Set<String>()
+    @ObservationIgnored private var pendingForcedConflictScan = false
+    @ObservationIgnored private var wasPolicyRestricted = false
+    @ObservationIgnored private var lastTrafficSample: (date: Date, incoming: Int64, outgoing: Int64)?
+    @ObservationIgnored private var lastEventID = 0
+    @ObservationIgnored private var connectableNameLookups = Set<String>()
 
     nonisolated static func resolvedGUIAddress() -> String {
 #if DEBUG
@@ -171,11 +181,39 @@ final class SyncStore: ObservableObject {
     func start() {
         guard refreshTask == nil else { return }
         refreshTask = Task { [weak self] in
+            await self?.refresh(isPassive: true)
+            guard let self else { return }
+            if !Task.isCancelled, let seeded = try? await self.api.events(since: 0, limit: 1, timeout: 0), let last = seeded.last {
+                self.lastEventID = last.id
+            }
+            var lastRefresh = Date()
             while !Task.isCancelled {
-                await self?.refresh(isPassive: true)
-                try? await Task.sleep(for: .seconds(5))
-                if let self, self.isPolicyRestricted != self.wasPolicyRestricted {
-                    await self.applyPowerPolicy(isPassive: true)
+                if !self.sceneIsActive {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
+                do {
+                    let events = try await self.api.events(since: self.lastEventID, timeout: 15)
+                    if Task.isCancelled { break }
+                    if let newest = events.map(\.id).max() {
+                        self.lastEventID = max(self.lastEventID, newest)
+                    }
+                    if !events.isEmpty {
+                        await self.refresh(isPassive: true)
+                        lastRefresh = Date()
+                    } else {
+                        let policyChanged = self.isPolicyRestricted != self.wasPolicyRestricted
+                        let transfersActive = self.uploadBytesPerSecond > 1
+                            || self.downloadBytesPerSecond > 1
+                            || self.statuses.values.contains { $0.isSyncing || $0.needBytes > 0 }
+                        if policyChanged || transfersActive || Date().timeIntervalSince(lastRefresh) >= 30 {
+                            await self.refresh(isPassive: true)
+                            lastRefresh = Date()
+                        }
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .seconds(3))
                 }
             }
         }
@@ -189,98 +227,138 @@ final class SyncStore: ObservableObject {
             return
         }
         do {
-            let refreshedDeviceID = try await api.status()
-            var refreshedFolders = try await loadConfiguredFolders()
-            let bookmarksUpdated = await restoreBookmarksIfNeeded(for: refreshedFolders)
-            let pathsReconciled = try await reconcileAppDocumentsFolderPaths(for: refreshedFolders)
-            if bookmarksUpdated || pathsReconciled {
-                refreshedFolders = try await loadConfiguredFolders()
+            if deviceID.isEmpty {
+                deviceID = try await api.status()
             }
-            let refreshedDevices = try await api.devices()
-                .filter {
-                    Self.canonicalDeviceID(normalizeDeviceID($0.deviceID)) != Self.canonicalDeviceID(refreshedDeviceID)
+            let refreshedDeviceID = deviceID
+            async let configurationsRequest = api.deviceConfigurations()
+            async let pendingDevicesRequest = api.pendingDevices()
+            async let pendingFoldersResultRequest = fetchPendingFolders()
+            do {
+                async let discoveryRequest = api.discovery()
+                async let connectionsRequest = api.connectionsSnapshot()
+                async let deviceStatsRequest = api.deviceStats()
+                async let optionsRequest = api.options()
+                var refreshedFolders = try await loadConfiguredFolders()
+                let bookmarksUpdated = await restoreBookmarksIfNeeded(for: refreshedFolders)
+                let pathsReconciled = try await reconcileAppDocumentsFolderPaths(for: refreshedFolders)
+                if bookmarksUpdated || pathsReconciled {
+                    refreshedFolders = try await loadConfiguredFolders()
                 }
-                .sorted {
-                    let order = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
-                    return order == .orderedSame ? $0.deviceID < $1.deviceID : order == .orderedAscending
+                let configurations = try await configurationsRequest
+                let refreshedDevices = configurations
+                    .map {
+                        SyncthingDevice(deviceID: $0.deviceID, name: $0.name, addresses: $0.addresses, untrusted: $0.untrusted, allowedNetworks: $0.allowedNetworks)
+                    }
+                    .filter {
+                        Self.canonicalDeviceID(normalizeDeviceID($0.deviceID)) != Self.canonicalDeviceID(refreshedDeviceID)
+                    }
+                    .sorted {
+                        let order = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
+                        return order == .orderedSame ? $0.deviceID < $1.deviceID : order == .orderedAscending
+                    }
+                let (refreshedStatuses, statusWarning): ([String: FolderStatus], String?) = await withTaskGroup(of: (String, FolderStatus?, String?).self) { group in
+                    for folder in refreshedFolders {
+                        group.addTask { [api] in
+                            do {
+                                let status = try await api.folderStatus(folder.id)
+                                return (folder.id, status, nil)
+                            } catch {
+                                return (folder.id, nil, error.localizedDescription)
+                            }
+                        }
+                    }
+                    var collected: [String: FolderStatus] = [:]
+                    var firstWarning: String?
+                    for await (id, status, warning) in group {
+                        if let status { collected[id] = status }
+                        if firstWarning == nil { firstWarning = warning }
+                    }
+                    return (collected, firstWarning)
                 }
-            let refreshedPendingDevices = try await api.pendingDevices()
-            let refreshedPendingFolders: [PendingFolder]
-            let refreshedPendingFolderWarning: String?
-            do {
-                refreshedPendingFolders = try await api.pendingFolders()
-                refreshedPendingFolderWarning = nil
-            } catch {
-                refreshedPendingFolders = []
-                refreshedPendingFolderWarning = error.localizedDescription
-            }
-            var statusWarning: String?
-            var refreshedStatuses: [String: FolderStatus] = [:]
-            for folder in refreshedFolders {
-                do {
-                    refreshedStatuses[folder.id] = try await api.folderStatus(folder.id)
-                } catch {
-                    statusWarning = statusWarning ?? error.localizedDescription
+                let refreshedPendingDevices = try await pendingDevicesRequest
+                let pendingFoldersResult = await pendingFoldersResultRequest
+                let refreshedConnectable: [ConnectableDevice]
+                if let discovery = try? await discoveryRequest {
+                    refreshedConnectable = Self.connectableFromDiscovery(
+                        discovery,
+                        selfID: refreshedDeviceID,
+                        paired: refreshedDevices
+                    )
+                } else {
+                    refreshedConnectable = connectableDevices
                 }
-            }
-            let refreshedConnectable: [ConnectableDevice]
-            do {
-                let discovery = try await api.discovery()
-                refreshedConnectable = Self.connectableFromDiscovery(
-                    discovery,
-                    selfID: refreshedDeviceID,
-                    paired: refreshedDevices
-                )
-            } catch {
-                refreshedConnectable = connectableDevices
-            }
-            let refreshedConnected: Set<String>?
-            do {
-                refreshedConnected = try await api.connections()
-            } catch {
-                refreshedConnected = nil
-            }
-            let refreshedLastSeen: [String: Date]?
-            do {
-                refreshedLastSeen = try await api.deviceStats()
-            } catch {
-                refreshedLastSeen = nil
-            }
-            let optionValues = try await api.options()
-            try await applyLANRestriction()
-            let reauthorizationWarning = foldersNeedingReauthorization.isEmpty
-                ? nil
-                : "RooSync needs folder access again. Open each affected folder and choose its location."
-            let refreshWarning = reauthorizationWarning ?? statusWarning
+                let snapshot = try? await connectionsRequest
+                let refreshedConnected = snapshot.map { snap in Set(snap.devices.filter { $0.value.connected }.map(\.key)) }
+                let refreshedLastSeen = try? await deviceStatsRequest
+                let optionValues = try await optionsRequest
+                try await applyLANRestriction(configurations: configurations)
+                let reauthorizationWarning = foldersNeedingReauthorization.isEmpty
+                    ? nil
+                    : "RooSync needs folder access again. Open each affected folder and choose its location."
+                let refreshWarning = reauthorizationWarning ?? statusWarning
 
-            if deviceID != refreshedDeviceID { deviceID = refreshedDeviceID }
-            if folders != refreshedFolders { folders = refreshedFolders }
-            foldersLoaded = true
-            if devices != refreshedDevices { devices = refreshedDevices }
-            if pendingDevices != refreshedPendingDevices { pendingDevices = refreshedPendingDevices }
-            if pendingFolders != refreshedPendingFolders { pendingFolders = refreshedPendingFolders }
-            if pendingFolderWarning != refreshedPendingFolderWarning { pendingFolderWarning = refreshedPendingFolderWarning }
-            if connectableDevices != refreshedConnectable { connectableDevices = refreshedConnectable }
-            lookUpConnectableNames(refreshedConnectable)
-            if statuses != refreshedStatuses { statuses = refreshedStatuses }
-            if let refreshedConnected, connectedDeviceIDs != refreshedConnected { connectedDeviceIDs = refreshedConnected }
-            if let refreshedLastSeen {
-                let connectedNow = refreshedConnected ?? connectedDeviceIDs
-                let offlineLastSeen = refreshedLastSeen.filter { !connectedNow.contains($0.key) }
-                if deviceLastSeen != offlineLastSeen { deviceLastSeen = offlineLastSeen }
+                if folders != refreshedFolders { folders = refreshedFolders }
+                foldersLoaded = true
+                if devices != refreshedDevices { devices = refreshedDevices }
+                if pendingDevices != refreshedPendingDevices { pendingDevices = refreshedPendingDevices }
+                switch pendingFoldersResult {
+                case .success(let value):
+                    if pendingFolders != value { pendingFolders = value }
+                    if pendingFolderWarning != nil { pendingFolderWarning = nil }
+                case .failure(let error):
+                    if pendingFolders != [] { pendingFolders = [] }
+                    let warning = error.localizedDescription
+                    if pendingFolderWarning != warning { pendingFolderWarning = warning }
+                }
+                if connectableDevices != refreshedConnectable { connectableDevices = refreshedConnectable }
+                lookUpConnectableNames(refreshedConnectable)
+                if statuses != refreshedStatuses { statuses = refreshedStatuses }
+                if let snapshot {
+                    let now = Date()
+                    if let last = lastTrafficSample {
+                        let elapsed = now.timeIntervalSince(last.date)
+                        if elapsed > 0 {
+                            let up = max(0, Double(snapshot.totalOutBytes - last.outgoing) / elapsed)
+                            let down = max(0, Double(snapshot.totalInBytes - last.incoming) / elapsed)
+                            if uploadBytesPerSecond != up { uploadBytesPerSecond = up }
+                            if downloadBytesPerSecond != down { downloadBytesPerSecond = down }
+                        }
+                    }
+                    lastTrafficSample = (now, snapshot.totalInBytes, snapshot.totalOutBytes)
+                    var types: [String: String] = [:]
+                    for (id, entry) in snapshot.devices where entry.connected && !entry.type.isEmpty {
+                        types[id] = entry.type
+                    }
+                    if deviceConnectionTypes != types { deviceConnectionTypes = types }
+                }
+                if let refreshedConnected, connectedDeviceIDs != refreshedConnected { connectedDeviceIDs = refreshedConnected }
+                if let refreshedLastSeen {
+                    let connectedNow = refreshedConnected ?? connectedDeviceIDs
+                    let offlineLastSeen = refreshedLastSeen.filter { !connectedNow.contains($0.key) }
+                    if deviceLastSeen != offlineLastSeen { deviceLastSeen = offlineLastSeen }
+                }
+                scheduleConflictScanIfNeeded(force: false)
+                let refreshedPreferences = mergeNetworkPreferences(from: optionValues)
+                if preferences != refreshedPreferences { preferences = refreshedPreferences }
+                if isPassive {
+                    if passiveRefreshWarning != refreshWarning { passiveRefreshWarning = refreshWarning }
+                } else {
+                    if passiveRefreshWarning != nil { passiveRefreshWarning = nil }
+                    if errorMessage != refreshWarning { errorMessage = refreshWarning }
+                }
+                await applyPowerPolicy(isPassive: isPassive)
             }
-            scheduleConflictScanIfNeeded(force: false)
-            let refreshedPreferences = mergeNetworkPreferences(from: optionValues)
-            if preferences != refreshedPreferences { preferences = refreshedPreferences }
-            if isPassive {
-                if passiveRefreshWarning != refreshWarning { passiveRefreshWarning = refreshWarning }
-            } else {
-                if passiveRefreshWarning != nil { passiveRefreshWarning = nil }
-                if errorMessage != refreshWarning { errorMessage = refreshWarning }
-            }
-            await applyPowerPolicy(isPassive: isPassive)
         } catch {
             reportRefreshError(error, isPassive: isPassive)
+        }
+    }
+
+    private func fetchPendingFolders() async -> Result<[PendingFolder], Error> {
+        do {
+            return .success(try await api.pendingFolders())
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -311,6 +389,7 @@ final class SyncStore: ObservableObject {
                     apiKey: apiKey
                 )
             }.value
+            deviceID = ""
             isE2ECoreStopped = false
         } catch {
             errorMessage = error.localizedDescription
@@ -322,6 +401,7 @@ final class SyncStore: ObservableObject {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: window)
         do {
+            defer { Task.detached { RoosyncmobileFreeMemory() } }
             try await coreStartupTask.value
             try await waitForCore(until: min(deadline, clock.now.advanced(by: .seconds(5))))
             var syncedFolders = try await loadConfiguredFolders()
@@ -337,22 +417,37 @@ final class SyncStore: ObservableObject {
             if preferences != loadedPreferences { preferences = loadedPreferences }
             try await applyLANRestriction()
             await applyPowerPolicy()
-            folders = try await loadConfiguredFolders()
-            for folder in folders where !folder.paused {
-                try await api.scan(folder.id)
+            let activeFolders = folders.filter { !$0.paused }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for folder in activeFolders {
+                    group.addTask { [api] in
+                        try await api.scan(folder.id)
+                    }
+                }
+                try await group.waitForAll()
             }
 
-            let activeFolders = folders.filter { !$0.paused }
             guard !activeFolders.isEmpty else { return folders.isEmpty || isPolicyRestricted }
-            let minimumWindowEnd = clock.now.advanced(by: .seconds(2))
+            let minimumWindowEnd = clock.now.advanced(by: .milliseconds(500))
             while true {
                 try Task.checkCancellation()
+                let polled: [(String, FolderStatus)] = try await withThrowingTaskGroup(of: (String, FolderStatus).self) { group in
+                    for folder in activeFolders {
+                        group.addTask { [api] in
+                            (folder.id, try await api.folderStatus(folder.id))
+                        }
+                    }
+                    var collected: [(String, FolderStatus)] = []
+                    for try await entry in group {
+                        collected.append(entry)
+                    }
+                    return collected
+                }
                 var complete = true
-                for folder in activeFolders {
-                    let status = try await api.folderStatus(folder.id)
-                    statuses[folder.id] = status
+                for (id, status) in polled {
+                    statuses[id] = status
                     if status.pullErrors > 0 {
-                        throw APIError.folderHasErrors(folder.id)
+                        throw APIError.folderHasErrors(id)
                     }
                     if status.needBytes > 0 || status.state != "idle" {
                         complete = false
@@ -365,7 +460,7 @@ final class SyncStore: ObservableObject {
                 guard clock.now < deadline else {
                     return false
                 }
-                try await Task.sleep(for: .seconds(1))
+                try await Task.sleep(for: .milliseconds(500))
             }
         } catch is CancellationError {
             return false
@@ -378,14 +473,19 @@ final class SyncStore: ObservableObject {
     private func waitForCore(until deadline: ContinuousClock.Instant) async throws {
         let clock = ContinuousClock()
         var lastError: Error?
+        var backoff: UInt64 = 50
         while clock.now < deadline {
             try Task.checkCancellation()
             do {
-                deviceID = try await api.status()
+                try await api.ping()
+                if deviceID.isEmpty {
+                    deviceID = try await api.status()
+                }
                 return
             } catch {
                 lastError = error
-                try await Task.sleep(for: .milliseconds(300))
+                try await Task.sleep(for: .milliseconds(backoff))
+                backoff = min(backoff * 2, 200)
             }
         }
         if let lastError {
@@ -408,8 +508,7 @@ final class SyncStore: ObservableObject {
             defer { networkGate.release() }
             let configurations = try await api.deviceConfigurations()
             let duplicate = configurations.contains { configuration in
-                guard let existing = configuration["deviceID"] as? String else { return false }
-                return Self.canonicalDeviceID(normalizeDeviceID(existing)) == Self.canonicalDeviceID(normalizedID)
+                Self.canonicalDeviceID(normalizeDeviceID(configuration.deviceID)) == Self.canonicalDeviceID(normalizedID)
             }
             guard !duplicate else {
                 throw SyncStoreError.deviceAlreadyExists
@@ -448,7 +547,9 @@ final class SyncStore: ObservableObject {
         let previousBookmarks = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
         var bookmarks = previousBookmarks
         do {
-            let bookmark = try externalURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let bookmark = try await Task.detached {
+                try externalURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            }.value
             bookmarks[folderID] = bookmark
             UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
             try await api.addFolder(id: folderID, name: label, path: externalURL.path)
@@ -472,7 +573,9 @@ final class SyncStore: ObservableObject {
         var updatedBookmarks = bookmarks
         let previousScope = activeScopes[folder.id]
         do {
-            updatedBookmarks[folder.id] = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            updatedBookmarks[folder.id] = try await Task.detached {
+                try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            }.value
             try await api.updateFolderPath(folder.id, path: url.path)
             UserDefaults.standard.set(updatedBookmarks, forKey: "folderBookmarks")
             activeScopes[folder.id] = url
@@ -541,7 +644,8 @@ final class SyncStore: ObservableObject {
         guard getnameinfo(address.pointee.ai_addr, address.pointee.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NAMEREQD) == 0 else {
             return nil
         }
-        let name = String(cString: buffer).split(separator: ".").first.map(String.init) ?? ""
+        let bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        let name = String(decoding: bytes, as: UTF8.self).split(separator: ".").first.map(String.init) ?? ""
         return name.isEmpty ? nil : name
     }
 
@@ -589,6 +693,36 @@ final class SyncStore: ObservableObject {
         }.value
     }
 
+    func shareConfiguredFolders(_ items: [(folderID: String, path: String, password: String)], deviceID: String) async throws -> [String: String] {
+        await Self.sharedFolderGate.acquire()
+        defer { Self.sharedFolderGate.release() }
+        try await coreStartupTask.value
+        let canonical = Self.canonicalDeviceID(deviceID)
+        let payload: [[String: String]] = items.map {
+            ["folderID": $0.folderID, "expectedPath": $0.path, "password": $0.password]
+        }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let requestsJSON = String(decoding: data, as: UTF8.self)
+        let resultJSON = try await Task.detached { () throws -> String in
+            var error: NSError?
+            let result = RoosyncmobileShareFoldersBatch(canonical, requestsJSON, &error)
+            if let error { throw error }
+            return result
+        }.value
+        guard let resultData = resultJSON.data(using: .utf8),
+              let entries = try JSONSerialization.jsonObject(with: resultData) as? [[String: Any]] else {
+            throw APIError.invalidResponse
+        }
+        var failures: [String: String] = [:]
+        for entry in entries {
+            guard let folderID = entry["folderID"] as? String else { continue }
+            if entry["ok"] as? Bool != true {
+                failures[folderID] = entry["error"] as? String ?? "unknown error"
+            }
+        }
+        return failures
+    }
+
     func shareExternalFolder(url: URL, name: String, deviceID: String, password: String = "") async throws -> (id: String, path: String) {
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
@@ -615,7 +749,9 @@ final class SyncStore: ObservableObject {
         let previousBookmarks = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
         var bookmarks = previousBookmarks
         do {
-            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let bookmark = try await Task.detached {
+                try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            }.value
             bookmarks[folderID] = bookmark
             UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
             try await Task.detached {
@@ -707,6 +843,62 @@ final class SyncStore: ObservableObject {
         }
     }
 
+    func dismissPendingDevice(_ device: PendingDevice) async {
+        do {
+            try await api.dismissPendingDevice(device.id)
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func dismissPendingFolder(_ folder: PendingFolder) async {
+        do {
+            try await api.dismissPendingFolder(folderID: folder.id, deviceID: folder.deviceID)
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func pauseAllFolders(_ paused: Bool) async {
+        if !paused && isPolicyRestricted { return }
+        let targets = folders.filter { paused ? !$0.paused : $0.paused }
+        guard !targets.isEmpty else { return }
+        let outcomes = await withTaskGroup(of: (String, Bool, String?).self) { group in
+            for folder in targets {
+                group.addTask { [api] in
+                    do {
+                        try await api.setPaused(paused, folderID: folder.id)
+                        return (folder.id, true, nil)
+                    } catch {
+                        return (folder.id, false, error.localizedDescription)
+                    }
+                }
+            }
+            var collected: [(String, Bool, String?)] = []
+            for await outcome in group {
+                collected.append(outcome)
+            }
+            return collected
+        }
+        var firstError: String?
+        for (id, success, message) in outcomes {
+            if success {
+                if !paused {
+                    policyPausedFolders.remove(id)
+                }
+            } else if firstError == nil {
+                firstError = message
+            }
+        }
+        savePolicyPausedFolders()
+        if let firstError {
+            errorMessage = firstError
+        }
+        await refresh()
+    }
+
     func ignorePatterns(for folderID: String) async throws -> String {
         try await api.ignores(folderID)
     }
@@ -717,33 +909,38 @@ final class SyncStore: ObservableObject {
 
     nonisolated static func conflictFiles(in folderPath: String) -> [ConflictFile] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
-        guard let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: folderPath), includingPropertiesForKeys: Array(keys)) else {
+        guard let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: folderPath), includingPropertiesForKeys: nil) else {
             return []
         }
-        var found: [ConflictFile] = []
+        var result: [ConflictFile] = []
         while let url = enumerator.nextObject() as? URL {
             if enumerator.level == 1, syncthingInternalNames.contains(url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue
             }
-            guard conflictNameParts(url.lastPathComponent) != nil,
-                  let values = try? url.resourceValues(forKeys: keys),
+            guard conflictNameParts(url.lastPathComponent) != nil else { continue }
+            guard let values = try? url.resourceValues(forKeys: keys),
                   values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-            found.append(ConflictFile(url: url))
+            result.append(ConflictFile(url: url))
         }
-        return found.sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
+        return result.sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
     }
 
     nonisolated private static let syncthingInternalNames: Set<String> = [".stfolder", ".stversions", ".stignore"]
 
     func scanConflicts(in folder: SyncthingFolder) async -> [ConflictFile] {
+        let sequence = statuses[folder.id]?.sequence ?? -1
+        if let cached = cachedConflicts[folder.id], lastConflictScanSequences[folder.id] == sequence {
+            return cached
+        }
         let path = folder.path
-        return await Task.detached { Self.conflictFiles(in: path) }.value
+        let folderID = folder.id
+        let files = await Task.detached { Self.conflictFiles(in: path) }.value
+        cachedConflicts[folderID] = files
+        conflictCounts[folderID] = files.count
+        lastConflictScanSequences[folderID] = sequence
+        return files
     }
-
-    private var conflictScanFolderIDs = Set<String>()
-
-    private var pendingForcedConflictScan = false
 
     private func scheduleConflictScanIfNeeded(force: Bool) {
         guard foldersLoaded else { return }
@@ -753,22 +950,42 @@ final class SyncStore: ObservableObject {
         }
         let currentIDs = Set(folders.map(\.id))
         let folderSetChanged = currentIDs != conflictScanFolderIDs
-        if !force && !folderSetChanged, let lastConflictScan, Date().timeIntervalSince(lastConflictScan) < 60 { return }
+        let scanTargets: [SyncthingFolder]
+        if force || folderSetChanged {
+            scanTargets = folders
+        } else {
+            let targets = folders.filter { lastConflictScanSequences[$0.id] != (statuses[$0.id]?.sequence ?? -1) }
+            guard !targets.isEmpty else { return }
+            scanTargets = targets
+        }
+        guard !scanTargets.isEmpty else {
+            conflictScanFolderIDs = currentIDs
+            lastConflictScan = Date()
+            return
+        }
         conflictScanning = true
         conflictScanFolderIDs = currentIDs
-        let paths = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.path) })
+        let scanPlan: [(id: String, path: String, sequence: Int64)] = scanTargets.map {
+            ($0.id, $0.path, statuses[$0.id]?.sequence ?? -1)
+        }
         Task { [weak self] in
-            let counts = await Task.detached { () -> [String: Int] in
-                var result: [String: Int] = [:]
-                for (id, path) in paths {
-                    result[id] = SyncStore.conflictFiles(in: path).count
+            let scanned = await Task.detached { () -> [(id: String, sequence: Int64, files: [ConflictFile])] in
+                scanPlan.map { entry in
+                    (entry.id, entry.sequence, SyncStore.conflictFiles(in: entry.path))
                 }
-                return result
             }.value
             guard let self else { return }
             self.conflictScanning = false
             self.lastConflictScan = Date()
+            var counts = self.conflictCounts
+            var conflicts = self.cachedConflicts
+            for entry in scanned {
+                counts[entry.id] = entry.files.count
+                conflicts[entry.id] = entry.files
+                self.lastConflictScanSequences[entry.id] = entry.sequence
+            }
             if self.conflictCounts != counts { self.conflictCounts = counts }
+            if self.cachedConflicts != conflicts { self.cachedConflicts = conflicts }
             if self.pendingForcedConflictScan {
                 self.pendingForcedConflictScan = false
                 self.scheduleConflictScanIfNeeded(force: true)
@@ -776,7 +993,7 @@ final class SyncStore: ObservableObject {
         }
     }
 
-    private static func validateConflict(_ url: URL, folderID: String, folders: [SyncthingFolder]) throws {
+    nonisolated private static func validateConflict(_ url: URL, folderID: String, folders: [SyncthingFolder]) throws {
         guard conflictNameParts(url.lastPathComponent) != nil else {
             throw SyncStoreError.invalidConflictName
         }
@@ -798,24 +1015,33 @@ final class SyncStore: ObservableObject {
     }
 
     func resolve(_ conflict: ConflictFile, keep: Bool, folderID: String) async throws {
-        let fileManager = FileManager.default
-        try Self.validateConflict(conflict.url, folderID: folderID, folders: folders)
+        let snapshotFolders = folders
+        let url = conflict.url
         if keep {
-            let name = conflict.url.lastPathComponent
+            let name = url.lastPathComponent
             guard let (originalName, extensionSuffix) = Self.conflictNameParts(name) else {
                 throw SyncStoreError.invalidConflictName
             }
-            let parent = conflict.url.deletingLastPathComponent()
-            var candidate = parent.appendingPathComponent("\(originalName) (conflict copy)\(extensionSuffix)")
-            var suffix = 2
-            while fileManager.fileExists(atPath: candidate.path) {
-                candidate = parent.appendingPathComponent("\(originalName) (conflict copy \(suffix))\(extensionSuffix)")
-                suffix += 1
-            }
-            try fileManager.moveItem(at: conflict.url, to: candidate)
+            try await Task.detached {
+                try Self.validateConflict(url, folderID: folderID, folders: snapshotFolders)
+                let fileManager = FileManager.default
+                let parent = url.deletingLastPathComponent()
+                var candidate = parent.appendingPathComponent("\(originalName) (conflict copy)\(extensionSuffix)")
+                var suffix = 2
+                while fileManager.fileExists(atPath: candidate.path) {
+                    candidate = parent.appendingPathComponent("\(originalName) (conflict copy \(suffix))\(extensionSuffix)")
+                    suffix += 1
+                }
+                try fileManager.moveItem(at: url, to: candidate)
+            }.value
         } else {
-            try fileManager.removeItem(at: conflict.url)
+            try await Task.detached {
+                try Self.validateConflict(url, folderID: folderID, folders: snapshotFolders)
+                try FileManager.default.removeItem(at: url)
+            }.value
         }
+        cachedConflicts[folderID]?.removeAll { $0.url == url }
+        conflictCounts[folderID] = cachedConflicts[folderID]?.count ?? 0
         try await api.scan(folderID)
         scheduleConflictScanIfNeeded(force: true)
     }
@@ -841,14 +1067,15 @@ final class SyncStore: ObservableObject {
         await networkGate.acquire()
         do {
             defer { networkGate.release() }
-            var options = try await api.options()
-            options["localAnnounceEnabled"] = value.discoveryEnabled
-            options["globalAnnounceEnabled"] = value.discoveryEnabled && !value.lanOnly
-            options["relaysEnabled"] = value.relaysEnabled && !value.lanOnly
-            options["natEnabled"] = !value.lanOnly
-            options["maxSendKbps"] = value.maxSendKbps
-            options["maxRecvKbps"] = value.maxReceiveKbps
-            try await api.saveOptions(options)
+            let patch = SyncthingOptionsPatch(
+                localAnnounceEnabled: value.discoveryEnabled,
+                globalAnnounceEnabled: value.discoveryEnabled && !value.lanOnly,
+                relaysEnabled: value.relaysEnabled && !value.lanOnly,
+                natEnabled: !value.lanOnly,
+                maxSendKbps: value.maxSendKbps,
+                maxRecvKbps: value.maxReceiveKbps
+            )
+            try await api.saveOptions(patch)
             try await applyLANRestrictionCore(value.lanOnly)
             preferences = value
             UserDefaults.standard.set(value.discoveryEnabled, forKey: "discoveryEnabled")
@@ -871,8 +1098,23 @@ final class SyncStore: ObservableObject {
     }
 
     func updateSceneActivity(_ active: Bool) {
+        let wasActive = sceneIsActive
         sceneIsActive = active
         updateKeepAwake()
+        if active {
+            if !wasActive {
+                start()
+                Task { [weak self] in
+                    await self?.refresh(isPassive: true)
+                }
+            }
+        } else {
+            refreshTask?.cancel()
+            refreshTask = nil
+            Task.detached {
+                RoosyncmobileFreeMemory()
+            }
+        }
     }
 
     var isPolicyRestricted: Bool {
@@ -991,7 +1233,7 @@ final class SyncStore: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = sceneIsActive && preferences.keepAliveWhileCharging && charging
     }
 
-    private func mergeNetworkPreferences(from values: [String: Any]) -> NetworkPreferences {
+    private func mergeNetworkPreferences(from values: SyncthingOptions) -> NetworkPreferences {
         let defaults = UserDefaults.standard
         var loaded = preferences
         if defaults.bool(forKey: "networkPreferencesSaved") {
@@ -1001,11 +1243,11 @@ final class SyncStore: ObservableObject {
             loaded.maxSendKbps = defaults.object(forKey: "maxSendKbps") as? Int ?? 0
             loaded.maxReceiveKbps = defaults.object(forKey: "maxReceiveKbps") as? Int ?? 0
         } else {
-            loaded.discoveryEnabled = values["localAnnounceEnabled"] as? Bool ?? true
-            loaded.relaysEnabled = values["relaysEnabled"] as? Bool ?? true
+            loaded.discoveryEnabled = values.localAnnounceEnabled
+            loaded.relaysEnabled = values.relaysEnabled
             loaded.lanOnly = false
-            loaded.maxSendKbps = values["maxSendKbps"] as? Int ?? 0
-            loaded.maxReceiveKbps = values["maxRecvKbps"] as? Int ?? 0
+            loaded.maxSendKbps = values.maxSendKbps
+            loaded.maxReceiveKbps = values.maxRecvKbps
         }
         return loaded
     }
@@ -1017,18 +1259,32 @@ final class SyncStore: ObservableObject {
         try await applyLANRestrictionCore(enabled)
     }
 
-    func applyLANRestrictionCore(_ enabled: Bool) async throws {
-        let configurations = try await api.deviceConfigurations()
+    func applyLANRestriction(configurations: [DeviceConfigurationRecord]) async throws {
+        await networkGate.acquire()
+        defer { networkGate.release() }
+        let enabled = UserDefaults.standard.object(forKey: "lanOnly") as? Bool ?? false
+        try await applyLANRestrictionCore(enabled, configurations: configurations)
+    }
+
+    func applyLANRestrictionCore(_ enabled: Bool, configurations: [DeviceConfigurationRecord]? = nil) async throws {
+        let records: [DeviceConfigurationRecord]
+        if let configurations {
+            records = configurations
+        } else {
+            records = try await api.deviceConfigurations()
+        }
         var originalNetworks = UserDefaults.standard.dictionary(forKey: "originalAllowedNetworks") as? [String: [String]] ?? [:]
-        let deviceIDs = Set(configurations.compactMap { $0["deviceID"] as? String })
-        for configuration in configurations {
-            guard let deviceID = configuration["deviceID"] as? String else { continue }
+        let persisted = originalNetworks
+        var networksDirty = false
+        let deviceIDs = Set(records.map { Self.canonicalDeviceID($0.deviceID) })
+        for configuration in records {
+            let deviceID = configuration.deviceID
             let key = Self.canonicalDeviceID(deviceID)
-            let configuredNetworks = configuration["allowedNetworks"] as? [String] ?? []
+            let configuredNetworks = configuration.allowedNetworks
             if enabled {
                 if originalNetworks[key] == nil {
                     originalNetworks[key] = configuredNetworks
-                    UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
+                    networksDirty = true
                 }
                 let intended = originalNetworks[key] ?? configuredNetworks
                 let restricted = try intersectNetworksForLANOnly(intended)
@@ -1037,11 +1293,18 @@ final class SyncStore: ObservableObject {
                 }
             } else if let previousNetworks = originalNetworks.removeValue(forKey: key),
                       configuredNetworks != previousNetworks {
+                networksDirty = true
                 try await api.setAllowedNetworks(previousNetworks, deviceID: deviceID)
             }
         }
-        originalNetworks = originalNetworks.filter { deviceIDs.contains($0.key) }
-        UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
+        let filtered = originalNetworks.filter { deviceIDs.contains($0.key) }
+        if filtered.count != originalNetworks.count {
+            originalNetworks = filtered
+            networksDirty = true
+        }
+        if networksDirty || persisted != originalNetworks {
+            UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
+        }
     }
 
     func setOriginalAllowedNetworks(_ networks: [String], deviceID: String) {
@@ -1056,7 +1319,10 @@ final class SyncStore: ObservableObject {
     }
 
     private func savePolicyPausedFolders() {
-        UserDefaults.standard.set(policyPausedFolders.sorted(), forKey: "policyPausedFolders")
+        let sorted = policyPausedFolders.sorted()
+        if (UserDefaults.standard.stringArray(forKey: "policyPausedFolders") ?? []) != sorted {
+            UserDefaults.standard.set(sorted, forKey: "policyPausedFolders")
+        }
     }
 
     private func restoreBookmarksIfNeeded(for configuredFolders: [SyncthingFolder]) async -> Bool {
@@ -1066,15 +1332,29 @@ final class SyncStore: ObservableObject {
         var bookmarks = storedBookmarks
         var updatedPath = false
         let folderIDs = Set(configuredFolders.map(\.id))
-        for (folderID, bookmark) in storedBookmarks where folderIDs.contains(folderID) {
-            var stale = false
-            guard let url = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
-                  url.startAccessingSecurityScopedResource() else {
+        let resolutionInputs = storedBookmarks.filter { folderIDs.contains($0.key) }
+        let resolution: (resolved: [String: URL], refreshed: [String: Data]) = await Task.detached {
+            var urls: [String: URL] = [:]
+            var refreshed: [String: Data] = [:]
+            for (folderID, bookmark) in resolutionInputs {
+                var stale = false
+                guard let url = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
+                urls[folderID] = url
+                if stale, let data = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                    refreshed[folderID] = data
+                }
+            }
+            return (urls, refreshed)
+        }.value
+        let resolved = resolution.resolved
+        let refreshedBookmarks = resolution.refreshed
+        for (folderID, _) in storedBookmarks where folderIDs.contains(folderID) {
+            guard let url = resolved[folderID], url.startAccessingSecurityScopedResource() else {
                 foldersNeedingReauthorization.insert(folderID)
                 continue
             }
             activeScopes[folderID] = url
-            if stale, let refreshed = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            if let refreshed = refreshedBookmarks[folderID] {
                 bookmarks[folderID] = refreshed
             }
             if let folder = configuredFolders.first(where: { $0.id == folderID }), folder.path != url.path {
@@ -1087,13 +1367,14 @@ final class SyncStore: ObservableObject {
             }
         }
         bookmarks = bookmarks.filter { folderIDs.contains($0.key) }
-        UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
+        if (UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]) != bookmarks {
+            UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
+        }
         return updatedPath
     }
 
     private func reconcileAppDocumentsFolderPaths(for configuredFolders: [SyncthingFolder]) async throws -> Bool {
-        let fileManager = FileManager.default
-        let documentsDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documentsDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .standardizedFileURL
         let bookmarks = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
         let bookmarkedFolderIDs = Set(bookmarks.keys)
@@ -1102,10 +1383,12 @@ final class SyncStore: ObservableObject {
             guard let path = rebasedAppDocumentsPath(folder.path, to: documentsDirectory), path != folder.path else {
                 continue
             }
-            try fileManager.createDirectory(
-                at: URL(fileURLWithPath: path, isDirectory: true),
-                withIntermediateDirectories: true
-            )
+            try await Task.detached {
+                try FileManager.default.createDirectory(
+                    at: URL(fileURLWithPath: path, isDirectory: true),
+                    withIntermediateDirectories: true
+                )
+            }.value
             try await api.updateFolderPath(folder.id, path: path)
             updatedPath = true
         }
@@ -1151,30 +1434,35 @@ final class SyncStore: ObservableObject {
             component = label
         }
         try await ensureFolderIDAvailable(folderID)
-        let fileManager = FileManager.default
-        let vaults = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Vaults", isDirectory: true).standardizedFileURL
-        try fileManager.createDirectory(at: vaults, withIntermediateDirectories: true)
-        let idSuffix = folderID.unicodeScalars
-            .filter { CharacterSet.alphanumerics.contains($0) }
-            .map { String($0) }
-            .joined()
-        var path = vaults.appendingPathComponent(component, isDirectory: true)
-        if fileManager.fileExists(atPath: path.path) {
-            component += " (\(idSuffix.prefix(8).isEmpty ? "folder" : String(idSuffix.prefix(8))))"
-            path = vaults.appendingPathComponent(component, isDirectory: true)
-            var collision = 2
-            while fileManager.fileExists(atPath: path.path) {
-                path = vaults.appendingPathComponent("\(component) \(collision)", isDirectory: true)
-                collision += 1
+        let initialComponent = component
+        let path = try await Task.detached { () throws -> URL in
+            let fileManager = FileManager.default
+            let vaults = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Vaults", isDirectory: true).standardizedFileURL
+            try fileManager.createDirectory(at: vaults, withIntermediateDirectories: true)
+            let idSuffix = folderID.unicodeScalars
+                .filter { CharacterSet.alphanumerics.contains($0) }
+                .map { String($0) }
+                .joined()
+            var mutableComponent = initialComponent
+            var path = vaults.appendingPathComponent(mutableComponent, isDirectory: true)
+            if fileManager.fileExists(atPath: path.path) {
+                mutableComponent += " (\(idSuffix.prefix(8).isEmpty ? "folder" : String(idSuffix.prefix(8))))"
+                path = vaults.appendingPathComponent(mutableComponent, isDirectory: true)
+                var collision = 2
+                while fileManager.fileExists(atPath: path.path) {
+                    path = vaults.appendingPathComponent("\(mutableComponent) \(collision)", isDirectory: true)
+                    collision += 1
+                }
             }
-        }
-        let resolvedVaults = vaults.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolvedPath = path.resolvingSymlinksInPath().standardizedFileURL.path
-        guard resolvedPath.hasPrefix(resolvedVaults + "/") else {
-            throw SyncStoreError.invalidFolderName
-        }
-        try fileManager.createDirectory(at: path, withIntermediateDirectories: false)
+            let resolvedVaults = vaults.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedPath = path.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolvedPath.hasPrefix(resolvedVaults + "/") else {
+                throw SyncStoreError.invalidFolderName
+            }
+            try fileManager.createDirectory(at: path, withIntermediateDirectories: false)
+            return path
+        }.value
         do {
             try await api.addFolder(id: folderID, name: label, path: path.path, sharedWith: sharedWith)
             await refresh()
@@ -1256,15 +1544,6 @@ final class SyncStore: ObservableObject {
         return name
     }
 
-    private func run(_ operation: () async throws -> Void) async {
-        do {
-            try await operation()
-            await refresh()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
     private func normalizeDeviceID(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if let components = URLComponents(string: trimmed),
@@ -1279,22 +1558,120 @@ final class SyncStore: ObservableObject {
         return Self.canonicalDeviceID(normalizeDeviceID(candidate)) == Self.canonicalDeviceID(deviceID)
     }
 
-    func existingDeviceConfigurations() async throws -> [[String: Any]] {
+    func existingDeviceConfigurations() async throws -> [DeviceConfigurationRecord] {
         try await coreStartupTask.value
         return try await api.deviceConfigurations()
     }
 
-    static func canonicalDeviceID(_ value: String) -> String {
-        var error: NSError?
-        let normalized = RoosyncmobileNormalizeDeviceID(value, &error)
-        if error == nil, !normalized.isEmpty {
-            return normalized
+    nonisolated static func canonicalDeviceID(_ value: String) -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".utf8)
+        func alphabetIndex(of byte: UInt8) -> Int? {
+            alphabet.firstIndex(of: byte)
         }
-        return "\u{0}invalid:\(value)"
+        func luhn32(_ input: [UInt8]) -> UInt8? {
+            var factor = 1
+            var sum = 0
+            let n = 32
+            for byte in input {
+                guard let codepoint = alphabetIndex(of: byte) else { return nil }
+                var addend = factor * codepoint
+                factor = factor == 2 ? 1 : 2
+                addend = addend / n + addend % n
+                sum += addend
+            }
+            let remainder = sum % n
+            let check = (n - remainder) % n
+            return alphabet[check]
+        }
+
+        var cleaned: [UInt8] = []
+        for byte in value.uppercased().utf8 {
+            switch byte {
+            case UInt8(ascii: "0"):
+                cleaned.append(UInt8(ascii: "O"))
+            case UInt8(ascii: "1"):
+                cleaned.append(UInt8(ascii: "I"))
+            case UInt8(ascii: "8"):
+                cleaned.append(UInt8(ascii: "B"))
+            case UInt8(ascii: "-"), UInt8(ascii: " "), UInt8(ascii: "="), 0x09, 0x0A, 0x0D:
+                continue
+            default:
+                cleaned.append(byte)
+            }
+        }
+
+        var base52: [UInt8]
+        if cleaned.count == 56 {
+            var data: [UInt8] = []
+            for group in stride(from: 0, to: 56, by: 14) {
+                let body = Array(cleaned[group..<(group + 13)])
+                let check = cleaned[group + 13]
+                guard let expected = luhn32(body), expected == check else {
+                    return "\u{0}invalid:\(value)"
+                }
+                data.append(contentsOf: body)
+            }
+            base52 = data
+        } else if cleaned.count == 52 {
+            base52 = cleaned
+        } else {
+            return "\u{0}invalid:\(value)"
+        }
+
+        var bytes = [UInt8](repeating: 0, count: 32)
+        var bitPosition = 0
+        for byte in base52 {
+            guard let value5 = alphabetIndex(of: byte) else {
+                return "\u{0}invalid:\(value)"
+            }
+            for bit in stride(from: 4, through: 0, by: -1) {
+                let absoluteBit = bitPosition + (4 - bit)
+                if absoluteBit < 256, (value5 & (1 << bit)) != 0 {
+                    bytes[absoluteBit / 8] |= UInt8(1 << (7 - (absoluteBit % 8)))
+                }
+            }
+            bitPosition += 5
+        }
+        guard bytes.contains(where: { $0 != 0 }) else {
+            return "\u{0}invalid:\(value)"
+        }
+
+        var encoded: [UInt8] = []
+        encoded.reserveCapacity(52)
+        var bitIndex = 0
+        while encoded.count < 52 {
+            var value5 = 0
+            for offset in 0..<5 {
+                let absoluteBit = bitIndex + offset
+                value5 <<= 1
+                if absoluteBit < 256, (bytes[absoluteBit / 8] & UInt8(1 << (7 - (absoluteBit % 8)))) != 0 {
+                    value5 |= 1
+                }
+            }
+            encoded.append(alphabet[value5])
+            bitIndex += 5
+        }
+
+        var withChecks: [UInt8] = []
+        for group in stride(from: 0, to: 52, by: 13) {
+            let body = Array(encoded[group..<min(group + 13, 52)])
+            withChecks.append(contentsOf: body)
+            if let check = luhn32(body) {
+                withChecks.append(check)
+            }
+        }
+        var canonical = ""
+        for (index, byte) in withChecks.enumerated() {
+            if index > 0 && index % 7 == 0 {
+                canonical.append("-")
+            }
+            canonical.append(Character(UnicodeScalar(byte)))
+        }
+        return canonical
     }
 }
 
-struct ConflictFile: Identifiable {
+struct ConflictFile: Identifiable, Equatable, Sendable {
     let url: URL
     var id: String { url.path }
 }

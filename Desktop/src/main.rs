@@ -4,7 +4,8 @@ use roosync::pair;
 use roosync::register;
 
 fn usage() {
-    eprintln!("roosync - RooSync Tailscale pairing companion\n\nUsage:\n  roosync                 open the RooSync window\n  roosync invite          print this device's pairing invite link\n  roosync open <url>      review a pairing invite, then connect on approval\n  roosync register        register the roosync:// link handler for this user\n  roosync agent           keep the RooSync engine running in the background");
+    eprintln!("roosync - RooSync Tailscale pairing companion\n\nUsage:\n  roosync                 open the RooSync window\n  roosync invite          print this device's pairing invite link\n  roosync open <url>      review a pairing invite, then connect on approval\n  roosync register        register the roosync:// link handler for this user\n  roosync agent           keep the RooSync engine running in the background
+  roosync status          print the sync status of this device, its peers and folders");
 }
 
 fn fatal(err: String) -> ! {
@@ -45,6 +46,15 @@ fn main() {
                 fatal(e);
             }
         }
+        "status" => {
+            if args.len() != 1 {
+                usage();
+                std::process::exit(2);
+            }
+            if let Err(e) = print_status() {
+                fatal(e);
+            }
+        }
         "register" => {
             if let Err(e) = register::register_url_handler() {
                 fatal(e);
@@ -78,6 +88,52 @@ fn ui_open_invite(url: &str) -> Result<(), String> {
 #[cfg(not(feature = "ui"))]
 fn ui_open_invite(_url: &str) -> Result<(), String> {
     Err("this build has no window support".into())
+}
+
+fn print_status() -> Result<(), String> {
+    let client = roosync::syncconfig::open_cached_syncthing()?;
+    let snapshot = pair::fetch_snapshot(&client).map_err(|e| e.to_string())?;
+    println!("Device: {}", snapshot.my_id);
+    let mut connected_names = Vec::new();
+    let conns = snapshot.connections.get("connections").cloned().unwrap_or(serde_json::Value::Null);
+    let mut connected_count = 0;
+    for device in &snapshot.devices {
+        if device.device_id == snapshot.my_id {
+            continue;
+        }
+        let entry = conns.get(&device.device_id);
+        let is_connected = entry.and_then(|c| c.get("connected")).and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_connected {
+            connected_count += 1;
+            let name = if device.name.is_empty() { device.device_id.clone() } else { device.name.clone() };
+            connected_names.push(name);
+        }
+    }
+    println!("Peers: {} connected{}", connected_count, if connected_names.is_empty() { String::new() } else { format!(" ({})", connected_names.join(", ")) });
+    for folder in &snapshot.folders {
+        let label = if folder.label.is_empty() { &folder.id } else { &folder.label };
+        match &folder.status {
+            Some(status) => {
+                let fs = roosync::status::FolderStatus {
+                    state: status.state.clone(),
+                    need_files: status.need_files,
+                    need_bytes: status.need_bytes,
+                    pull_errors: status.pull_errors,
+                    state_changed: status.state_changed.clone(),
+                    global_bytes: status.global_bytes,
+                    in_sync_bytes: status.in_sync_bytes,
+                    sequence: status.sequence,
+                };
+                let paused_note = if folder.paused { " (paused)" } else { "" };
+                println!("Folder {}: {}{} — {}", label, fs.summary(), paused_note, folder.path);
+            }
+            None => println!("Folder {}: status unknown — {}", label, folder.path),
+        }
+    }
+    if snapshot.folders.is_empty() {
+        println!("Folders: none configured");
+    }
+    Ok(())
 }
 
 #[cfg(feature = "ui")]

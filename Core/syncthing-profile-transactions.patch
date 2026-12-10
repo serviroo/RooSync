@@ -2,11 +2,12 @@ diff --git a/lib/api/api.go b/lib/api/api.go
 index 5fa3e43..1fa091a 100644
 --- a/lib/api/api.go
 +++ b/lib/api/api.go
-@@ -328,6 +328,7 @@ func (s *service) Serve(ctx context.Context) error {
+@@ -328,6 +328,8 @@ func (s *service) Serve(ctx context.Context) error {
  	configBuilder.registerOptions("/rest/config/options")
  	configBuilder.registerLDAP("/rest/config/ldap")
  	configBuilder.registerGUI("/rest/config/gui")
 +	configBuilder.registerRooSync()
++	s.registerRooSyncService(restMux)
  
  	// Deprecated config endpoints
  	configBuilder.registerConfigDeprecated("/rest/system/config") // POST instead of PUT

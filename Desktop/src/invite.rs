@@ -287,6 +287,17 @@ struct Prefix {
     v6: u128,
 }
 
+const LAN_ONLY_PREFIXES: [Prefix; 8] = [
+    Prefix { is_v4: true, bits: 8, v4: 0x0A00_0000, v6: 0 },
+    Prefix { is_v4: true, bits: 12, v4: 0xAC10_0000, v6: 0 },
+    Prefix { is_v4: true, bits: 16, v4: 0xC0A8_0000, v6: 0 },
+    Prefix { is_v4: true, bits: 16, v4: 0xA9FE_0000, v6: 0 },
+    Prefix { is_v4: true, bits: 8, v4: 0x7F00_0000, v6: 0 },
+    Prefix { is_v4: false, bits: 7, v4: 0, v6: 0xfc00_0000_0000_0000_0000_0000_0000_0000 },
+    Prefix { is_v4: false, bits: 10, v4: 0, v6: 0xfe80_0000_0000_0000_0000_0000_0000_0000 },
+    Prefix { is_v4: false, bits: 128, v4: 0, v6: 1 },
+];
+
 fn parse_prefix(raw: &str) -> Result<Prefix, String> {
     let (addr, bits) = raw.split_once('/').ok_or_else(|| format!("the network rule {:?} is not a valid prefix", raw))?;
     if let Ok(v4) = addr.parse::<Ipv4Addr>() {
@@ -354,10 +365,18 @@ fn narrower_if_overlapping(rule: &Prefix, lan: &Prefix) -> Option<String> {
 }
 
 pub fn intersect_for_lan_only(rules: &[String]) -> Result<Vec<String>, String> {
-    intersect_with_ranges(rules, &LAN_ONLY_RANGES, &[TAILSCALE_ULA_DENY])
+    intersect_with_prefixes(rules, &LAN_ONLY_PREFIXES, &[TAILSCALE_ULA_DENY])
 }
 
 pub fn intersect_with_ranges(rules: &[String], ranges: &[&str], extra_deny: &[&str]) -> Result<Vec<String>, String> {
+    let mut prefixes = Vec::with_capacity(ranges.len());
+    for lan in ranges {
+        prefixes.push(parse_prefix(lan)?);
+    }
+    intersect_with_prefixes(rules, &prefixes, extra_deny)
+}
+
+fn intersect_with_prefixes(rules: &[String], ranges: &[Prefix], extra_deny: &[&str]) -> Result<Vec<String>, String> {
     let mut positive: Vec<String> = rules.to_vec();
     if positive.is_empty() {
         positive = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
@@ -374,12 +393,11 @@ pub fn intersect_with_ranges(rules: &[String], ranges: &[&str], extra_deny: &[&s
             out.push(rule.clone());
             continue;
         }
-        for lan in ranges {
-            let lan_prefix = parse_prefix(lan)?;
+        for lan_prefix in ranges {
             if lan_prefix.is_v4 != rule_prefix.is_v4 {
                 continue;
             }
-            if let Some(narrower) = narrower_if_overlapping(&rule_prefix, &lan_prefix) {
+            if let Some(narrower) = narrower_if_overlapping(&rule_prefix, lan_prefix) {
                 if !out.contains(&narrower) {
                     out.push(narrower);
                 }
@@ -391,4 +409,39 @@ pub fn intersect_with_ranges(rules: &[String], ranges: &[&str], extra_deny: &[&s
         return Ok(vec!["!0.0.0.0/0".to_string(), "!::/0".to_string()]);
     }
     Ok(out)
+}
+
+const LUHN_BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn luhn32(s: &str) -> char {
+    let mut factor = 1usize;
+    let mut sum = 0usize;
+    let n = 32usize;
+    for b in s.bytes() {
+        let codepoint = LUHN_BASE32.iter().position(|c| *c == b).unwrap_or(0);
+        let mut addend = factor * codepoint;
+        factor = if factor == 2 { 1 } else { 2 };
+        addend = (addend / n) + (addend % n);
+        sum += addend;
+    }
+    let remainder = sum % n;
+    LUHN_BASE32[(n - remainder) % n] as char
+}
+
+pub fn device_id_from_sha256(sum: &[u8; 32]) -> String {
+    let encoded = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, sum);
+    let mut with_check = String::with_capacity(56);
+    for i in 0..4 {
+        let part = &encoded[i * 13..(i + 1) * 13];
+        with_check.push_str(part);
+        with_check.push(luhn32(part));
+    }
+    let mut out = String::with_capacity(63);
+    for i in 0..8 {
+        if i > 0 {
+            out.push('-');
+        }
+        out.push_str(&with_check[i * 7..(i + 1) * 7]);
+    }
+    out
 }

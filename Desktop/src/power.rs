@@ -4,12 +4,18 @@ fn power_supply_root() -> String {
 }
 
 #[cfg(target_os = "linux")]
-pub fn has_battery() -> bool {
+fn detect_battery() -> bool {
     let entries = match std::fs::read_dir(power_supply_root()) {
         Ok(e) => e,
         Err(_) => return false,
     };
     entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with("BAT"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn has_battery() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(detect_battery)
 }
 
 #[cfg(target_os = "linux")]
@@ -45,15 +51,18 @@ pub fn on_battery() -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn has_battery() -> bool {
-    let output = std::process::Command::new("pmset").args(["-g", "batt"]).output();
-    match output {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).contains("InternalBattery"),
-        Err(_) => false,
-    }
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let output = std::process::Command::new("pmset").args(["-g", "batt"]).output();
+        match output {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains("InternalBattery"),
+            Err(_) => false,
+        }
+    })
 }
 
 #[cfg(target_os = "macos")]
-pub fn on_battery() -> bool {
+fn detect_on_battery() -> bool {
     let output = std::process::Command::new("pmset").args(["-g", "batt"]).output();
     match output {
         Ok(o) => {
@@ -62,6 +71,23 @@ pub fn on_battery() -> bool {
         }
         Err(_) => false,
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn on_battery() -> bool {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    {
+        let guard = CACHE.lock().unwrap();
+        if let Some((when, value)) = &*guard {
+            if when.elapsed() < std::time::Duration::from_secs(5) {
+                return *value;
+            }
+        }
+    }
+    let value = detect_on_battery();
+    let mut guard = CACHE.lock().unwrap();
+    *guard = Some((std::time::Instant::now(), value));
+    value
 }
 
 #[cfg(windows)]
@@ -98,7 +124,8 @@ pub fn power_status() -> (bool, bool) {
 
 #[cfg(windows)]
 pub fn has_battery() -> bool {
-    power_status().0
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| power_status().0)
 }
 
 #[cfg(windows)]
@@ -108,7 +135,8 @@ pub fn on_battery() -> bool {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn has_battery() -> bool {
-    false
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| false)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

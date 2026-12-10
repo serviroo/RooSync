@@ -228,17 +228,20 @@ func (i Invite) Fingerprint() string {
 }
 
 func RuleAllows(rules []string, addr netip.Addr) bool {
-	ip := net.ParseIP(addr.String())
-	if ip == nil {
+	if !addr.IsValid() {
 		return false
 	}
+	addr = addr.Unmap()
 	for _, rule := range rules {
 		raw, deny := strings.CutPrefix(rule, "!")
-		_, cidr, err := net.ParseCIDR(raw)
+		prefix, err := netip.ParsePrefix(raw)
 		if err != nil {
 			continue
 		}
-		if cidr.Contains(ip) {
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		if prefix.Contains(addr) {
 			return !deny
 		}
 	}
@@ -250,6 +253,17 @@ var lanOnlyRanges = []string{
 	"fc00::/7", "fe80::/10", "::1/128",
 }
 
+var lanOnlyPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("::1/128"),
+}
+
 const tailscaleULADeny = "!fd7a:115c:a1e0::/48"
 
 func LANOnlyRanges() []string {
@@ -257,10 +271,22 @@ func LANOnlyRanges() []string {
 }
 
 func IntersectForLANOnly(rules []string) ([]string, error) {
-	return IntersectWithRanges(rules, lanOnlyRanges, tailscaleULADeny)
+	return intersectWithPrefixes(rules, lanOnlyPrefixes, tailscaleULADeny)
 }
 
 func IntersectWithRanges(rules []string, ranges []string, extraDeny ...string) ([]string, error) {
+	prefixes := make([]netip.Prefix, 0, len(ranges))
+	for _, lan := range ranges {
+		lanPrefix, err := netip.ParsePrefix(lan)
+		if err != nil {
+			return nil, fmt.Errorf("the LAN range %q is not a valid prefix: %w", lan, err)
+		}
+		prefixes = append(prefixes, lanPrefix)
+	}
+	return intersectWithPrefixes(rules, prefixes, extraDeny...)
+}
+
+func intersectWithPrefixes(rules []string, ranges []netip.Prefix, extraDeny ...string) ([]string, error) {
 	positive := rules
 	if len(positive) == 0 {
 		positive = []string{"0.0.0.0/0", "::/0"}
@@ -281,11 +307,7 @@ func IntersectWithRanges(rules []string, ranges []string, extraDeny ...string) (
 			out = append(out, rule)
 			continue
 		}
-		for _, lan := range ranges {
-			lanPrefix, err := netip.ParsePrefix(lan)
-			if err != nil {
-				return nil, fmt.Errorf("the LAN range %q is not a valid prefix: %w", lan, err)
-			}
+		for _, lanPrefix := range ranges {
 			if lanPrefix.Addr().Is4() != rulePrefix.Addr().Is4() {
 				continue
 			}

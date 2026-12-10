@@ -193,23 +193,30 @@ pub fn verify_saved_endpoint(client: &crate::syncconfig::RestClient, invite: &cr
     Ok(())
 }
 
-pub fn discovery_endpoint(client: &crate::syncconfig::RestClient, addr: std::net::IpAddr) -> Option<std::net::SocketAddr> {
-    let data = client.do_request("GET", "/rest/system/discovery", None).ok()?;
-    let discovered: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    let obj = discovered.as_object()?;
+pub fn discovery_endpoints(client: &crate::syncconfig::RestClient) -> std::collections::HashMap<std::net::IpAddr, std::net::SocketAddr> {
+    let mut out = std::collections::HashMap::new();
+    let data = match client.do_request("GET", "/rest/system/discovery", None) {
+        Ok(d) => d,
+        Err(_) => return out,
+    };
+    let discovered: serde_json::Value = match serde_json::from_slice(&data) {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    let Some(obj) = discovered.as_object() else { return out };
     for (_, entry) in obj {
         if let Some(addrs) = entry.get("addresses").and_then(|v| v.as_array()) {
             for raw in addrs {
                 let Some(raw) = raw.as_str() else { continue };
                 let Some(hostport) = raw.strip_prefix("tcp://") else { continue };
                 let Ok(parsed) = hostport.parse::<std::net::SocketAddr>() else { continue };
-                if parsed.ip() == addr && parsed.port() != 0 {
-                    return Some(parsed);
+                if parsed.port() != 0 {
+                    out.insert(parsed.ip(), parsed);
                 }
             }
         }
     }
-    None
+    out
 }
 
 pub fn tailnet_candidates(addrs: &[std::net::IpAddr], discovered: &std::collections::HashMap<std::net::IpAddr, std::net::SocketAddr>, port: u16, use_discovery: bool) -> Vec<std::net::SocketAddr> {
@@ -286,26 +293,53 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertVerifier {
 }
 
 pub fn resolve_tailnet_identity(client: &crate::syncconfig::RestClient, addrs: &[std::net::IpAddr], port: u16, discovery: bool) -> Result<crate::invite::Invite, String> {
-    let mut discovered = std::collections::HashMap::new();
-    if discovery {
-        for addr in addrs {
-            if let Some(ep) = discovery_endpoint(client, *addr) {
-                discovered.insert(*addr, ep);
-            }
-        }
-    }
+    let discovered = if discovery {
+        discovery_endpoints(client)
+    } else {
+        std::collections::HashMap::new()
+    };
     let candidates = tailnet_candidates(addrs, &discovered, port, discovery);
-    let mut last_err: Option<String> = None;
+    if candidates.is_empty() {
+        return Err("no usable tailnet address".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pending = 0;
     for endpoint in candidates {
-        match resolve_tailnet_peer(client, endpoint) {
-            Ok(invite) => return Ok(invite),
-            Err(e) => last_err = Some(e),
+        let sender = tx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(probe_bep_endpoint(endpoint));
+        });
+        pending += 1;
+    }
+    drop(tx);
+    let mut last_err: Option<String> = None;
+    while pending > 0 {
+        match rx.recv() {
+            Ok(Ok(invite)) => return Ok(invite),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => break,
         }
+        pending -= 1;
     }
     Err(last_err.unwrap_or_else(|| "no usable tailnet address".into()))
 }
 
-pub fn resolve_tailnet_peer(client: &crate::syncconfig::RestClient, endpoint: std::net::SocketAddr) -> Result<crate::invite::Invite, String> {
+fn bep_client_config() -> std::sync::Arc<rustls::ClientConfig> {
+    static CACHED: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| {
+        let provider = rustls::crypto::ring::default_provider();
+        let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 is supported by the ring provider")
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(AnyCertVerifier))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"bep/1.0".to_vec()];
+        std::sync::Arc::new(config)
+    }).clone()
+}
+
+fn probe_bep_endpoint(endpoint: std::net::SocketAddr) -> Result<crate::invite::Invite, String> {
     use sha2::Digest;
     if crate::invite::valid_node_addr(&endpoint.ip()).is_err() {
         return Err(format!("{} is not a tailnet address; refusing to identify arbitrary hosts", endpoint.ip()));
@@ -319,18 +353,10 @@ pub fn resolve_tailnet_peer(client: &crate::syncconfig::RestClient, endpoint: st
     ).map_err(|e| format!("no Syncthing listener answered at {}: {}", endpoint, e))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(8)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(8)));
-    let provider = rustls::crypto::ring::default_provider();
-    let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| e.to_string())?
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(AnyCertVerifier))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"bep/1.0".to_vec()];
     let server_name = rustls::pki_types::ServerName::try_from("syncthing")
         .map_err(|_| "invalid server name".to_string())?
         .to_owned();
-    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+    let conn = rustls::ClientConnection::new(bep_client_config(), server_name)
         .map_err(|e| format!("the listener at {} did not complete the Syncthing TLS handshake: {}", endpoint, e))?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
     loop {
@@ -353,20 +379,19 @@ pub fn resolve_tailnet_peer(client: &crate::syncconfig::RestClient, endpoint: st
     if certs.len() != 1 {
         return Err(format!("the listener at {} presented {} certificates instead of one", endpoint, certs.len()));
     }
-    let sum = sha2::Sha256::digest(certs[0].as_ref());
-    let raw_id = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &sum);
-    let data = client.do_request("GET", &format!("/rest/svc/deviceid?id={}", raw_id), None)?;
-    let converted: serde_json::Value = serde_json::from_slice(&data)
-        .map_err(|_| "the Syncthing GUI returned an unexpected device ID conversion".to_string())?;
-    let id_str = converted.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let id = crate::invite::canonical_device_id(id_str)
-        .map_err(|e| format!("the device at {} did not yield a canonical Syncthing ID: {}", endpoint, e))?;
+    let sum: [u8; 32] = sha2::Sha256::digest(certs[0].as_ref()).into();
+    let id = crate::invite::device_id_from_sha256(&sum);
     Ok(crate::invite::Invite {
         id,
         endpoint_v4: Some(endpoint.ip()),
         endpoint_port: endpoint.port(),
         endpoint_is_v6: endpoint.ip().is_ipv6(),
     })
+}
+
+pub fn resolve_tailnet_peer(client: &crate::syncconfig::RestClient, endpoint: std::net::SocketAddr) -> Result<crate::invite::Invite, String> {
+    let _ = client;
+    probe_bep_endpoint(endpoint)
 }
 
 #[derive(Clone, Debug)]
@@ -509,16 +534,88 @@ pub fn share_staged_folder(client: &crate::syncconfig::RestClient, canonical: &s
     Ok(())
 }
 
+fn share_batch(client: &crate::syncconfig::RestClient, canonical: &str, untrusted: bool, chosen: &[FolderRow], passwords: &std::collections::HashMap<String, String>) -> Result<Vec<Result<(), String>>, String> {
+    let mut items = Vec::new();
+    for r in chosen {
+        let password = passwords.get(&r.key).cloned().unwrap_or_default();
+        let mut item = serde_json::json!({});
+        if !password.is_empty() {
+            item["encryptionPassword"] = serde_json::Value::String(password);
+        }
+        if r.new_path {
+            item["pickedPath"] = serde_json::Value::String(r.folder.path.clone());
+        } else {
+            item["folderID"] = serde_json::Value::String(r.folder.id.clone());
+            item["expectedPath"] = serde_json::Value::String(r.folder.path.clone());
+        }
+        items.push(item);
+    }
+    let request = serde_json::json!({
+        "deviceID": canonical,
+        "expectedUntrusted": untrusted,
+        "items": items,
+    });
+    let data = client.do_request("POST", "/rest/roosync/v1/share-batch", Some(request.to_string().as_bytes()))?;
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&data)
+        .map_err(|_| "the daemon returned an unexpected batch share response".to_string())?;
+    let mut results = Vec::new();
+    for (i, r) in chosen.iter().enumerate() {
+        let row = rows.get(i).cloned().unwrap_or(serde_json::Value::Null);
+        let ok = row.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            let saved_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let saved_path = row.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if saved_id.is_empty() {
+                results.push(Err("the daemon returned an unexpected share response".into()));
+                continue;
+            }
+            if !r.new_path && saved_id != r.folder.id {
+                results.push(Err(format!("the daemon shared folder {} instead of the selected {}", saved_id, r.folder.id)));
+                continue;
+            }
+            if !r.new_path && saved_path != r.folder.path {
+                results.push(Err(format!("the daemon reports the shared folder path as {:?} instead of the selected {:?}", saved_path, r.folder.path)));
+                continue;
+            }
+            results.push(Ok(()));
+        } else {
+            let message = row.get("error").and_then(|v| v.as_str()).unwrap_or("the daemon refused the share").to_string();
+            let password = passwords.get(&r.key).cloned().unwrap_or_default();
+            if !password.is_empty() {
+                results.push(Err(format!("the daemon refused the encrypted share ({})", message)));
+            } else {
+                results.push(Err(message));
+            }
+        }
+    }
+    Ok(results)
+}
+
 pub fn share_chosen_folders(client: &crate::syncconfig::RestClient, canonical: &str, display_name: &str, chosen: &[FolderRow], passwords: &std::collections::HashMap<String, String>) -> Result<Vec<String>, String> {
     let device = get_device_config(client, canonical)
         .map_err(|_| format!("the device {} is not configured in Syncthing anymore", display_name))?;
+    let batch = share_batch(client, canonical, device.untrusted, chosen, passwords);
+    let use_fallback = match &batch {
+        Err(e) => crate::syncconfig::rest_status_of(e) == Some(404),
+        Ok(_) => false,
+    };
     let mut shared = Vec::new();
     let mut failures = Vec::new();
-    for r in chosen {
-        let password = passwords.get(&r.key).cloned().unwrap_or_default();
-        match share_staged_folder(client, canonical, device.untrusted, r, &password) {
-            Ok(()) => shared.push(r.row.clone()),
-            Err(e) => failures.push(format!("{}: {}", r.row, e)),
+    if use_fallback {
+        for r in chosen {
+            let password = passwords.get(&r.key).cloned().unwrap_or_default();
+            match share_staged_folder(client, canonical, device.untrusted, r, &password) {
+                Ok(()) => shared.push(r.row.clone()),
+                Err(e) => failures.push(format!("{}: {}", r.row, e)),
+            }
+        }
+    } else {
+        let results = batch?;
+        for (r, result) in chosen.iter().zip(results.into_iter()) {
+            match result {
+                Ok(()) => shared.push(r.row.clone()),
+                Err(e) => failures.push(format!("{}: {}", r.row, e)),
+            }
         }
     }
     if !failures.is_empty() && !shared.is_empty() {
@@ -531,4 +628,165 @@ pub fn share_chosen_folders(client: &crate::syncconfig::RestClient, canonical: &
         return Err(format!("no folder was shared:\n{}", failures.join("\n")));
     }
     Ok(shared)
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotDevice {
+    #[serde(rename = "deviceID", default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub untrusted: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(rename = "allowedNetworks", default)]
+    pub allowed_networks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotFolderDevice {
+    #[serde(rename = "deviceID", default)]
+    pub device_id: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotFolderStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(rename = "stateChanged", default)]
+    pub state_changed: String,
+    #[serde(rename = "needFiles", default)]
+    pub need_files: i64,
+    #[serde(rename = "needBytes", default)]
+    pub need_bytes: i64,
+    #[serde(rename = "pullErrors", default)]
+    pub pull_errors: i64,
+    #[serde(rename = "globalBytes", default)]
+    pub global_bytes: i64,
+    #[serde(rename = "inSyncBytes", default)]
+    pub in_sync_bytes: i64,
+    #[serde(default)]
+    pub sequence: i64,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotFolder {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(rename = "resolvedPath", default)]
+    pub resolved_path: String,
+    #[serde(rename = "type", default)]
+    pub folder_type: String,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub devices: Vec<SnapshotFolderDevice>,
+    #[serde(default)]
+    pub status: Option<SnapshotFolderStatus>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotOptions {
+    #[serde(rename = "localAnnounceEnabled", default)]
+    pub local_announce_enabled: bool,
+    #[serde(rename = "globalAnnounceEnabled", default)]
+    pub global_announce_enabled: bool,
+    #[serde(rename = "relaysEnabled", default)]
+    pub relays_enabled: bool,
+    #[serde(rename = "natEnabled", default)]
+    pub nat_enabled: bool,
+    #[serde(rename = "maxSendKbps", default)]
+    pub max_send_kbps: i64,
+    #[serde(rename = "maxRecvKbps", default)]
+    pub max_recv_kbps: i64,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotConnection {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(rename = "type", default)]
+    pub conn_type: String,
+    #[serde(rename = "inBytesTotal", default)]
+    pub in_bytes_total: i64,
+    #[serde(rename = "outBytesTotal", default)]
+    pub out_bytes_total: i64,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotPendingDevice {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotPendingFolderOffer {
+    #[serde(default)]
+    pub label: String,
+    #[serde(rename = "receiveEncrypted", default)]
+    pub receive_encrypted: bool,
+    #[serde(rename = "remoteEncrypted", default)]
+    pub remote_encrypted: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SnapshotPendingFolder {
+    #[serde(rename = "offeredBy", default)]
+    pub offered_by: std::collections::HashMap<String, SnapshotPendingFolderOffer>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Snapshot {
+    #[serde(rename = "myID", default)]
+    pub my_id: String,
+    #[serde(default)]
+    pub devices: Vec<SnapshotDevice>,
+    #[serde(default)]
+    pub folders: Vec<SnapshotFolder>,
+    #[serde(default)]
+    pub connections: serde_json::Value,
+    #[serde(rename = "deviceStats", default)]
+    pub device_stats: serde_json::Value,
+    #[serde(rename = "pendingDevices", default)]
+    pub pending_devices: std::collections::HashMap<String, SnapshotPendingDevice>,
+    #[serde(rename = "pendingFolders", default)]
+    pub pending_folders: std::collections::HashMap<String, SnapshotPendingFolder>,
+    #[serde(default)]
+    pub options: SnapshotOptions,
+}
+
+#[derive(Debug)]
+pub enum SnapshotError {
+    NotFound,
+    Transport(String),
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapshotError::NotFound => write!(f, "the RooSync snapshot endpoint is missing"),
+            SnapshotError::Transport(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+pub fn fetch_snapshot(client: &crate::syncconfig::RestClient) -> Result<Snapshot, SnapshotError> {
+    match client.do_full("GET", "/rest/roosync/v1/snapshot", None) {
+        crate::syncconfig::RestOutcome::Ok(data) => serde_json::from_slice(&data)
+            .map_err(|e| SnapshotError::Transport(format!("the Syncthing GUI returned an unexpected snapshot: {}", e))),
+        crate::syncconfig::RestOutcome::Status(err) if err.status_code == 404 => Err(SnapshotError::NotFound),
+        crate::syncconfig::RestOutcome::Status(err) => Err(SnapshotError::Transport(err.to_string())),
+        crate::syncconfig::RestOutcome::Failed(err) => Err(SnapshotError::Transport(err)),
+    }
 }

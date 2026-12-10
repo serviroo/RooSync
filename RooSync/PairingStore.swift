@@ -169,25 +169,20 @@ extension SyncStore {
 
     func tailscaleInvite() async throws -> PairingInvite {
         try await coreStartupTask.value
-        let candidates = TailscaleInterface.tailscaleAddresses()
+        let candidates = await Task.detached { TailscaleInterface.tailscaleAddresses() }.value
         guard !candidates.isEmpty else {
             throw PairingError.tailscaleNotFound
         }
         let status = try await api.systemStatus()
-        guard let myID = status["myID"] as? String, !myID.isEmpty else {
-            throw APIError.invalidResponse
-        }
-        guard let statusJSON = try? JSONSerialization.data(withJSONObject: status),
-              let statusText = String(data: statusJSON, encoding: .utf8) else {
-            throw APIError.invalidResponse
-        }
-        var error: NSError?
-        let endpointText = RoosyncmobilePairingBoundEndpoint(
-            candidates.map(\.host).joined(separator: ","),
-            statusText,
-            &error
-        )
-        if let error { throw error }
+        let myID = status.myID
+        let hosts = candidates.map(\.host).joined(separator: ",")
+        let statusText = status.rawJSON
+        let endpointText = try await Task.detached { () throws -> String in
+            var error: NSError?
+            let endpoint = RoosyncmobilePairingBoundEndpoint(hosts, statusText, &error)
+            if let error { throw error }
+            return endpoint
+        }.value
         guard !endpointText.isEmpty else { throw PairingError.noTCPListener }
         guard let encodedEndpoint = endpointText.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
             throw PairingError.noTCPListener
@@ -218,9 +213,12 @@ extension SyncStore {
             }
             // The native transaction validates the device's network policy
             // and either writes the complete pin or leaves the config untouched.
-            var applyError: NSError?
-            RoosyncmobilePairingApplyDevice(invite.url, lanOnly, originalJSON, &applyError)
-            if let applyError { throw applyError }
+            let inviteURL = invite.url
+            try await Task.detached { () throws -> Void in
+                var applyError: NSError?
+                RoosyncmobilePairingApplyDevice(inviteURL, lanOnly, originalJSON, &applyError)
+                if let applyError { throw applyError }
+            }.value
             let effectiveNetworks = try lanOnly ? intersectNetworksForLANOnly([invite.network]) : [invite.network]
             try await verifySavedPairing(invite, networks: effectiveNetworks)
             if lanOnly {
@@ -233,17 +231,14 @@ extension SyncStore {
     private func verifySavedPairing(_ invite: PairingInvite, networks: [String]) async throws {
         let configurations = try await api.deviceConfigurations()
         guard let saved = configurations.first(where: {
-            guard let id = $0["deviceID"] as? String else { return false }
-            return Self.canonicalID(id) == Self.canonicalID(invite.id)
+            Self.canonicalID($0.deviceID) == Self.canonicalID(invite.id)
         }) else {
             throw PairingError.pairingNotSaved
         }
-        let addresses = saved["addresses"] as? [String] ?? []
-        guard addresses.filter({ $0 == invite.address }).count == 1, addresses.count == 1 else {
+        guard saved.addresses.filter({ $0 == invite.address }).count == 1, saved.addresses.count == 1 else {
             throw PairingError.pairingNotSaved
         }
-        let savedNetworks = saved["allowedNetworks"] as? [String] ?? []
-        guard savedNetworks == networks else {
+        guard saved.allowedNetworks == networks else {
             throw PairingError.pairingNotSaved
         }
     }

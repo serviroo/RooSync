@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub fn syncthing_binary_candidates() -> Vec<String> {
@@ -45,7 +47,7 @@ fn looks_executable(path: &Path) -> bool {
     }
 }
 
-pub fn find_binary(candidates: &[String]) -> Result<String, String> {
+fn find_binary_uncached(candidates: &[String]) -> Result<String, String> {
     let mut tried = Vec::new();
     for candidate in candidates {
         if candidate.contains('/') || candidate.contains('\\') {
@@ -53,9 +55,6 @@ pub fn find_binary(candidates: &[String]) -> Result<String, String> {
                 return Ok(candidate.clone());
             }
         } else {
-            #[cfg(not(windows))]
-            let path_var = std::env::var("PATH").unwrap_or_default();
-            #[cfg(windows)]
             let path_var = std::env::var("PATH").unwrap_or_default();
             for dir in path_var.split(if cfg!(windows) { ';' } else { ':' }) {
                 let probe = Path::new(dir).join(candidate);
@@ -69,7 +68,31 @@ pub fn find_binary(candidates: &[String]) -> Result<String, String> {
     Err(format!("no executable found (tried {})", tried.join(", ")))
 }
 
-pub fn syncthing_config_path() -> Result<String, String> {
+pub fn find_binary(candidates: &[String]) -> Result<String, String> {
+    static CACHE: OnceLock<Mutex<HashMap<(Vec<String>, String), String>>> = OnceLock::new();
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let key = (candidates.to_vec(), path_var);
+    {
+        let guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some(hit) = guard.get(&key) {
+            if looks_executable(Path::new(hit)) {
+                return Ok(hit.clone());
+            }
+        }
+    }
+    let found = find_binary_uncached(candidates)?;
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    guard.insert(key, found.clone());
+    Ok(found)
+}
+
+const CONFIG_ENV_KEYS: [&str; 6] = ["STCONFDIR", "STHOMEDIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "ROOSYNC_ENGINE", "HOME"];
+
+fn config_env_snapshot() -> Vec<Option<String>> {
+    CONFIG_ENV_KEYS.iter().map(|k| std::env::var(k).ok()).collect()
+}
+
+fn syncthing_config_path_uncached() -> Result<String, String> {
     let mut candidates = syncthing_binary_candidates();
     if let Ok(engine) = crate::engine::engine_binary() {
         candidates.insert(0, engine);
@@ -102,6 +125,24 @@ pub fn syncthing_config_path() -> Result<String, String> {
     Err("could not find the configuration file path in `syncthing paths` output".into())
 }
 
+static CONFIG_PATH_CACHE: OnceLock<Mutex<Option<(Vec<Option<String>>, String)>>> = OnceLock::new();
+
+pub fn syncthing_config_path() -> Result<String, String> {
+    let env = config_env_snapshot();
+    {
+        let guard = CONFIG_PATH_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        if let Some((cached_env, path)) = &*guard {
+            if *cached_env == env {
+                return Ok(path.clone());
+            }
+        }
+    }
+    let path = syncthing_config_path_uncached()?;
+    let mut guard = CONFIG_PATH_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    *guard = Some((env, path.clone()));
+    Ok(path)
+}
+
 #[derive(Debug, Clone)]
 pub struct GuiConfig {
     pub address: String,
@@ -110,8 +151,7 @@ pub struct GuiConfig {
     pub config_dir: PathBuf,
 }
 
-pub fn load_gui_config(path: &str) -> Result<GuiConfig, String> {
-    let data = std::fs::read_to_string(path).map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
+fn parse_gui_config(data: &str, path: &str) -> Result<GuiConfig, String> {
     let mut address = String::new();
     let mut api_key = String::new();
     let mut tls = false;
@@ -145,14 +185,83 @@ pub fn load_gui_config(path: &str) -> Result<GuiConfig, String> {
     })
 }
 
+static GUI_CONFIG_CACHE: OnceLock<Mutex<HashMap<String, (Option<std::time::SystemTime>, u64, GuiConfig)>>> = OnceLock::new();
+
+pub fn load_gui_config(path: &str) -> Result<GuiConfig, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    {
+        let guard = GUI_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some((cached_mtime, cached_len, config)) = guard.get(path) {
+            if *cached_mtime == mtime && *cached_len == len {
+                return Ok(config.clone());
+            }
+        }
+    }
+    let data = std::fs::read_to_string(path).map_err(|e| format!("could not read the Syncthing configuration: {}", e))?;
+    let config = parse_gui_config(&data, path)?;
+    let mut guard = GUI_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    guard.insert(path.to_string(), (mtime, len, config.clone()));
+    Ok(config)
+}
+
+static CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, Option<std::time::SystemTime>, u64, String, String, bool), Arc<RestClient>>>> = OnceLock::new();
+
+pub fn invalidate_config_cache() {
+    if let Some(lock) = CONFIG_PATH_CACHE.get() {
+        *lock.lock().unwrap() = None;
+    }
+    if let Some(lock) = GUI_CONFIG_CACHE.get() {
+        lock.lock().unwrap().clear();
+    }
+    if let Some(lock) = CLIENT_CACHE.get() {
+        lock.lock().unwrap().clear();
+    }
+}
+
+pub fn open_cached_syncthing() -> Result<Arc<RestClient>, String> {
+    let path = syncthing_config_path()?;
+    let config = load_gui_config(&path)?;
+    let meta = std::fs::metadata(&path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.map(|m| m.len()).unwrap_or(0);
+    let key = (path.clone(), mtime, len, config.address.clone(), config.api_key.clone(), config.tls);
+    {
+        let guard = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+    let client = Arc::new(new_rest_client(&config)?);
+    let mut guard = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    guard.insert(key, client.clone());
+    Ok(client)
+}
+
+fn build_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 pub struct RestClient {
     pub base: String,
     pub api_key: String,
     pub config_dir: PathBuf,
     pub unix_socket: Option<String>,
+    agent: ureq::Agent,
+    long_poll_agent: ureq::Agent,
+    tls_cache: Mutex<Option<(Option<std::time::SystemTime>, u64, Arc<rustls::ClientConfig>)>>,
 }
 
 pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
+    let agent = build_agent(10);
+    let long_poll_agent = build_agent(35);
     if config.address.starts_with('/') || config.address.starts_with("unix://") {
         let socket = config.address.trim_start_matches("unix://");
         if !Path::new(socket).is_absolute() {
@@ -164,6 +273,9 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
             api_key: config.api_key.clone(),
             config_dir: config.config_dir.clone(),
             unix_socket: Some(socket.to_string()),
+            agent,
+            long_poll_agent,
+            tls_cache: Mutex::new(None),
         });
     }
     let (host_raw, port) = match config.address.rsplit_once(':') {
@@ -193,6 +305,9 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
         api_key: config.api_key.clone(),
         config_dir: config.config_dir.clone(),
         unix_socket: None,
+        agent,
+        long_poll_agent,
+        tls_cache: Mutex::new(None),
     })
 }
 
@@ -223,21 +338,33 @@ impl RestClient {
         }
     }
 
+    pub fn do_request_timeout(&self, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> Result<Vec<u8>, String> {
+        match self.do_full_timeout(method, path, body, timeout) {
+            RestOutcome::Ok(data) => Ok(data),
+            RestOutcome::Status(err) => Err(err.to_string()),
+            RestOutcome::Failed(err) => Err(err),
+        }
+    }
+
     pub fn do_full(&self, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
+        self.do_full_timeout(method, path, body, Duration::from_secs(10))
+    }
+
+    fn do_full_timeout(&self, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> RestOutcome {
         if let Some(socket) = &self.unix_socket {
-            return self.do_unix(socket, method, path, body);
+            return self.do_unix(socket, method, path, body, timeout);
         }
         if self.base.starts_with("https://") {
             if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
                 eprintln!("routing through pinned tls: {}", self.base);
             }
-            return self.do_tls(method, path, body);
+            return self.do_tls(method, path, body, timeout);
         }
         if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
             eprintln!("routing plain: {}", self.base);
         }
         let url = format!("{}{}", self.base, path);
-        let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+        let agent = if timeout > Duration::from_secs(10) { &self.long_poll_agent } else { &self.agent };
         let result = match (method, body) {
             ("GET", None) => agent.get(&url).header("X-API-Key", &self.api_key).call(),
             ("DELETE", None) => agent.delete(&url).header("X-API-Key", &self.api_key).call(),
@@ -282,7 +409,7 @@ impl RestClient {
     }
 
     #[cfg(unix)]
-    fn do_unix(&self, socket: &str, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
+    fn do_unix(&self, socket: &str, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> RestOutcome {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
         let stream = UnixStream::connect(socket);
@@ -290,8 +417,8 @@ impl RestClient {
             Ok(s) => s,
             Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
         if self.base.starts_with("https://") {
             return self.exchange_tls(stream, method, path, body);
         }
@@ -319,7 +446,7 @@ impl RestClient {
     }
 
     #[cfg(not(unix))]
-    fn do_unix(&self, _socket: &str, _method: &str, _path: &str, _body: Option<&[u8]>) -> RestOutcome {
+    fn do_unix(&self, _socket: &str, _method: &str, _path: &str, _body: Option<&[u8]>, _timeout: Duration) -> RestOutcome {
         RestOutcome::Failed("unix sockets are not supported on this platform".into())
     }
 }
@@ -390,43 +517,60 @@ pub fn pinned_leaf_der(config_dir: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 impl RestClient {
-    fn do_tls(&self, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
+    fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        let cert_path = self.config_dir.join("https-cert.pem");
+        let meta = std::fs::metadata(&cert_path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.map(|m| m.len()).unwrap_or(0);
+        {
+            let guard = self.tls_cache.lock().unwrap();
+            if let Some((cached_mtime, cached_len, config)) = &*guard {
+                if *cached_mtime == mtime && *cached_len == len && mtime.is_some() {
+                    return Ok(config.clone());
+                }
+            }
+        }
+        let leaf = match pinned_leaf_der(&self.config_dir)? {
+            Some(leaf) => leaf,
+            None => return Err("the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into()),
+        };
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = PinnedLeafVerifier { leaf, algorithms: provider.signature_verification_algorithms };
+        let config = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        let shared = Arc::new(config);
+        let mut guard = self.tls_cache.lock().unwrap();
+        *guard = Some((mtime, len, shared.clone()));
+        Ok(shared)
+    }
+
+    fn do_tls(&self, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> RestOutcome {
         let hostport = self.base.trim_start_matches("https://").to_string();
         let stream = std::net::TcpStream::connect(&hostport);
         let stream = match stream {
             Ok(s) => s,
             Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
         self.exchange_tls(stream, method, path, body)
     }
 
     fn exchange_tls<S: std::io::Read + std::io::Write>(&self, mut stream: S, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
         use std::io::Write;
-        let leaf = match pinned_leaf_der(&self.config_dir) {
-            Ok(Some(leaf)) => leaf,
-            Ok(None) => return RestOutcome::Failed("the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into()),
-            Err(e) => return RestOutcome::Failed(e),
-        };
-        let provider = rustls::crypto::ring::default_provider();
-        let verifier = PinnedLeafVerifier { leaf, algorithms: provider.signature_verification_algorithms };
-        let config = rustls::ClientConfig::builder_with_provider(provider.into())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string());
-        let config = match config {
+        let config = match self.tls_config() {
             Ok(c) => c,
             Err(e) => return RestOutcome::Failed(e),
         };
-        let config = config
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
-            .with_no_client_auth();
         let server_name = match rustls::pki_types::ServerName::try_from("localhost") {
             Ok(n) => n.to_owned(),
             Err(_) => return RestOutcome::Failed("invalid server name".into()),
         };
-        let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name);
+        let conn = rustls::ClientConnection::new(config, server_name);
         let mut conn = match conn {
             Ok(c) => c,
             Err(e) => return RestOutcome::Failed(format!("TLS setup failed: {}", e)),
@@ -480,10 +624,15 @@ impl RestClient {
 }
 
 fn parse_raw_http(raw: &[u8]) -> RestOutcome {
-    let text = String::from_utf8_lossy(raw);
-    let mut parts = text.splitn(2, "\r\n\r\n");
-    let head = parts.next().unwrap_or("");
-    let body = parts.next().unwrap_or("").as_bytes().to_vec();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4);
+    let (head_bytes, body) = match split {
+        Some(at) => (&raw[..at - 4], &raw[at..]),
+        None => (raw, &[][..]),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
     let status_code = head
         .split_whitespace()
         .nth(1)
@@ -491,7 +640,7 @@ fn parse_raw_http(raw: &[u8]) -> RestOutcome {
         .unwrap_or(0);
     let status = head.lines().next().unwrap_or("").to_string();
     let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
-    let body = if chunked { decode_chunked(&body) } else { body };
+    let body = if chunked { decode_chunked(body) } else { body.to_vec() };
     if !(200..300).contains(&status_code) {
         return RestOutcome::Status(RestStatusError {
             status_code,
@@ -555,18 +704,24 @@ pub fn load_local_gui_config() -> Result<GuiConfig, String> {
     load_gui_config(&path)
 }
 
+fn ping_engine(client: &RestClient) -> bool {
+    match client.do_full("GET", "/rest/roosync/v1/ping", None) {
+        RestOutcome::Ok(_) => return true,
+        RestOutcome::Status(err) if err.status_code == 404 => {}
+        RestOutcome::Status(_) => return false,
+        RestOutcome::Failed(_) => return false,
+    }
+    matches!(client.do_full("GET", "/rest/system/ping", None), RestOutcome::Ok(_))
+}
+
 pub fn rest_alive(config: &GuiConfig) -> bool {
     let client = match new_rest_client(config) {
         Ok(c) => c,
         Err(_) => return false,
     };
-    matches!(client.do_full("GET", "/rest/system/status", None), RestOutcome::Ok(_))
+    ping_engine(&client)
 }
 
 pub fn rest_reachable_now(client: &RestClient) -> bool {
-    matches!(client.do_full("GET", "/rest/system/status", None), RestOutcome::Ok(_))
-}
-
-pub fn write_idempotent_helper() {
-    let _ = Duration::from_secs(0);
+    ping_engine(client)
 }

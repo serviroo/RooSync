@@ -40,11 +40,11 @@ cp "$ROOT/Core/Go/pairing.go" "$SOURCE_DIR/lib/roosyncmobile/pairing.go"
 cp "$ROOT/Core/Pairing/invite.go" "$SOURCE_DIR/lib/roospairing/invite.go"
 (
 	cd "$SOURCE_DIR"
-	go generate ./lib/api/auto
-	go test ./lib/roosyncmobile ./lib/roospairing
+	rm -f "$SOURCE_DIR/lib/api/auto/gui.files.go"
+	go test -tags noupgrade,noassets ./lib/roosyncmobile ./lib/roospairing
 	go mod edit -require="golang.org/x/mobile@$GOMOBILE_VERSION"
 	go mod download golang.org/x/mobile
-	gomobile bind -trimpath -target=ios,iossimulator -iosversion=18.0 \
+	gomobile bind -trimpath -tags noupgrade,noassets -ldflags="-s -w" -target=ios,iossimulator -iosversion=18.0 \
 		-bundleid=com.rooindustries.roosync.core \
 		-o "$FRAMEWORK" github.com/syncthing/syncthing/lib/roosyncmobile
 )

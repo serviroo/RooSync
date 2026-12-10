@@ -2,7 +2,7 @@ import SwiftUI
 
 struct PairingConnectView: View {
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var store = SyncStore.shared
+    private var store = SyncStore.shared
     @State private var connectError: String?
     @State private var isConnecting = false
     @State private var existingDeviceWarning: String?
@@ -108,7 +108,7 @@ struct PairingConnectView: View {
         preflightError = nil
         existingDeviceWarning = nil
         let canonical = SyncStore.canonicalDeviceID(invite.id)
-        let configs: [[String: Any]]
+        let configs: [DeviceConfigurationRecord]
         do {
             configs = try await store.existingDeviceConfigurations()
         } catch {
@@ -117,13 +117,12 @@ struct PairingConnectView: View {
             return
         }
         for config in configs {
-            guard let id = config["deviceID"] as? String,
-                  SyncStore.canonicalDeviceID(id) == canonical else { continue }
+            guard SyncStore.canonicalDeviceID(config.deviceID) == canonical else { continue }
             var facts: [String] = []
-            if config["autoAcceptFolders"] as? Bool == true {
+            if config.autoAcceptFolders {
                 facts.append("auto-accept folders is ON for this existing device, so folders it offers may be accepted automatically")
             }
-            if config["introducer"] as? Bool == true {
+            if config.introducer {
                 facts.append("introducer is ON for this existing device, so devices it introduces are added automatically")
             }
             if !facts.isEmpty {
@@ -152,7 +151,7 @@ struct PairingConnectView: View {
 }
 
 struct ShareTailscaleInviteButton: View {
-    @StateObject private var store = SyncStore.shared
+    private var store = SyncStore.shared
     @State private var inviteURL: String?
     @State private var generationError: String?
     @State private var isGenerating = false

@@ -15,6 +15,9 @@ struct FolderConfigEntry {
 
 pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), String> {
     let settings = crate::settings::load_settings()?;
+    if !settings.schedule_enabled && !settings.wait_for_power && settings.policy_paused_folders.is_empty() {
+        return Ok(());
+    }
     let data = client.do_request("GET", "/rest/config/folders", None)?;
     let folders: Vec<FolderConfigEntry> = serde_json::from_slice(&data)
         .map_err(|e| format!("the Syncthing GUI returned an unexpected folder list: {}", e))?;
@@ -256,6 +259,9 @@ pub fn with_lan_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, Stri
 }
 
 pub fn restrict_new_devices(client: &crate::syncconfig::RestClient) -> Result<(), String> {
+    if !crate::settings::load_settings()?.lan_only {
+        return Ok(());
+    }
     with_lan_lock(|| restrict_new_devices_inner(client))
 }
 

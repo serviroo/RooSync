@@ -278,7 +278,23 @@ pub fn ensure_engine_running() -> Result<(), String> {
         return Ok(());
     }
     if engine_running() {
-        return wait_for_rest(&config, 30);
+        let binary = engine_binary()?;
+        let dir = state_dir()?;
+        let pid = read_pid_file(&format!("{}/engine.pid", dir));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if crate::syncconfig::rest_alive(&config) {
+                return Ok(());
+            }
+            let alive = pid.map(|p| process_matches(p, &binary)).unwrap_or(false);
+            if !alive {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err("the engine did not answer on the local REST within 30s".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
     start_engine(&home)?;
     wait_for_rest(&config, 30)

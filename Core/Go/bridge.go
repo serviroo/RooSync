@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"crypto/tls"
 	"log"
+	"math"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -40,6 +42,9 @@ func StartCore(configDir, dataDir, defaultFolder, apiAddress, apiKey string) err
 	log.Print("RooSync core: stage=start")
 	mu.Lock()
 	defer mu.Unlock()
+	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+		debug.SetMemoryLimit(256 << 20)
+	}
 	if current != nil {
 		return fmt.Errorf("Syncthing is already running")
 	}
@@ -80,40 +85,57 @@ func StartCore(configDir, dataDir, defaultFolder, apiAddress, apiKey string) err
 		return err
 	}
 	log.Print("RooSync core: stage=config-loaded")
-	guiUser, guiPasswordHash, err := newUnexposedGUICredentials()
-	if err != nil {
-		cancel()
-		return err
+	var guiUser, guiPasswordHash string
+	if !cfg.GUI().IsAuthEnabled() {
+		var err error
+		guiUser, guiPasswordHash, err = newUnexposedGUICredentials()
+		if err != nil {
+			cancel()
+			return err
+		}
 	}
 	early.Add(cfg)
 	log.Print("RooSync core: stage=config-service-added")
 
-	log.Print("RooSync core: stage=config-modify-begin")
-	waiter, err := cfg.Modify(func(c *config.Configuration) {
-		c.GUI.Enabled = true
-		c.GUI.RawAddress = apiAddress
-		c.GUI.APIKey = apiKey
-		c.GUI.RawUseTLS = false
-		if !c.GUI.IsAuthEnabled() {
-			c.GUI.User = guiUser
-			c.GUI.Password = guiPasswordHash
-		}
-		for i := range c.Devices {
-			if c.Devices[i].DeviceID == localDeviceID {
-				c.Devices[i].Name = "RooSync"
+	gui := cfg.GUI()
+	opts := cfg.Options()
+	needsModify := !gui.Enabled || gui.RawAddress != apiAddress || gui.APIKey != apiKey || gui.RawUseTLS || !gui.IsAuthEnabled() || opts.StartBrowser || opts.URAccepted != 0 || opts.CREnabled
+	if !needsModify {
+		for _, device := range cfg.Devices() {
+			if device.DeviceID == localDeviceID && device.Name != "RooSync" {
+				needsModify = true
+				break
 			}
 		}
-		c.Options.StartBrowser = false
-		c.Options.URAccepted = 0
-		c.Options.CREnabled = false
-	})
-	if err != nil {
-		cancel()
-		return err
 	}
-	log.Print("RooSync core: stage=config-modify-returned")
-	waiter.Wait()
-	log.Print("RooSync core: stage=config-modify-applied")
+	if needsModify {
+		log.Print("RooSync core: stage=config-modify-begin")
+		waiter, err := cfg.Modify(func(c *config.Configuration) {
+			c.GUI.Enabled = true
+			c.GUI.RawAddress = apiAddress
+			c.GUI.APIKey = apiKey
+			c.GUI.RawUseTLS = false
+			if !c.GUI.IsAuthEnabled() {
+				c.GUI.User = guiUser
+				c.GUI.Password = guiPasswordHash
+			}
+			for i := range c.Devices {
+				if c.Devices[i].DeviceID == localDeviceID {
+					c.Devices[i].Name = "RooSync"
+				}
+			}
+			c.Options.StartBrowser = false
+			c.Options.URAccepted = 0
+			c.Options.CREnabled = false
+		})
+		if err != nil {
+			cancel()
+			return err
+		}
+		log.Print("RooSync core: stage=config-modify-returned")
+		waiter.Wait()
+		log.Print("RooSync core: stage=config-modify-applied")
+	}
 
 	database, err := syncthing.OpenDatabase(locations.Get(locations.Database), 365*24*time.Hour)
 	if err != nil {
@@ -154,6 +176,10 @@ func newUnexposedGUICredentials() (string, string, error) {
 		return "", "", err
 	}
 	return username, gui.Password, nil
+}
+
+func FreeMemory() {
+	debug.FreeOSMemory()
 }
 
 // StopCore stops the embedded Syncthing core and releases its database.

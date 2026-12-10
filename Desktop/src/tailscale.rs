@@ -44,6 +44,7 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
+
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct TailscaleStatus {
     #[serde(rename = "BackendState", default)]

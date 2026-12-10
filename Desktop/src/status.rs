@@ -46,9 +46,23 @@ pub struct FolderStatus {
     pub need_bytes: i64,
     pub pull_errors: i64,
     pub state_changed: String,
+    pub global_bytes: i64,
+    pub in_sync_bytes: i64,
+    pub sequence: i64,
 }
 
 impl FolderStatus {
+    pub fn fraction_complete(&self) -> f32 {
+        if self.global_bytes <= 0 {
+            return 1.0;
+        }
+        (self.in_sync_bytes as f64 / self.global_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn percent_complete(&self) -> i64 {
+        (f64::from(self.fraction_complete()) * 100.0).round() as i64
+    }
+
     pub fn syncing(&self) -> bool {
         matches!(self.state.as_str(), "syncing" | "scanning" | "sync-waiting" | "cleaning")
     }
@@ -82,16 +96,180 @@ pub fn fetch_folder_status(client: &crate::syncconfig::RestClient, folder_id: &s
     let data = client.do_request("GET", &format!("/rest/db/status?folder={}", url_escape(folder_id)), None)?;
     let value: serde_json::Value = serde_json::from_slice(&data)
         .map_err(|_| "the Syncthing GUI returned an unexpected folder status".to_string())?;
-    Ok(FolderStatus {
+    Ok(folder_status_from_json(&value))
+}
+
+pub fn folder_status_from_json(value: &serde_json::Value) -> FolderStatus {
+    FolderStatus {
         state: value.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         need_files: value.get("needFiles").and_then(|v| v.as_i64()).unwrap_or(0),
         need_bytes: value.get("needBytes").and_then(|v| v.as_i64()).unwrap_or(0),
         pull_errors: value.get("pullErrors").and_then(|v| v.as_i64()).unwrap_or(0),
         state_changed: value.get("stateChanged").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    })
+        global_bytes: value.get("globalBytes").and_then(|v| v.as_i64()).unwrap_or(0),
+        in_sync_bytes: value.get("inSyncBytes").and_then(|v| v.as_i64()).unwrap_or(0),
+        sequence: value.get("sequence").and_then(|v| v.as_i64()).unwrap_or(0),
+    }
 }
 
-fn url_escape(raw: &str) -> String {
+pub fn format_bytes(bytes: i64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let negative = bytes < 0;
+    let mut value = bytes.unsigned_abs() as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let sign = if negative { "-" } else { "" };
+    if unit == 0 {
+        return format!("{}{} {}", sign, value as u64, units[unit]);
+    }
+    format!("{}{:.1} {}", sign, value, units[unit])
+}
+
+pub fn format_rate(bytes_per_sec: f64) -> String {
+    format!("{}/s", format_bytes(bytes_per_sec.max(0.0) as i64))
+}
+
+pub fn device_presence_with_type(device_id: &str, connected: &HashMap<String, bool>, conn_types: &HashMap<String, String>, last_seen: &HashMap<String, i64>, now: i64) -> String {
+    if connected.get(device_id).copied().unwrap_or(false) {
+        let conn_type = conn_types.get(device_id).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        if conn_type.contains("relay") {
+            return "Connected · Relay".into();
+        }
+        if conn_type.contains("tcp") || conn_type.contains("quic") {
+            return "Connected · Direct".into();
+        }
+        return "Connected".into();
+    }
+    if let Some(seen) = last_seen.get(device_id) {
+        return format!("Last seen {}", relative_past(now, *seen));
+    }
+    "Never connected".into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictFile {
+    pub path: String,
+    pub name: String,
+}
+
+fn conflict_token_len(name: &str) -> Option<(usize, usize)> {
+    if name.starts_with(".syncthing.") || name.starts_with("~syncthing~") {
+        return None;
+    }
+    let start = name.rfind(".sync-conflict-")?;
+    let bytes = name.as_bytes();
+    let mut pos = start + ".sync-conflict-".len();
+    if pos + 8 > bytes.len() || !bytes[pos..pos + 8].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pos += 8;
+    if pos >= bytes.len() || bytes[pos] != b'-' {
+        return None;
+    }
+    pos += 1;
+    if pos + 6 > bytes.len() || !bytes[pos..pos + 6].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pos += 6;
+    if pos == bytes.len() || bytes[pos] == b'.' {
+        return Some((start, pos));
+    }
+    if bytes[pos] != b'-' {
+        return None;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && bytes[end] != b'.' && bytes[end] != b'/' {
+        end += 1;
+    }
+    if end == pos + 1 {
+        return None;
+    }
+    if end < bytes.len() && bytes[end] == b'/' {
+        return None;
+    }
+    Some((start, end))
+}
+
+pub fn scan_conflicts(folder_path: &str) -> Vec<ConflictFile> {
+    let mut out = Vec::new();
+    let mut stack = vec![std::path::PathBuf::from(folder_path)];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".stversions" || name == ".stfolder" || name == ".stignore" {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if conflict_token_len(&name).is_some() {
+                out.push(ConflictFile {
+                    path: path.to_string_lossy().to_string(),
+                    name,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+pub fn resolve_conflict(folder_path: &str, conflict_path: &str, keep: bool) -> Result<(), String> {
+    let path = std::path::Path::new(conflict_path);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let Some((token_start, token_end)) = conflict_token_len(&name) else {
+        return Err("the file is not a sync conflict copy".into());
+    };
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("could not inspect the conflict copy: {}", e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("the conflict copy is not a regular file".into());
+    }
+    let folder_canon = std::fs::canonicalize(folder_path).map_err(|e| format!("could not resolve the folder path: {}", e))?;
+    let file_canon = std::fs::canonicalize(path).map_err(|e| format!("could not resolve the conflict copy path: {}", e))?;
+    if !file_canon.starts_with(&folder_canon) || file_canon == folder_canon {
+        return Err("the conflict copy is outside its folder".into());
+    }
+    if !keep {
+        return std::fs::remove_file(path).map_err(|e| format!("could not remove the conflict copy: {}", e));
+    }
+    let stem = &name[..token_start];
+    let ext = &name[token_end..];
+    let parent = path.parent().ok_or("the conflict copy has no parent directory")?;
+    let mut suffix = " (conflict copy)".to_string();
+    let mut counter = 2;
+    loop {
+        let candidate = parent.join(format!("{}{}{}", stem, suffix, ext));
+        if !candidate.exists() {
+            return std::fs::rename(path, &candidate).map_err(|e| format!("could not keep the conflict copy: {}", e));
+        }
+        suffix = format!(" (conflict copy {})", counter);
+        counter += 1;
+        if counter > 100 {
+            return Err("too many existing conflict copies to pick a new name".into());
+        }
+    }
+}
+
+pub fn url_escape(raw: &str) -> String {
     let mut out = String::new();
     for b in raw.bytes() {
         match b {
