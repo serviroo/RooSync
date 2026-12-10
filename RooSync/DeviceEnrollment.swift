@@ -14,7 +14,7 @@ struct DeviceFolderPicker: View {
     var onFinished: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var staged: [String: String] = [:]
     @State private var passwords: [String: String] = [:]
     @State private var defaultsType: String?
@@ -379,7 +379,7 @@ struct PendingDeviceReview: View {
 }
 
 struct ConnectDevicesSection: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     var onSelectInvite: (PairingInvite) -> Void
     var onAddDevice: () -> Void
 

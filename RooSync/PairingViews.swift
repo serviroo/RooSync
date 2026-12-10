@@ -2,7 +2,7 @@ import SwiftUI
 
 struct PairingConnectView: View {
     @Environment(\.dismiss) private var dismiss
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var connectError: String?
     @State private var isConnecting = false
     @State private var existingDeviceWarning: String?
@@ -151,7 +151,7 @@ struct PairingConnectView: View {
 }
 
 struct ShareTailscaleInviteButton: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var inviteURL: String?
     @State private var generationError: String?
     @State private var isGenerating = false

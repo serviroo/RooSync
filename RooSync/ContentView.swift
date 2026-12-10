@@ -68,7 +68,7 @@ enum HumanStatus {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var incomingInvite: PairingInvite?
 
     var body: some View {
@@ -128,7 +128,7 @@ struct FolderTarget: Identifiable {
 }
 
 private struct FolderListView: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var showingAddDevice = false
     @State private var showingAddFolder = false
     @State private var selectedFolder: FolderSelection?
@@ -499,7 +499,7 @@ private struct FolderRow: View {
 
 private struct AddDeviceView: View {
     @Environment(\.dismiss) private var dismiss
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var deviceID = ""
     @State private var name = ""
     @State private var address = ""
@@ -593,7 +593,7 @@ private struct AddDeviceView: View {
 
 private struct AddFolderView: View {
     @Environment(\.dismiss) private var dismiss
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var name = ""
     @State private var folderID = ""
     @State private var showingPicker = false
@@ -737,7 +737,7 @@ private struct AddFolderView: View {
 }
 
 private struct FolderDetailView: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var showingFolderPicker = false
     let folderID: String
 
@@ -809,7 +809,7 @@ private struct FolderDetailView: View {
 }
 
 private struct FolderSharingView: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     let folderID: String
 
     private var folder: SyncthingFolder? { store.folders.first { $0.id == folderID } }
@@ -840,7 +840,7 @@ private struct IgnorePatternsView: View {
         case loaded
         case failed(String)
     }
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var patterns = ""
     @State private var isSaving = false
     @State private var loadState: LoadState = .loading
@@ -917,7 +917,7 @@ private struct IgnorePatternsView: View {
 }
 
 private struct ConflictListView: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var conflicts: [ConflictFile] = []
     @State private var scanning = true
     let folder: SyncthingFolder
@@ -986,7 +986,7 @@ private struct ConflictListView: View {
 }
 
 private struct NetworkSettingsView: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var draft = NetworkPreferences()
     @State private var isSaving = false
     @State private var deviceName = ""
@@ -1135,7 +1135,7 @@ private struct NetworkSettingsView: View {
 }
 
 private struct LogsView: View {
-    private var store = SyncStore.shared
+    private var store: SyncStore { SyncStore.shared }
     @State private var rawLogs = "Loading logs…"
     @State private var lines: [String] = []
     @State private var searchText = ""
