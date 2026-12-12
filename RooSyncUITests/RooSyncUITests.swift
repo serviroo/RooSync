@@ -606,42 +606,7 @@ final class RooSyncUITests: XCTestCase {
         app.buttons["Choose an existing folder…"].tap()
 
         let documentManager = XCUIApplication(bundleIdentifier: "com.apple.DocumentManagerUICore.Service")
-        let browse = documentManager.buttons["Browse"]
-        let browseReady = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "exists == true AND isHittable == true"),
-            object: browse
-        )
-        guard XCTWaiter.wait(for: [browseReady], timeout: 60) == .completed else {
-            let serviceState = XCTAttachment(string: "Document manager service state: \(documentManager.state.rawValue)")
-            serviceState.name = "Document manager service state"
-            serviceState.lifetime = .keepAlways
-            add(serviceState)
-            attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Browse-unavailable")
-            XCTFail("The Files picker did not make Browse available.")
-            return
-        }
-        attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Recents")
-        if !browse.isSelected { browse.tap() }
-
-        let onMyIPhone = documentManager.descendants(matching: .any)
-            .matching(NSPredicate(format: "label CONTAINS %@", "On My iPhone"))
-            .firstMatch
-        guard onMyIPhone.waitForExistence(timeout: 15) else {
-            attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "On-My-iPhone-unavailable")
-            XCTFail("Browse did not expose On My iPhone.")
-            return
-        }
-        attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Browse")
-        onMyIPhone.tap()
-
-        let rooSyncContainer = documentManager.cells.matching(identifier: "RooSync, Container").firstMatch
-        guard rooSyncContainer.waitForExistence(timeout: 15) else {
-            attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "RooSync-unavailable")
-            XCTFail("On My iPhone did not expose the RooSync container.")
-            return
-        }
-        attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "On-My-iPhone")
-        rooSyncContainer.tap()
+        guard revealRooSyncContents(in: documentManager, host: app, item: "Vaults") else { return }
 
         let vaults = documentManager.cells
             .matching(NSPredicate(format: "label BEGINSWITH %@", "Vaults"))
@@ -1157,14 +1122,7 @@ final class RooSyncUITests: XCTestCase {
 
         let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
         files.launch()
-        let browse = files.buttons["Browse"]
-        if browse.waitForExistence(timeout: 20), !browse.isSelected { browse.tap() }
-        let onMyIPhone = files.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "On My iPhone")).firstMatch
-        XCTAssertTrue(onMyIPhone.waitForExistence(timeout: 20))
-        onMyIPhone.tap()
-        let rooSync = files.cells.matching(identifier: "RooSync, Container").firstMatch
-        XCTAssertTrue(rooSync.waitForExistence(timeout: 20))
-        rooSync.tap()
+        guard revealRooSyncContents(in: files, host: app, item: "Share extension fixture", browseTimeout: 20) else { return }
         let fixture = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", "Share extension fixture")).firstMatch
         XCTAssertTrue(fixture.waitForExistence(timeout: 20))
         fixture.press(forDuration: 1.2)
@@ -1191,19 +1149,62 @@ final class RooSyncUITests: XCTestCase {
     }
 
     @MainActor
+    private func revealRooSyncContents(in files: XCUIApplication, host: XCUIApplication, item: String, browseTimeout: TimeInterval = 60) -> Bool {
+        let browse = files.buttons["Browse"]
+        let container = files.cells.matching(identifier: "RooSync, Container").firstMatch
+        let target = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", item)).firstMatch
+        let local = files.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS %@ AND NOT (label ENDSWITH %@)",
+            "On My iPhone",
+            "Actions Menu"
+        )).firstMatch
+        let back = files.buttons["DOC.navBarButton.backInHistory"]
+        let inRooSync = files.navigationBars.buttons["RooSync, Actions Menu"]
+        func reachedTarget() -> Bool {
+            target.exists && (inRooSync.exists || files.navigationBars["RooSync"].exists)
+        }
+        guard waitUntil(timeout: browseTimeout, poll: 0.25, { browse.exists && browse.isHittable }) else {
+            attachDocumentPickerDiagnostics(in: host, picker: nil, service: files, state: "Browse-unavailable")
+            XCTFail("Files did not make Browse available.")
+            return false
+        }
+        if !browse.isSelected { browse.tap() }
+        var previousTitles = Set<String>()
+        while waitUntil(timeout: 15, poll: 0.25, {
+            reachedTarget() || (container.exists && container.isHittable) || (local.exists && local.isHittable) || (back.exists && back.isEnabled && back.isHittable)
+        }) {
+            if reachedTarget() { return true }
+            if !container.exists && local.exists && local.isHittable && !files.navigationBars.buttons["On My iPhone, Actions Menu"].exists {
+                local.tap()
+                guard container.waitForExistence(timeout: 15) else { break }
+            }
+            if container.exists && container.isHittable {
+                container.tap()
+                if target.waitForExistence(timeout: 15) { return true }
+                break
+            }
+            guard back.exists && back.isEnabled && back.isHittable else { break }
+            let title = files.navigationBars.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", Actions Menu")).firstMatch
+            let oldTitle = title.exists ? title.label : ""
+            guard previousTitles.insert(oldTitle).inserted else { break }
+            back.tap()
+            guard waitUntil(timeout: 10, poll: 0.25, {
+                reachedTarget() || container.exists || local.exists || !title.exists || title.label != oldTitle
+            }) else { break }
+            if inRooSync.exists || files.navigationBars["RooSync"].exists {
+                if target.waitForExistence(timeout: 15) { return true }
+                break
+            }
+        }
+        attachDocumentPickerDiagnostics(in: host, picker: nil, service: files, state: "RooSync-unavailable")
+        XCTFail("Could not reach \(item) inside the RooSync container in Files.")
+        return false
+    }
+
+    @MainActor
     private func chooseFilesFirstFixture(in app: XCUIApplication) {
         let documentManager = XCUIApplication(bundleIdentifier: "com.apple.DocumentManagerUICore.Service")
-        let browse = documentManager.buttons["Browse"]
-        XCTAssertTrue(browse.waitForExistence(timeout: 60))
-        if !browse.isSelected { browse.tap() }
-        let onMyIPhone = documentManager.descendants(matching: .any)
-            .matching(NSPredicate(format: "label CONTAINS %@", "On My iPhone"))
-            .firstMatch
-        XCTAssertTrue(onMyIPhone.waitForExistence(timeout: 15))
-        onMyIPhone.tap()
-        let rooSyncContainer = documentManager.cells.matching(identifier: "RooSync, Container").firstMatch
-        XCTAssertTrue(rooSyncContainer.waitForExistence(timeout: 15))
-        rooSyncContainer.tap()
+        guard revealRooSyncContents(in: documentManager, host: app, item: "Files-first fixture") else { return }
         let candidate = documentManager.cells
             .matching(NSPredicate(format: "label BEGINSWITH %@", "Files-first fixture"))
             .firstMatch

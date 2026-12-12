@@ -521,6 +521,8 @@ PIDS+=($!)
 
 wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || { tail -20 "$WORK/alpha.log"; fail "alpha engine did not come up"; }
 wait_gui "$BETA_HOME" "$BETA_GUI_PORT" || fail "beta engine did not come up"
+BETA_ID_FIXTURE="$(json_get "$BETA_HOME" "$BETA_GUI_PORT" /rest/system/status | jq -er .myID)"
+json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$BETA_ID_FIXTURE" '{"name":"e2e-beta"}' >/dev/null || fail "could not name the beta fixture"
 echo "engines up"
 ALPHA_ID_FIXTURE="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Content-Type: application/json' \
@@ -1121,7 +1123,7 @@ say "lane: pairing and folder sharing"
 seed_folder "team/notes-one" "$WORK/data-one"
 seed_folder "folder-two" "$WORK/data-two"
 seed_folder "folder-three" "$WORK/data-three"
-BETA_ID="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$BETA_HOME")" "http://127.0.0.1:$BETA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+BETA_ID="$BETA_ID_FIXTURE"
 echo "beta id: $BETA_ID"
 start_ui_stack
 launch_window
@@ -1230,6 +1232,7 @@ print("exact folder membership: slash folder and folder-two shared plaintext")
 SHAREASSERTEOF
 [ $? = 0 ] || fail "encryption assertions failed"
 DRV click "Folders" || fail "could not open folders after sharing team/notes-one"
+wait_json "beta learned by name" "$ALPHA_HOME" "$ALPHA_GUI_PORT" "/rest/config/devices/$BETA_ID" '.name == "e2e-beta"' || fail "the sender did not learn the beta engine name"
 DRV wait_text "Accept team/notes-one on e2e-beta" 30 || { DRV dump; fail "folder card did not ask for beta acceptance before beta accepted"; }
 DRV wait_text "Accept folder-two on e2e-beta" 30 || { DRV dump; fail "Second offer did not show the acceptance action"; }
 ALPHA_ID="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/system/status | jq -r .myID)"
@@ -1451,13 +1454,16 @@ json_patch "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/options '{"maxRecvKbps":
 curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/folder?folder=team%2Fnotes-one' -f -X PATCH -H 'Content-Type: application/json' -d '{"order":"alphabetic"}' >/dev/null || fail "could not set deterministic queue order"
 json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$ALPHA_ID" '{"paused":true}' >/dev/null || fail "could not pause beta for queue seeding"
 dd if=/dev/urandom of="$WORK/beta-one/a-active.bin" bs=1M count=6 status=none || fail "could not seed the active file"
-for queue_index in 02 03 04 05 06 07 08 09 10 11; do
-	dd if=/dev/urandom of="$WORK/beta-one/b-queue-$queue_index.bin" bs=96K count=1 status=none || fail "could not seed queued file $queue_index"
+dd if=/dev/urandom of="$WORK/beta-one/b-queue-02.bin" bs=1M count=4 status=none || fail "could not seed queued file 02"
+for queue_index in 03 04 05 06 07 08; do
+	dd if=/dev/urandom of="$WORK/beta-one/b-queue-$queue_index.bin" bs=512K count=1 status=none || fail "could not seed queued file $queue_index"
 done
-curlconf "$BETA_HOME" "$BETA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -X POST >/dev/null 2>&1 || true
-sleep 2
-EVENT_SINCE="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/events?since=0&limit=1&timeout=0' -f 2>/dev/null | jq -r 'map(.id) | max // 0' 2>/dev/null)"
-EVENT_SINCE="${EVENT_SINCE:-0}"
+curlconf "$BETA_HOME" "$BETA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -X POST >/dev/null || fail "could not index the queue fixture"
+for file in "$WORK"/beta-one/a-active.bin "$WORK"/beta-one/b-queue-*.bin; do
+	wait_json "indexed ${file##*/}" "$BETA_HOME" "$BETA_GUI_PORT" "/rest/db/file?folder=team%2Fnotes-one&file=${file##*/}" ".local.size == $(stat -c %s "$file")" || fail "queue file not indexed before reconnect"
+done
+EVENTS_BASELINE="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/events?since=0&timeout=0' -f)" || fail "could not read the event baseline"
+EVENT_SINCE="$(printf '%s' "$EVENTS_BASELINE" | jq -er 'if type == "array" and length > 0 then (map(.id) | max) else error("events response was empty or not an array") end')" || fail "event baseline was not valid events JSON"
 json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$ALPHA_ID" '{"paused":false}' >/dev/null || fail "could not unpause beta after queue seeding"
 QUEUE_READY=0
 for _ in $(seq 1 45); do
@@ -1489,8 +1495,6 @@ done
 if [ -n "$ACTIVE_NAME" ] && [ "$ACTIVE_NOW" != "$ACTIVE_NAME" ]; then
 	cmp -s "$WORK/beta-one/$ACTIVE_NAME" "$WORK/data-one/$ACTIVE_NAME" || fail "the active file was interrupted and neither stayed active nor finished intact"
 fi
-sleep 2
-curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" "/rest/events?since=$EVENT_SINCE&timeout=0" -f 2>/dev/null | jq -e 'all(.[]; select(.type == "ItemFinished") | ((.data.error // "") == ""))' >/dev/null 2>&1 || fail "event stream contained a file failure around priority reordering"
 curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/options -f -X PUT -H 'Content-Type: application/json' -d "$ORIGINAL_OPTIONS" >/dev/null || fail "could not restore the original alpha options"
 for _ in $(seq 1 120); do
 	ALL_MATCH=1
@@ -1505,6 +1509,10 @@ for file in "$WORK"/beta-one/a-active.bin "$WORK"/beta-one/b-queue-*.bin; do
 	base="$(basename "$file")"
 	cmp -s "$file" "$WORK/data-one/$base" || fail "hash/byte mismatch after priority sync for $base"
 done
+curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" "/rest/events?since=$EVENT_SINCE&timeout=0" -f 2>/dev/null | jq -e 'map(select(.type == "ItemStarted" or .type == "ItemFinished") | select(.data.folder == "team/notes-one")) as $events |
+	any($events[]; .type == "ItemFinished" and .data.item == "a-active.bin") and
+	all($events[] | select(.type == "ItemFinished"); (.data.error // "") == "") and
+	([$events[] | select(.type == "ItemStarted" and .data.item == "a-active.bin")] | length == 1)' >/dev/null 2>&1 || fail "event stream did not show one clean a-active.bin start and failure-free fixture finishes"
 
 DRV click "Close" || fail "could not close transfers before the activity check"
 DRV click "Activity" || fail "could not open the activity screen"

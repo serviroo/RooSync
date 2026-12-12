@@ -168,6 +168,9 @@ capture_failure_diagnostics() {
 		"Legacy extensionless (conflict copy)"
 	)
 	mkdir -p "$diagnostics"
+	print_xcresult_failure_diagnostics "$E2E_DIR/FirstRun-E2E.xcresult" first-run
+	print_xcresult_failure_diagnostics "$E2E_DIR/FirstRunFilesFirstPeer-E2E.xcresult" files-first-peer
+	print_xcresult_failure_diagnostics "$E2E_DIR/ShareExtension-E2E.xcresult" share-extension
 	print_xcresult_failure_diagnostics "$E2E_DIR/RooSync-E2E.xcresult" ui
 	print_xcresult_failure_diagnostics "$E2E_DIR/KeepOriginalConflict-E2E.xcresult" keep-original-conflict
 	print_xcresult_failure_diagnostics "$E2E_DIR/PendingFolderIDCollision-E2E.xcresult" pending-collision
