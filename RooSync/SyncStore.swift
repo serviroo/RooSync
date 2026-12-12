@@ -42,6 +42,7 @@ final class SyncStore {
     private(set) var connectableDevices: [ConnectableDevice] = []
     private(set) var connectableNames: [String: String] = [:]
     private(set) var pendingFolderWarning: String?
+    var needsFirstRun: Bool { folders.isEmpty && devices.isEmpty && pendingDevices.isEmpty && pendingFolders.isEmpty && pendingFolderWarning == nil }
     private(set) var foldersNeedingReauthorization = Set<String>()
     private(set) var errorMessage: String?
     private(set) var passiveRefreshWarning: String?

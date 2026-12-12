@@ -210,7 +210,7 @@ func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
 	allFiles := make([]rooFile, 0, queryLimit)
 	appendFiles := func(files []protocol.FileInfo, state string) {
 		for _, file := range files {
-			if file.Type != protocol.FileInfoTypeFile || file.IsDeleted() {
+			if file.Name == "" || file.Type != protocol.FileInfoTypeFile || file.IsDeleted() {
 				continue
 			}
 			fileState := state
@@ -239,7 +239,7 @@ func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
 				remotePotentialMore = true
 			}
 			for _, file := range remoteFiles {
-				if file.Type != protocol.FileInfoTypeFile || file.IsDeleted() || file.Size <= model.RooDataSaverLargeFileSize {
+				if file.Name == "" || file.Type != protocol.FileInfoTypeFile || file.IsDeleted() || file.Size <= model.RooDataSaverLargeFileSize {
 					continue
 				}
 				key := deviceID.String() + "\x00" + file.Name

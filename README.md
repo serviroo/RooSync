@@ -447,13 +447,16 @@ CI includes the pinned Syncthing dependency license texts in the source archive
 under `third_party_licenses/`; see
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## App Store follow-up
+## App Store archives
 
-Before submission, add and validate a privacy manifest for the APIs used by the
-embedded core, confirm the final dependency privacy declarations, prepare review
-notes explaining the user-visible `processing` background mode and its
-best-effort behavior, and test signing, export-compliance answers, and the
-external-folder workflow on physical devices. Background modes do not guarantee
-continuous synchronization.
+After building the iOS core, install `github.com/google/go-licenses@v1.6.0`
+with `go install` and run `./Scripts/collect-licenses.sh` once for the pinned
+core. Xcode's Archive action copies those notices before signing. The app and
+embedded core each include a required-reason API privacy manifest.
+
+Before submission, review the archive's privacy report, complete export
+compliance for the embedded encryption, and test the external-folder workflow
+on a physical device. Explain the best-effort background processing in the App
+Review notes; iOS does not guarantee continuous synchronization.
 
 Copyright 2026 Roo Industries.

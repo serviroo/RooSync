@@ -83,7 +83,7 @@ xcrun simctl bootstatus "$SIMULATOR_UDID" -b
 
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
-	-derivedDataPath "$DERIVED_DATA" CODE_SIGNING_ALLOWED=NO build-for-testing \
+	-derivedDataPath "$DERIVED_DATA" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- build-for-testing \
 	>"$E2E_DIR/build.log" 2>&1 || {
 	grep -nE 'error:|BUILD FAILED|TEST BUILD FAILED' "$E2E_DIR/build.log" | tail -40 >&2 || true
 	fail "build-for-testing failed; see $E2E_DIR/build.log"
@@ -147,6 +147,7 @@ ENDPOINT="$TAILSCALE_IP:$PEER_SYNC_PORT"
 ENCODED_ENDPOINT="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$ENDPOINT")"
 INVITE="roosync://pair/v1?id=$PEER_ID&endpoint=$ENCODED_ENDPOINT"
 APP_GUI="127.0.0.1:$APP_GUI_PORT"
+export SIMCTL_CHILD_STGUIADDRESS="$APP_GUI" TEST_RUNNER_ROOSYNC_TEST_GUI_ADDRESS="$APP_GUI"
 
 XCTESTRUN="$(find "$DERIVED_DATA/Build/Products" -maxdepth 1 -name '*.xctestrun' | head -1)"
 [[ -f "$XCTESTRUN" ]] || fail "xctestrun file missing"
@@ -182,7 +183,7 @@ PY
 
 run_test() {
 	local name=$1 test_id=$2
-	if xcodebuild test-without-building -xctestrun "$PATCHED_XCTESTRUN" \
+	if xcodebuild CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building -xctestrun "$PATCHED_XCTESTRUN" \
 		-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 		-only-testing:"RooSyncUITests/RooSyncUITests/$test_id" \
 		-resultBundlePath "$E2E_DIR/$name.xcresult" >"$E2E_DIR/$name.log" 2>&1; then
@@ -236,6 +237,8 @@ relaunch_app() {
 
 failures=0
 
+run_test privacy testPrivacyPolicyOpensFromSettings || failures=$((failures+1))
+run_test qr testFirstRunQRCodeOpensAndCancels || failures=$((failures+1))
 run_test negatives testPairingRejectsNonTailnetAndGarbageDeepLinks || failures=$((failures+1))
 run_test self testPairingSelfInviteFailsOnConnect || failures=$((failures+1))
 run_test cancel testPairingDeepLinkCancelLeavesNoPeer || failures=$((failures+1))
@@ -271,6 +274,7 @@ PIN_REPORT="$(python3 "$E2E_DIR/check_pin.py" "$PEER_ID" "tcp://$ENDPOINT" "$TAI
 printf 'pin report: %s\n' "$PIN_REPORT" >&2
 [[ "$PIN_OK" == yes ]] || fail "the saved peer pin is wrong: $PIN_REPORT"
 RESULTS+=("pin:exact")
+app_api GET /rest/config/folders "$KEY" | python3 -c 'import json,sys; assert not any(d["deviceID"] == sys.argv[1] for f in json.load(sys.stdin) for d in f["devices"])' "$PEER_ID" || fail "Pairing shared a folder before approval"
 
 APP_ID="$(app_api GET /rest/system/status "$KEY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
 peer_api POST /rest/config/devices "{\"deviceID\": \"$APP_ID\", \"name\": \"simulator-app\", \"addresses\": [\"dynamic\"], \"compression\": \"metadata\", \"introducer\": false, \"autoAcceptFolders\": false}" >/dev/null
@@ -304,6 +308,7 @@ RESULTS+=("transfer-peer-to-app:green")
 
 app_note="$(cat "$E2E_DIR/app-note-path")"
 app_vault="$(dirname "$app_note")"
+widget_after=$(date +%s)
 echo "sentinel-from-app $RUN_ID" > "$app_vault/app-note.txt"
 relaunch_app
 sleep 2
@@ -318,6 +323,18 @@ for _ in $(seq 1 60); do
 done
 [[ "$returned" == 1 ]] || fail "the app sentinel never arrived on the peer"
 RESULTS+=("transfer-app-to-peer:green")
+
+group="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" group.com.rooindustries.roosync 2>/dev/null || true)"
+[[ -n "$group" ]] || fail "the app group container is unavailable"
+widget_ok=0
+for _ in $(seq 1 30); do
+	if [[ -f "$group/widget-snapshot.json" ]] && python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert any(f["id"]==sys.argv[2] for f in s["folders"]) and s["pendingCount"]==0 and s.get("lastConfirmedAt") is not None and s["lastConfirmedAt"] + 978307200 >= int(sys.argv[3]) and not s["transferStateStale"]' "$group/widget-snapshot.json" "$FOLDER_ID" "$widget_after" 2>/dev/null; then
+		widget_ok=1
+		break
+	fi
+	sleep 2
+done
+[[ "$widget_ok" == 1 ]] || fail "the shared widget snapshot never confirmed the transferred folder"
 
 run_test picker testPairingFolderPickerSharesExactlyTheChosenFolder || failures=$((failures+1))
 relaunch_app
@@ -496,7 +513,7 @@ assert not rentries[0].get("encryptionPassword"), "receiveencrypted membership m
 vault = folders.get("roosync-pairing-vault")
 if vault is not None:
     leftover = [d for d in vault.get("devices", []) if d.get("deviceID") == peer_id and not d.get("encryptionPassword")]
-    print(f"note: vault plaintext entries for untrusted peer after upstream cleanup: {len(leftover)}")
+    assert len(leftover) == 0, f"vault still has plaintext entries for the untrusted peer: {len(leftover)}"
 print("encrypted membership verified without echoing the secret")
 PY
 python3 - "$E2E_DIR/app-folders-after-encryption.json" <<'PY'

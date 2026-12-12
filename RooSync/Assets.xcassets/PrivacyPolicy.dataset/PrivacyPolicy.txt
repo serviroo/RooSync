@@ -1,0 +1,17 @@
+RooSync privacy policy
+Roo Industries
+
+Files and devices
+RooSync syncs the folders you share with the devices you approve. Those devices receive file contents, names and modification times. Transfers between peers are encrypted. Roo Industries does not receive a copy of your synced folders. You do not need a RooSync account. RooSync has no advertising trackers and disables Syncthing's usage and crash reporting.
+
+Finding peers
+Discovery and relays are on by default. Local discovery announces your device ID and listening port on your network. Global discovery sends your device ID and connection addresses to discovery servers. When looking up a peer, the server also sees the ID you request. Relay operators can see device IDs, IP addresses and how much traffic passes between devices, but not the contents of your files. Network services used to find a connection can also see the IP address making the request. These services have independent operators; Roo Industries does not control their logs or retention periods.
+
+Your choices
+In Settings, turn off discovery or relays and tap Save settings. Only sync on this network turns off global discovery and relays. You can stop sharing a folder with a device from the folder's sharing screen. Turning off sharing does not erase copies that device already received. Deleting a file while a folder is still shared can sync that deletion to peers.
+
+Data on your device
+RooSync stores device and folder settings, a file index and, for folders you select in Files, bookmarks that let it reopen them. The camera reads pairing QR codes on your device. RooSync does not upload camera images. Exporting logs or sharing a pairing invite sends information only to the destination you choose. Logs can include file paths, device IDs and network addresses.
+
+Support and beta feedback
+If you email Roo Industries, we receive your address, message and any files you attach so we can respond. For privacy questions or a deletion request about support correspondence, email serviroo@rooindustries.com. Roo Industries cannot delete files from someone else's device. If you send feedback through TestFlight, Apple processes it and can share that feedback with the developer.

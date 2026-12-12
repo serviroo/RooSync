@@ -168,6 +168,11 @@ struct FolderTarget: Identifiable {
     var id: String { deviceID + "\u{1F}" + name }
 }
 
+private struct PickedFolder: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
 private struct FolderListView: View {
     private var store: SyncStore { SyncStore.shared }
     @State private var showingAddDevice = false
@@ -178,12 +183,25 @@ private struct FolderListView: View {
     @State private var folderTarget: FolderTarget?
     @State private var renamingDevice: SyncthingDevice?
     @State private var renameDraft = ""
+    @State private var showingMyQR = false
+    @State private var showingOtherDevice = false
+    @State private var showingFilesPicker = false
+    @State private var pickedFolder: PickedFolder?
 
     var body: some View {
         NavigationSplitView {
             List(selection: $selectedFolder) {
-                FirstRunHome()
-                if !(store.folders.isEmpty && store.devices.isEmpty && store.pendingDevices.isEmpty && store.pendingFolders.isEmpty) {
+                if store.needsFirstRun {
+                    if store.deviceID.isEmpty {
+                        Section {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .accessibilityIdentifier("first-run-loading")
+                        }
+                    } else {
+                        FirstRunHome(showingMyQR: $showingMyQR, showingOtherDevice: $showingOtherDevice, showingFilesPicker: $showingFilesPicker)
+                    }
+                } else {
                 if store.pendingFolderWarning != nil || !store.pendingDevices.isEmpty || !store.pendingFolders.isEmpty {
                     Section("Pending shares") {
                         if let warning = store.pendingFolderWarning {
@@ -196,10 +214,14 @@ private struct FolderListView: View {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(device.displayName)
-                                    Text(device.id)
-                                        .font(.caption.monospaced())
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                    DisclosureGroup("Device details") {
+                                        Text(device.id)
+                                            .font(.caption.monospaced())
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .accessibilityIdentifier("pending-device-full-id-\(device.id)")
+                                    }
+                                    .accessibilityIdentifier("device-details-\(device.id)")
                                 }
                                 Spacer()
                                 Button("Accept") {
@@ -286,10 +308,6 @@ private struct FolderListView: View {
                             .font(.caption.monospacedDigit())
                     }
                 }
-                ConnectDevicesSection(
-                    onSelectInvite: { invite in reviewInvite = invite },
-                    onAddDevice: { showingAddDevice = true }
-                )
                 Section("Devices") {
                     if store.devices.isEmpty {
                         Text("Add a trusted Syncthing device to share folders.")
@@ -300,11 +318,15 @@ private struct FolderListView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(device.displayName)
                                     .accessibilityIdentifier("paired-device-name-\(device.displayName)")
-                                Text(device.deviceID)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                DisclosureGroup("Device details") {
+                                    Text(device.deviceID)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("paired-device-full-id-\(device.deviceID)")
+                                }
+                                .accessibilityIdentifier("device-details-\(device.deviceID)")
                                 Text(HumanStatus.devicePresence(deviceID: device.deviceID, connected: store.connectedDeviceIDs, lastSeen: store.deviceLastSeen, connectionTypes: store.deviceConnectionTypes))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -336,9 +358,10 @@ private struct FolderListView: View {
                         }
                     }
                 }
-                Section("This device") {
-                    DeviceIdentityView(deviceID: store.deviceID)
-                }
+                ConnectDevicesSection(
+                    onSelectInvite: { invite in reviewInvite = invite },
+                    onAddDevice: { showingAddDevice = true }
+                )
                 }
             }
             .navigationTitle("RooSync")
@@ -347,6 +370,12 @@ private struct FolderListView: View {
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    if !store.needsFirstRun {
+                        Button { showingMyQR = true } label: {
+                            Label("Show my QR code", systemImage: "qrcode")
+                        }
+                        .accessibilityIdentifier("show-my-qr")
+                    }
                     Button { Task { await store.syncNow() } } label: {
                         Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
                     }
@@ -371,6 +400,37 @@ private struct FolderListView: View {
                 }
             }
             .id(selectedFolder)
+        }
+        .sheet(isPresented: $showingMyQR) {
+            NavigationStack {
+                List {
+                    Section {
+                        DeviceIdentityView(deviceID: store.deviceID)
+                    } footer: {
+                        Text("Let the other device scan this exact QR code. Pairing never shares a folder by itself.")
+                    }
+                }
+                .navigationTitle("Show my QR code")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { showingMyQR = false }
+                            .accessibilityIdentifier("first-run-qr-cancel")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showingOtherDevice) {
+            FirstRunOtherDeviceView()
+        }
+        .fileImporter(isPresented: $showingFilesPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first else { return }
+            pickedFolder = PickedFolder(url: url)
+        }
+        .sheet(item: $pickedFolder) { picked in
+            FilesFirstShareView(url: picked.url) {
+                pickedFolder = nil
+            }
         }
         .sheet(isPresented: $showingAddDevice) {
             AddDeviceView()
@@ -1515,14 +1575,14 @@ private struct NetworkSettingsView: View {
                     }
                 }
                 Section {
-                    Toggle("Find devices on this Wi-Fi", isOn: $draft.discoveryEnabled)
+                    Toggle("Find devices with discovery", isOn: $draft.discoveryEnabled)
                     Toggle("Use relays when a direct link fails", isOn: $draft.relaysEnabled)
                     Toggle("Only sync on this network", isOn: $draft.lanOnly)
                         .accessibilityIdentifier("settings-lan-only")
                 } header: {
                     Text("Finding your devices")
                 } footer: {
-                    Text("When Only sync on this network is on, devices outside your local network can't sync, even over Tailscale.")
+                    Text("Discovery announces your device ID on this network and looks up peers through public servers. Only sync on this network turns off public discovery and relays and blocks peers outside your local network, including over Tailscale.")
                 }
                 Section("Speed") {
                     Picker("Upload", selection: speedBinding(\.maxSendKbps, custom: $uploadCustom)) {
@@ -1549,6 +1609,23 @@ private struct NetworkSettingsView: View {
                         .accessibilityIdentifier("settings-syncthing-logs-link")
                     LabeledContent("Current network", value: store.isCellular ? "Cellular" : "Wi-Fi or other")
                     LabeledContent("Power", value: store.isOnBattery ? "On battery" : "Plugged in")
+                }
+                Section("About") {
+                    HStack(spacing: 12) {
+                        Image("RooSyncLogo", label: Text("RooSync"))
+                            .renderingMode(.original)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .accessibilityIdentifier("settings-logo")
+                        Text("RooSync")
+                            .font(.headline)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityElement(children: .contain)
+                    NavigationLink("Privacy policy") { PrivacyPolicyView() }
+                        .accessibilityIdentifier("settings-privacy-policy")
                 }
                 Section {
                     Button(isSaving ? "Saving\u{2026}" : "Save settings") { save() }
@@ -1589,6 +1666,29 @@ private struct NetworkSettingsView: View {
                 }
             }
         }
+    }
+}
+
+private struct PrivacyPolicyView: View {
+    private static let policy = NSDataAsset(name: "PrivacyPolicy").flatMap { String(data: $0.data, encoding: .utf8) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let policy = Self.policy {
+                    Text(verbatim: policy)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("privacy-policy-text")
+                } else {
+                    Text("The privacy policy could not be read. Contact Roo Industries for a copy.")
+                }
+                Link("Email Roo Industries", destination: URL(string: "mailto:serviroo@rooindustries.com")!)
+                    .accessibilityIdentifier("privacy-contact")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+        }
+        .navigationTitle("Privacy policy")
     }
 }
 

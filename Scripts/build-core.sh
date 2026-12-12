@@ -40,3 +40,6 @@ BUILD_SOURCE="$WORK/src"
 		-bundleid=com.rooindustries.roosync.core \
 		-o "$FRAMEWORK" github.com/syncthing/syncthing/lib/roosyncmobile
 )
+for slice in "$FRAMEWORK"/*/RooSyncCore.framework; do
+	cp "$ROOT/Core/Go/PrivacyInfo.xcprivacy" "$slice/PrivacyInfo.xcprivacy"
+done

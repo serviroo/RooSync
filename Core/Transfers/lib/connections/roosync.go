@@ -108,7 +108,7 @@ func (s *service) rooDialOfflineDevices() bool {
 	}
 	s.dialNowDevicesMut.Lock()
 	for _, device := range devices {
-		s.dialNowDevices[device] = struct{}{}
+		s.rooImmediateDial[device] = struct{}{}
 	}
 	s.dialNowDevicesMut.Unlock()
 	s.scheduleDialNow()

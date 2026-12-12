@@ -1,16 +1,11 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct FirstRunHome: View {
-    private var store: SyncStore { SyncStore.shared }
-    @State private var showingOtherDevice = false
-    @State private var showingMyQR = false
-    @State private var showingFilesPicker = false
-    @State private var pickedFolder: PickedFolder?
+    @Binding var showingMyQR: Bool
+    @Binding var showingOtherDevice: Bool
+    @Binding var showingFilesPicker: Bool
 
     var body: some View {
-        Group {
-            if store.folders.isEmpty && store.devices.isEmpty && store.pendingDevices.isEmpty && store.pendingFolders.isEmpty {
         Section {
             VStack(alignment: .leading, spacing: 18) {
                 Image(systemName: "folder.badge.questionmark")
@@ -52,45 +47,7 @@ struct FirstRunHome: View {
             }
             .padding(.vertical, 18)
         }
-            }
-        }
-        .sheet(isPresented: $showingOtherDevice) {
-            FirstRunOtherDeviceView()
-        }
-        .sheet(isPresented: $showingMyQR) {
-            NavigationStack {
-                List {
-                    Section {
-                        DeviceIdentityView(deviceID: SyncStore.shared.deviceID)
-                    } footer: {
-                        Text("Let the other device scan this exact QR code. Pairing never shares a folder by itself.")
-                    }
-                }
-                .navigationTitle("Show my QR code")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { showingMyQR = false }
-                            .accessibilityIdentifier("first-run-qr-cancel")
-                    }
-                }
-            }
-        }
-        .fileImporter(isPresented: $showingFilesPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-            guard case let .success(urls) = result, let url = urls.first else { return }
-            pickedFolder = PickedFolder(url: url)
-        }
-        .sheet(item: $pickedFolder) { picked in
-            FilesFirstShareView(url: picked.url) {
-                pickedFolder = nil
-            }
-        }
     }
-}
-
-private struct PickedFolder: Identifiable {
-    let url: URL
-    var id: String { url.path }
 }
 
 struct FirstRunOtherDeviceView: View {

@@ -4,37 +4,56 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	"github.com/syncthing/syncthing/lib/semaphore"
 )
 
 const (
 	rooAdaptiveMinCapacity = 1
 	rooAdaptiveMaxCapacity = 32
-	rooAdaptiveWindow      = 8
+	rooAdaptiveWindow      = 2
 	rooAdaptiveSlowRequest = 2 * time.Second
 )
 
 type rooAdaptivePressure struct {
-	sem       *semaphore.Semaphore
-	mut       sync.Mutex
-	capacity  int
-	successes int
+	mut                           sync.Mutex
+	ready                         chan struct{}
+	capacity, inFlight, successes int
 }
 
 func newRooAdaptivePressure() *rooAdaptivePressure {
-	return &rooAdaptivePressure{
-		sem:      semaphore.New(rooAdaptiveMinCapacity),
-		capacity: rooAdaptiveMinCapacity,
-	}
+	return &rooAdaptivePressure{ready: make(chan struct{}, 1), capacity: rooAdaptiveMinCapacity}
 }
 
 func (a *rooAdaptivePressure) take(ctx context.Context) error {
-	return a.sem.TakeWithContext(ctx, 1)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		a.mut.Lock()
+		if a.inFlight < a.capacity {
+			a.inFlight++
+			a.mut.Unlock()
+			return nil
+		}
+		a.mut.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-a.ready:
+		}
+	}
 }
 
 func (a *rooAdaptivePressure) give() {
-	a.sem.Give(1)
+	a.mut.Lock()
+	a.inFlight--
+	available := a.inFlight < a.capacity
+	a.mut.Unlock()
+	if available {
+		select {
+		case a.ready <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (a *rooAdaptivePressure) observe(elapsed time.Duration, err error) {
@@ -42,11 +61,7 @@ func (a *rooAdaptivePressure) observe(elapsed time.Duration, err error) {
 	defer a.mut.Unlock()
 	if err != nil || elapsed >= rooAdaptiveSlowRequest {
 		a.successes = 0
-		capacity := max(rooAdaptiveMinCapacity, a.capacity/2)
-		if capacity != a.capacity {
-			a.capacity = capacity
-			a.sem.SetCapacity(capacity)
-		}
+		a.capacity = max(rooAdaptiveMinCapacity, a.capacity/2)
 		return
 	}
 	a.successes++
@@ -54,7 +69,6 @@ func (a *rooAdaptivePressure) observe(elapsed time.Duration, err error) {
 		a.successes = 0
 		if a.capacity < rooAdaptiveMaxCapacity {
 			a.capacity++
-			a.sem.SetCapacity(a.capacity)
 		}
 	}
 }

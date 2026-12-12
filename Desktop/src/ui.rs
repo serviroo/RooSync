@@ -2273,9 +2273,10 @@ fn switch_widget(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
     response
 }
 
-fn dots_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+fn dots_button(ui: &mut egui::Ui, id: egui::Id, label: &str) -> egui::Response {
     let desired = egui::vec2(28.0, 24.0);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let (_, rect) = ui.allocate_space(desired);
+    let response = ui.interact(rect, id, egui::Sense::click());
     let label_owned = label.to_string();
     response.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
     if ui.is_rect_visible(rect) {
@@ -2493,7 +2494,7 @@ impl RoosyncApp {
                             ui.label(egui::RichText::new(presence_caption).size(12.5).color(caption_color(dark)));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let dots = dots_button(ui, &format!("More actions for {}", row.name));
+                            let dots = dots_button(ui, egui::Id::new(("device-actions", &row.id)), &format!("More actions for {}", row.name));
                             let popup_id = ui.make_persistent_id(format!("overflow-{}", row.id));
                             if dots.clicked() {
                                 ui.memory_mut(|mem| mem.toggle_popup(popup_id));
@@ -2538,19 +2539,13 @@ impl RoosyncApp {
                 section_header(ui, "Nearby on Tailscale");
                 let count = peers.len();
                 card(ui, |ui| {
-                    for (index, (name, online, address)) in peers.iter().enumerate() {
+                    for (index, (name, online, _address)) in peers.iter().enumerate() {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.set_min_height(36.0);
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(name).size(14.0).family(semibold_family()));
-                                let caption = if !online {
-                                    "Offline".to_string()
-                                } else if address.is_empty() {
-                                    "On your tailnet".to_string()
-                                } else {
-                                    address.clone()
-                                };
+                                let caption = if *online { "On your tailnet" } else { "Offline" };
                                 ui.label(egui::RichText::new(caption).size(12.5).color(caption_color(dark)));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2797,7 +2792,7 @@ impl RoosyncApp {
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let dots = dots_button(ui, &format!("More actions for folder {}", row.label));
+                            let dots = dots_button(ui, egui::Id::new(("folder-actions", &row.id)), &format!("More actions for folder {}", row.label));
                             let popup_id = ui.make_persistent_id(format!("folder-overflow-{}", row.id));
                             if dots.clicked() {
                                 ui.memory_mut(|mem| mem.toggle_popup(popup_id));

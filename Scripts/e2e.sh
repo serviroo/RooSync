@@ -4,13 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BUNDLE_ID="com.rooindustries.roosync"
 PEER_IMAGE="syncthing/syncthing:2.1.7"
-APP_REST="http://127.0.0.1:8384"
+read -r APP_GUI_PORT APP_SYNC_PORT < <(python3 -c 'import socket; a=socket.socket(); b=socket.socket(); a.bind(("127.0.0.1",0)); b.bind(("127.0.0.1",0)); print(a.getsockname()[1], b.getsockname()[1]); a.close(); b.close()')
+if [[ ! "$APP_GUI_PORT" =~ ^[0-9]+$ || ! "$APP_SYNC_PORT" =~ ^[0-9]+$ || "$APP_GUI_PORT" == "$APP_SYNC_PORT" || "$APP_GUI_PORT" == 8384 || "$APP_SYNC_PORT" == 22000 ]]; then
+	printf 'E2E failure: could not allocate isolated app GUI/sync ports\n' >&2
+	exit 1
+fi
+APP_GUI="127.0.0.1:$APP_GUI_PORT"
+APP_REST="http://$APP_GUI"
+export SIMCTL_CHILD_STGUIADDRESS="$APP_GUI" TEST_RUNNER_ROOSYNC_TEST_GUI_ADDRESS="$APP_GUI"
 PEER_REST="http://127.0.0.1:8385"
 PEER_SYNC_PORT=22002
 UNNAMED_PEER_REST_PORT=8386
 ANNOUNCED_PEER_REST_PORT=8387
 SPACED_PEER_REST_PORT=8388
-APP_SYNC_PORT=22000
 RUN_ID="${GITHUB_RUN_ID:-$(date +%s)-$$}"
 CONTAINER_NAME="roosync-e2e-$RUN_ID"
 UNNAMED_PEER_CONTAINER_NAME="roosync-e2e-unnamed-$RUN_ID"
@@ -336,6 +342,24 @@ fail() {
 	exit 1
 }
 
+api_request() {
+	local base=$1 key=$2 method=$3 route=$4 body=${5:-} timeout=${6:-}
+	local -a curl_options
+	if [[ -n "$timeout" ]]; then
+		curl_options=(--connect-timeout 2 --max-time "$timeout" --config - --noproxy '*' -fsS -X "$method")
+	else
+		curl_options=(--config - --noproxy '*' -fsS -X "$method")
+	fi
+	if [[ -n "$body" ]]; then
+		printf 'header = "X-API-Key: %s"\n' "$key" |
+			curl "${curl_options[@]}" \
+				-H 'Content-Type: application/json' --data-binary "$body" "$base$route"
+	else
+		printf 'header = "X-API-Key: %s"\n' "$key" |
+			curl "${curl_options[@]}" "$base$route"
+	fi
+}
+
 assert_existing_offer_bytes() {
 	local data
 	data="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)" || fail "No simulator data container after accepting the existing folder."
@@ -390,7 +414,7 @@ xcrun simctl boot "$SIMULATOR_UDID" >/dev/null 2>&1 || true
 xcrun simctl bootstatus "$SIMULATOR_UDID" -b
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
-	-derivedDataPath "$DERIVED_DATA" CODE_SIGNING_ALLOWED=NO build-for-testing \
+	-derivedDataPath "$DERIVED_DATA" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- build-for-testing \
 	>"$E2E_DIR/build.log" 2>&1 || {
 	grep -nE 'error:|warning:|BUILD FAILED|TEST BUILD FAILED' "$E2E_DIR/build.log" | tail -80 >&2 || true
 	fail "Simulator app and UI-test build failed; see $E2E_DIR/build.log."
@@ -410,7 +434,7 @@ for _ in $(seq 1 90); do
 	fi
 	sleep 2
 done
-curl --noproxy '*' -fsS "$APP_REST/rest/noauth/health" >/dev/null || fail "Simulator core REST API did not start on 127.0.0.1:8384."
+curl --noproxy '*' -fsS "$APP_REST/rest/noauth/health" >/dev/null || fail "Simulator core REST API did not start on $APP_GUI."
 
 APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
 APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
@@ -451,6 +475,7 @@ print(str(bool(user) and password.startswith(("$2a$", "$2b$", "$2y$"))).lower())
 PY
 )"
 [[ "$GUI_AUTH_CONFIGURED" == true ]] || fail "The embedded GUI does not have a nonempty user and bcrypt password hash."
+api_request "$APP_REST" "$APP_API_KEY" PATCH /rest/config/options "{\"listenAddresses\":[\"tcp://0.0.0.0:$APP_SYNC_PORT\"]}" >/dev/null
 
 DESKTOP_FOLDER="$E2E_DIR/desktop-vault"
 mkdir -p "$DESKTOP_FOLDER"
@@ -500,24 +525,6 @@ done
 [[ "$peer_rest_ready" == true ]] || fail "Docker Syncthing REST API did not start on 127.0.0.1:8385 within ${PEER_REST_READY_TIMEOUT_SECONDS}s."
 PEER_API_KEY="$("${DOCKER[@]}" exec "$CONTAINER_NAME" cat /var/syncthing/config/config.xml | python3 -c 'import sys,xml.etree.ElementTree as ET; node=ET.fromstring(sys.stdin.read()).find("./gui/apikey"); print(node.text if node is not None and node.text else "")')"
 [[ -n "$PEER_API_KEY" ]] || fail "The Docker peer REST API key is missing."
-
-api_request() {
-	local base=$1 key=$2 method=$3 route=$4 body=${5:-} timeout=${6:-}
-	local -a curl_options
-	if [[ -n "$timeout" ]]; then
-		curl_options=(--connect-timeout 2 --max-time "$timeout" --config - --noproxy '*' -fsS -X "$method")
-	else
-		curl_options=(--config - --noproxy '*' -fsS -X "$method")
-	fi
-	if [[ -n "$body" ]]; then
-		printf 'header = "X-API-Key: %s"\n' "$key" |
-			curl "${curl_options[@]}" \
-				-H 'Content-Type: application/json' --data-binary "$body" "$base$route"
-	else
-		printf 'header = "X-API-Key: %s"\n' "$key" |
-			curl "${curl_options[@]}" "$base$route"
-	fi
-}
 
 peer_rest_authenticated_ready=false
 while (( SECONDS < peer_rest_deadline )); do
@@ -593,7 +600,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 	-only-testing:RooSyncUITests/RooSyncUITests/testFirstRunQRCodeOpensAndCancels \
 	-only-testing:RooSyncUITests/RooSyncUITests/testFirstRunFilesFirstPickAndCancelDoesNotShare \
 	-only-testing:RooSyncUITests/RooSyncUITests/testManualDeviceVerificationShowsFingerprintAndCancel \
@@ -601,10 +608,27 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/first-run-test.log" | tail -80 >&2 || true
 	fail "First-run UI tests failed; see $E2E_DIR/first-run-test.log."
 }
+TEST_RUNNER_ROOSYNC_E2E_PEER_ID="$PEER_ID" \
+xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
+	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
+	-maximum-concurrent-test-simulator-destinations 1 \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
+	-only-testing:RooSyncUITests/RooSyncUITests/testFirstRunFilesFirstAddedPeerKeepsSheetUntilCancelled \
+	-resultBundlePath "$E2E_DIR/FirstRunFilesFirstPeer-E2E.xcresult" >"$E2E_DIR/files-first-peer-test.log" 2>&1 || {
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/files-first-peer-test.log" | tail -80 >&2 || true
+	fail "Files-first peer UI test failed; see $E2E_DIR/files-first-peer-test.log."
+}
 refresh_app_container_key_and_identity
+api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders | \
+	python3 -c 'import json,sys; assert len(json.load(sys.stdin)) == 0' || \
+	fail "Files-first cancel left a configured folder behind."
+api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/devices | \
+	python3 -c 'import json,sys; peer=sys.argv[1]; matches=[d for d in json.load(sys.stdin) if d.get("deviceID") == peer]; assert len(matches) == 1 and not matches[0].get("autoAcceptFolders", True) and not matches[0].get("introducer", True)' "$PEER_ID" || \
+	fail "Files-first cancel did not leave exactly one unapproved peer entry."
 
 APP_DEVICE_ADDRESS="tcp://127.0.0.1:$PEER_SYNC_PORT"
-add_device "$APP_REST" "$APP_API_KEY" "$PEER_ID" "Docker Syncthing E2E" "$APP_DEVICE_ADDRESS"
+api_request "$APP_REST" "$APP_API_KEY" PATCH "/rest/config/devices/$PEER_ID" "{\"name\":\"Docker Syncthing E2E\",\"addresses\":[\"$APP_DEVICE_ADDRESS\"]}" >/dev/null
 add_device "$PEER_REST" "$PEER_API_KEY" "$APP_ID" "RooSync Simulator" ""
 
 APP_FOLDER="$APP_DATA/Documents/Vaults/$APP_FOLDER_LABEL"
@@ -744,7 +768,7 @@ PY
 		-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 		-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 		-maximum-concurrent-test-simulator-destinations 1 \
-		CODE_SIGNING_ALLOWED=NO test-without-building \
+		CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 		-only-testing:RooSyncUITests/RooSyncUITests/testCanonicalEquivalentPendingFolderIDsFailClosed \
 		-resultBundlePath "$E2E_DIR/PendingFolderIDCollision-E2E.xcresult" >"$E2E_DIR/pending-folder-collision-test.log" 2>&1 || {
 		grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/pending-folder-collision-test.log" | tail -80 >&2 || true
@@ -835,7 +859,7 @@ PY
 		-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 		-parallel-testing-enabled NO \
 		-maximum-concurrent-test-simulator-destinations 1 \
-		CODE_SIGNING_ALLOWED=NO test-without-building \
+		CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 		-only-testing:RooSyncUITests/RooSyncUITests/testCannotAddLocalDeviceID \
 		-only-testing:RooSyncUITests/RooSyncUITests/testAcceptingOfferForExistingFolderSharesWithoutReplacingIt \
 		-only-testing:RooSyncUITests/RooSyncUITests/testDuoAdaptiveLayoutAndFormsInStartingPose \
@@ -893,7 +917,7 @@ if [[ "${ROOSYNC_FOCUSED_UI_TESTS:-0}" == 1 ]]; then
 		-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 		-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 		-maximum-concurrent-test-simulator-destinations 1 \
-		CODE_SIGNING_ALLOWED=NO test-without-building \
+		CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 		-only-testing:RooSyncUITests/RooSyncUITests/testCannotAddLocalDeviceID \
 		-only-testing:RooSyncUITests/RooSyncUITests/testAcceptingOfferForExistingFolderSharesWithoutReplacingIt \
 		-resultBundlePath "$E2E_DIR/FocusedSelfAddAndOffer-E2E.xcresult" >"$E2E_DIR/focused-ui-test.log" 2>&1 || {
@@ -966,7 +990,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 	-only-testing:RooSyncUITests/RooSyncUITests/testOfflinePeerDoesNotConfirmTransfer \
 	-resultBundlePath "$E2E_DIR/OfflineTransfer-E2E.xcresult" >"$E2E_DIR/offline-transfer-test.log" 2>&1 || {
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/offline-transfer-test.log" | tail -80 >&2 || true
@@ -997,7 +1021,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 	-only-testing:RooSyncUITests/RooSyncUITests/testPeerConfirmedAfterRecipientReceives \
 	-resultBundlePath "$E2E_DIR/ConfirmedTransfer-E2E.xcresult" >"$E2E_DIR/confirmed-transfer-test.log" 2>&1 || {
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/confirmed-transfer-test.log" | tail -80 >&2 || true
@@ -1021,7 +1045,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 	-only-testing:RooSyncUITests/RooSyncUITests/testFirstRunShowsDeviceIdentityAndSyncAction \
 	-only-testing:RooSyncUITests/RooSyncUITests/testCannotAddLocalDeviceID \
 	-only-testing:RooSyncUITests/RooSyncUITests/testEmbeddedRESTRejectsRequestsWithoutAPIKey \
@@ -1352,7 +1376,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictKeepOriginalRemovesCopy \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepMineVerifiesOriginalVersion \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepTheirsUsesAtomicReplacement \
@@ -1456,7 +1480,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictListIgnoresFoldersAndUnparseableNames \
 	-resultBundlePath "$E2E_DIR/FilterConflicts-E2E.xcresult" >"$E2E_DIR/filter-conflicts-test.log" 2>&1 || {
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/filter-conflicts-test.log" | tail -80 >&2 || true
@@ -1483,7 +1507,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
-	CODE_SIGNING_ALLOWED=NO test-without-building \
+	CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building \
 	-only-testing:RooSyncUITests/RooSyncUITests/testShareExtensionQueuesFileForVault \
 	-resultBundlePath "$E2E_DIR/ShareExtension-E2E.xcresult" >"$E2E_DIR/share-extension-test.log" 2>&1 || {
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/share-extension-test.log" | tail -80 >&2 || true

@@ -338,8 +338,7 @@ def click_acc(acc):
     try:
         for a in range(acc.get_n_actions()):
             if acc.get_action_name(a) == "click":
-                acc.do_action(a)
-                return True
+                return bool(acc.do_action(a))
     except Exception:
         pass
     return False
@@ -1259,6 +1258,15 @@ fi
 
 if want_lane "transfers offline priority qr and activity"; then
 say "lane: transfers offline priority qr and activity"
+open_transfers() {
+	DRV click "More actions for folder team/notes-one" \
+		&& DRV wait_text "Transfers" 10 \
+		&& DRV click "Transfers" \
+		&& DRV wait_text "Transfers in team/notes-one" 10 || {
+		DRV dump
+		fail "could not open transfers"
+	}
+}
 ensure_team_share_fixture
 mkdir -p "$WORK/data-one" "$WORK/beta-one"
 printf 'seed bytes\n' > "$WORK/beta-one/seed-note.txt"
@@ -1334,9 +1342,7 @@ done
 [ "$CONFIRMED" = 1 ] || fail "confirmation never renewed after reconnect (state: ${TRANSFER_STATE:-missing})"
 DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "UI never renewed Synced with e2e-beta after reconnect"; }
 
-DRV click "More actions for folder team/notes-one" || { DRV dump; fail "could not open folder actions for transfers"; }
-DRV click "Transfers" || { DRV dump; fail "could not open Transfers"; }
-DRV wait_text "Transfers in team/notes-one" 10 || { DRV dump; fail "transfers modal never opened"; }
+open_transfers
 DRV click "Small files first" || { DRV dump; fail "could not click Small files first"; }
 ORDER_OK=0
 for _ in $(seq 1 20); do
@@ -1374,8 +1380,7 @@ for _ in $(seq 1 30); do
 done
 [ "$METERED_ON" = 1 ] || fail "the engine never saw the forced metered connection"
 DRV click "Folders" || fail "could not return to folders for the metered transfer test"
-DRV click "More actions for folder team/notes-one" || { DRV dump; fail "could not open folder actions for metered data saver"; }
-DRV click "Transfers" || { DRV dump; fail "could not open transfers for metered data saver"; }
+open_transfers
 DRV click "Data saver" || { DRV dump; fail "could not enable Data saver for the metered test"; }
 SAVER_ON=0
 for _ in $(seq 1 20); do
@@ -1400,13 +1405,12 @@ for _ in $(seq 1 30); do
 	TRANSFER_JSON="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one&perpage=500' -f 2>/dev/null)"
 	VIDEO_STATE="$(printf '%s' "$TRANSFER_JSON" | jq -r '.files[]? | select(.name == "metered-video.bin") | .state' 2>/dev/null | head -1)"
 	PEER_STATE="$(printf '%s' "$TRANSFER_JSON" | jq -r --arg id "$BETA_ID" '.peers[]? | select(.deviceID == $id) | .state' 2>/dev/null | head -1)"
-	[ "$VIDEO_STATE" = "deferred" ] && [ "$PEER_STATE" != "confirmed" ] && { DEFERRED_OK=1; break; }
+	[ "$VIDEO_STATE" = "deferred" ] && [ "$PEER_STATE" = "pending" ] && { DEFERRED_OK=1; break; }
 	sleep 1
 done
 [ "$DEFERRED_OK" = 1 ] || fail "metered video was not deferred in REST or the peer was still confirmed (video: ${VIDEO_STATE:-missing}, peer: ${PEER_STATE:-missing})"
 [ ! -f "$WORK/data-one/metered-video.bin" ] || fail "the full metered video appeared while Data saver was on"
-DRV click "More actions for folder team/notes-one" || { DRV dump; fail "could not reopen folder actions for deferred visibility"; }
-DRV click "Transfers" || { DRV dump; fail "could not reopen transfers for deferred visibility"; }
+open_transfers
 DRV wait_text "metered-video.bin" 15 || { DRV dump; fail "deferred video never rendered in the transfers modal"; }
 DRV wait_text "deferred" 10 || { DRV dump; fail "deferred video state was not visible in the transfers modal"; }
 DRV click "Close" || fail "could not close deferred transfer visibility"
@@ -1423,8 +1427,8 @@ done
 DRV click_prefix "Treat this connection as metered" || { DRV dump; fail "could not reopen the metered chooser for reset"; }
 DRV click "Automatic" || { DRV dump; fail "could not reset the connection cost to Automatic"; }
 DRV click "Folders" || fail "could not return to folders after the metered test"
-DRV click "More actions for folder team/notes-one" || { DRV dump; fail "could not open folder actions to reset Data saver"; }
-DRV click "Transfers" || { DRV dump; fail "could not open transfers to reset Data saver"; }
+DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "resumed delivery never reached peer confirmation"; }
+open_transfers
 DRV click "Data saver" || { DRV dump; fail "could not reset Data saver"; }
 SAVER_OFF=0
 for _ in $(seq 1 20); do
@@ -1459,8 +1463,7 @@ done
 [ "$QUEUE_READY" = 1 ] || fail "limited-link fixture never produced an active file with queued items behind it"
 TARGET_FILE="$(printf '%s' "$QUEUE_JSON" | jq -r '[.files[]? | select(.state == "queued") | .name] | last // ""')"
 [ -n "$TARGET_FILE" ] || fail "could not choose the last real queued item"
-DRV click "More actions for folder team/notes-one" || { DRV dump; fail "could not reopen folder actions for priority"; }
-DRV click "Transfers" || { DRV dump; fail "could not reopen Transfers for priority"; }
+open_transfers
 DRV wait_text "$TARGET_FILE" 15 || { DRV dump; fail "queued target never rendered in the transfers modal"; }
 DRV click "Get this next $TARGET_FILE" || { DRV dump; fail "could not click Get this next for $TARGET_FILE"; }
 PRIORITY_OK=0
@@ -1502,9 +1505,10 @@ DRV wait_text "Copied a-active.bin" 30 || { DRV dump; fail "activity feed did no
 DRV click "Devices" || fail "could not open devices for QR cancel"
 DRV wait_text "Show my QR code" 15 || { DRV dump; fail "devices did not show Show my QR code"; }
 DRV click "Show my QR code" || fail "could not open the QR modal"
-DRV wait_text "Copy invite" 15 || { DRV dump; fail "QR modal never appeared"; }
+DRV wait_text "Advanced invite details" 15 || { DRV dump; fail "QR modal never appeared"; }
 DRV click "Cancel" || fail "could not cancel the QR modal"
-DRV assert_no_text "Copy invite" || fail "QR modal did not close on Cancel"
+DRV assert_no_text "Advanced invite details" || fail "QR modal did not close on Cancel"
+DRV wait_text "Copy invite link" 10 || fail "did not return to the invite controls"
 kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
 green "transfers offline priority qr and activity"

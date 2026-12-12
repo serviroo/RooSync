@@ -60,6 +60,11 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: RooSync/RooSync.entitlements
         OTHER_LDFLAGS: "$(inherited) -lresolv"
+    postBuildScripts:
+      - name: Embed archive licenses
+        script: '"$SRCROOT/Scripts/embed-ios-licenses.sh" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"'
+        runOnlyWhenInstalling: true
+        basedOnDependencyAnalysis: false
     scheme:
       testTargets:
         - RooSyncUITests

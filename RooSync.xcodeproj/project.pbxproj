@@ -27,6 +27,7 @@
 		B6285DA40DAEF7089DA685CD /* RooSyncCore.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = EC18F378DA9A9C0475FBA9BD /* RooSyncCore.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B6CB87F7F28981CF6168443C /* RooSyncCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = EC18F378DA9A9C0475FBA9BD /* RooSyncCore.xcframework */; };
 		C1CFC0221E454E19252396AC /* SyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 197CC8BD9C6108D640778AD9 /* SyncStore.swift */; };
+		D7F062583F887C99669E87F6 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 022EF44448BAE025C8934F1B /* PrivacyInfo.xcprivacy */; };
 		E0E773A7D11D485FD1692E27 /* ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A628414AE73B25D79E7A4463 /* ShareInbox.swift */; };
 		E2DCC49C82B7DAA8C12CAE49 /* SharedSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 882EB6D763294BBCDA16467B /* SharedSnapshot.swift */; };
 		E6B4E0C2EDBF023C06F16B03 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1BC27169961CBAD1E76B4A0 /* ContentView.swift */; };
@@ -85,6 +86,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		022EF44448BAE025C8934F1B /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		036930EF4F7AF804CB00403B /* RooSyncWidgetExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = RooSyncWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		1363711C33725190E2BD54A5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		197CC8BD9C6108D640778AD9 /* SyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStore.swift; sourceTree = "<group>"; };
@@ -178,6 +180,7 @@
 				EA3CA2EAA4CA1D2E071A33A5 /* Info.plist */,
 				AFCF3E4B68376C79B20B44B0 /* PairingStore.swift */,
 				636E8E9BB650842343693719 /* PairingViews.swift */,
+				022EF44448BAE025C8934F1B /* PrivacyInfo.xcprivacy */,
 				AA068B466EBBAADFAE752E33 /* RooSync.entitlements */,
 				9AB6F817E92ABDE26D95EA70 /* RooSyncApp.swift */,
 				C163A1FBB913DB26CADE4C14 /* Shortcuts.swift */,
@@ -265,6 +268,7 @@
 				F45F037C818451DDCA0A5FF9 /* Frameworks */,
 				4312B04F494B454FCE209634 /* Embed Foundation Extensions */,
 				18A66D94DC445C37F93E16C9 /* Embed Frameworks */,
+				0C8CD99D53D99EC6CA00264C /* Embed archive licenses */,
 			);
 			buildRules = (
 			);
@@ -348,10 +352,33 @@
 			buildActionMask = 2147483647;
 			files = (
 				96A962B3479C7FF1F4C1D10C /* Assets.xcassets in Resources */,
+				D7F062583F887C99669E87F6 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		0C8CD99D53D99EC6CA00264C /* Embed archive licenses */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed archive licenses";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 1;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/Scripts/embed-ios-licenses.sh\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		55D9AFA147081F4A6A3D3812 /* Sources */ = {
