@@ -1231,6 +1231,7 @@ SHAREASSERTEOF
 [ $? = 0 ] || fail "encryption assertions failed"
 DRV click "Folders" || fail "could not open folders after sharing team/notes-one"
 DRV wait_text "Accept team/notes-one on e2e-beta" 30 || { DRV dump; fail "folder card did not ask for beta acceptance before beta accepted"; }
+DRV wait_text "Accept folder-two on e2e-beta" 30 || { DRV dump; fail "Second offer did not show the acceptance action"; }
 ALPHA_ID="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/system/status | jq -r .myID)"
 mkdir -p "$WORK/beta-one"
 json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders "$(jq -nc --arg path "$WORK/beta-one" --arg id "$ALPHA_ID" '{id:"team/notes-one",label:"team/notes-one",path:$path,devices:[{deviceID:$id}]}')" >/dev/null || fail "beta REST fixture could not accept team/notes-one"
@@ -1248,6 +1249,9 @@ for _ in $(seq 1 45); do
 	sleep 1
 done
 [ "$TRANSFER_STATE" = "confirmed" ] || fail "engine never reported a fresh confirmed peer after beta accepted (state: ${TRANSFER_STATE:-missing})"
+FOLDER_TWO_STATE="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=folder-two' -f 2>/dev/null | jq -r --arg id "$BETA_ID" '.peers[]? | select(.deviceID == $id) | .state' 2>/dev/null | head -1)"
+[ "$FOLDER_TWO_STATE" = "notSharing" ] || fail "second offer did not remain pending after slash folder acceptance (state: ${FOLDER_TWO_STATE:-missing})"
+DRV wait_text "Accept folder-two on e2e-beta" 10 || { DRV dump; fail "second offer acceptance disappeared after slash folder acceptance"; }
 DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "sender UI never showed Synced with e2e-beta"; }
 kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
@@ -1368,6 +1372,9 @@ for _ in $(seq 1 20); do
 done
 [ "$SAVER_OFF" = 1 ] || fail "Data saver did not persist off (got: ${SAVER_NOW:-missing})"
 DRV click "Close" || fail "could not close the transfers modal"
+DRV assert_no_text "Ignore patterns for team/notes-one" || fail "Folder menu remained open after selecting Transfers"
+open_transfers
+DRV click "Close" || fail "Could not dismiss reopened transfers"
 
 DRV click "Settings" || fail "could not open settings for the metered override"
 DRV click_prefix "Treat this connection as metered" || { DRV dump; fail "could not open the metered connection chooser"; }

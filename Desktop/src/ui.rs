@@ -2508,6 +2508,7 @@ impl RoosyncApp {
                                 }
                             });
                             if rename_clicked {
+                                ui.memory_mut(|mem| mem.close_popup());
                                 self.rename_buffer = row.name.clone();
                                 self.modal = Modal::Rename { canonical: row.id.clone(), original: row.name.clone() };
                             }
@@ -2833,6 +2834,9 @@ impl RoosyncApp {
                                     open_clicked = true;
                                 }
                             });
+                            if rescan_clicked || ignores_clicked || transfers_clicked || add_file_clicked || open_clicked {
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
                             if rescan_clicked {
                                 actions.push(Command::RescanFolder(row.id.clone()));
                             }
@@ -3715,6 +3719,7 @@ impl RoosyncApp {
                                         .show_ui(ui, |ui| {
                                             for (value, name) in orders {
                                                 if ui.add_enabled(!stale, egui::SelectableLabel::new(order_now == value, name)).clicked() {
+                                                    ui.memory_mut(|mem| mem.close_popup());
                                                     outcome = Some(format!("transfer-order:{}", value));
                                                 }
                                             }

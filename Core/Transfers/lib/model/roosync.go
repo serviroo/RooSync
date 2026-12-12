@@ -18,13 +18,16 @@ func (m *model) RooNetwork(metered bool) {
 
 	if wasMetered && !metered {
 		m.mut.RLock()
-		defer m.mut.RUnlock()
+		peers := make(deviceIDSet)
 		_ = m.folderRunners.Each(func(folder string, runner service) error {
 			if cfg, ok := m.folderCfgs[folder]; ok && cfg.RooDataSaver {
 				runner.SchedulePull()
+				peers.add(cfg.DeviceIDs())
 			}
 			return nil
 		})
+		m.mut.RUnlock()
+		m.sendClusterConfig(peers.AsSlice())
 	}
 }
 

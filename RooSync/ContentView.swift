@@ -214,14 +214,15 @@ private struct FolderListView: View {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(device.displayName)
-                                    DisclosureGroup("Device details") {
+                                    DisclosureGroup {
                                         Text(device.id)
                                             .font(.caption.monospaced())
                                             .textSelection(.enabled)
                                             .fixedSize(horizontal: false, vertical: true)
                                             .accessibilityIdentifier("pending-device-full-id-\(device.id)")
+                                    } label: {
+                                        Text("Device details").accessibilityIdentifier("device-details-\(device.id)")
                                     }
-                                    .accessibilityIdentifier("device-details-\(device.id)")
                                 }
                                 Spacer()
                                 Button("Accept") {
@@ -318,15 +319,16 @@ private struct FolderListView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(device.displayName)
                                     .accessibilityIdentifier("paired-device-name-\(device.displayName)")
-                                DisclosureGroup("Device details") {
+                                DisclosureGroup {
                                     Text(device.deviceID)
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .accessibilityIdentifier("paired-device-full-id-\(device.deviceID)")
+                                } label: {
+                                    Text("Device details").accessibilityIdentifier("device-details-\(device.deviceID)")
                                 }
-                                .accessibilityIdentifier("device-details-\(device.deviceID)")
                                 Text(HumanStatus.devicePresence(deviceID: device.deviceID, connected: store.connectedDeviceIDs, lastSeen: store.deviceLastSeen, connectionTypes: store.deviceConnectionTypes))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -642,7 +644,6 @@ struct AddDeviceView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    .accessibilityIdentifier("manual-device-review")
                 } else {
                 Section("Device") {
                     TextField("Device ID or QR code", text: $deviceID, axis: .vertical)
@@ -654,12 +655,13 @@ struct AddDeviceView: View {
                             .foregroundStyle(.red)
                     }
                     TextField("Name", text: $name)
-                    DisclosureGroup("Advanced") {
+                    DisclosureGroup {
                         TextField("Address (optional)", text: $address)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                    } label: {
+                        Text("Advanced").accessibilityIdentifier("add-device-advanced")
                     }
-                    .accessibilityIdentifier("add-device-advanced")
                     Button { showingScanner = true } label: {
                         Label("Scan device QR code", systemImage: "qrcode.viewfinder")
                     }

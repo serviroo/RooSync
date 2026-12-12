@@ -22,89 +22,35 @@ func (s *service) RooRetryOffline(usable bool) {
 }
 
 func (s *service) rooRetryLoop(ctx context.Context) error {
-	backoff := rooRetryInitialBackoff
-	var debounceTimer *time.Timer
-	var debounceC <-chan time.Time
-	var retryTimer *time.Timer
-	var retryC <-chan time.Time
-	stopDebounce := func() {
-		if debounceTimer != nil {
-			if !debounceTimer.Stop() {
-				select {
-				case <-debounceTimer.C:
-				default:
-				}
-			}
-			debounceTimer = nil
-			debounceC = nil
-		}
-	}
-	stopRetry := func() {
-		if retryTimer != nil {
-			if !retryTimer.Stop() {
-				select {
-				case <-retryTimer.C:
-				default:
-				}
-			}
-			retryTimer = nil
-			retryC = nil
-		}
-	}
-	defer stopDebounce()
-	defer stopRetry()
-
+	timer := time.NewTimer(rooRetryDebounce)
+	timer.Stop()
+	defer timer.Stop()
+	var ready <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.rooRetryRequests:
-			usable := s.rooRetryLatest.Load()
-			if !usable {
-				backoff = rooRetryInitialBackoff
-				stopDebounce()
-				stopRetry()
-				continue
-			}
-			if retryTimer != nil {
-				continue
-			}
-			if debounceTimer != nil {
-				if !debounceTimer.Stop() {
-					select {
-					case <-debounceTimer.C:
-					default:
-					}
-				}
-			}
-			debounceTimer = time.NewTimer(rooRetryDebounce)
-			debounceC = debounceTimer.C
-		case <-debounceC:
-			debounceTimer = nil
-			debounceC = nil
-			if s.rooDialOfflineDevices() {
-				stopRetry()
-				retryTimer = time.NewTimer(backoff)
-				retryC = retryTimer.C
-			}
-		case <-retryC:
-			retryTimer = nil
-			retryC = nil
-			if s.rooDialOfflineDevices() {
-				backoff = min(backoff*2, rooRetryMaxBackoff)
-				retryTimer = time.NewTimer(backoff)
-				retryC = retryTimer.C
+			if s.rooRetryLatest.Load() {
+				timer.Reset(rooRetryDebounce)
+				ready = timer.C
 			} else {
-				backoff = rooRetryInitialBackoff
+				timer.Stop()
+				ready = nil
+			}
+		case <-ready:
+			ready = nil
+			if s.rooRetryLatest.Load() {
+				s.rooDialOfflineDevices()
 			}
 		}
 	}
 }
 
-func (s *service) rooDialOfflineDevices() bool {
+func (s *service) rooDialOfflineDevices() {
 	devices := s.rooOfflineDevices()
 	if len(devices) == 0 {
-		return false
+		return
 	}
 	s.dialNowDevicesMut.Lock()
 	for _, device := range devices {
@@ -112,7 +58,13 @@ func (s *service) rooDialOfflineDevices() bool {
 	}
 	s.dialNowDevicesMut.Unlock()
 	s.scheduleDialNow()
-	return true
+}
+
+func (r nextDialRegistry) rooRetryDevice(id protocol.DeviceID) {
+	dev := r[id]
+	dev.nextDial = make(map[string]time.Time)
+	dev.rooRetryDelay = rooRetryInitialBackoff
+	r[id] = dev
 }
 
 func (s *service) rooOfflineDevices() []protocol.DeviceID {

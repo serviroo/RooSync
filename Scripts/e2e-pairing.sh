@@ -308,7 +308,7 @@ RESULTS+=("transfer-peer-to-app:green")
 
 app_note="$(cat "$E2E_DIR/app-note-path")"
 app_vault="$(dirname "$app_note")"
-widget_after=$(date +%s)
+widget_after=$(python3 -c 'import time; print(time.time())')
 echo "sentinel-from-app $RUN_ID" > "$app_vault/app-note.txt"
 relaunch_app
 sleep 2
@@ -328,7 +328,7 @@ group="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" group
 [[ -n "$group" ]] || fail "the app group container is unavailable"
 widget_ok=0
 for _ in $(seq 1 30); do
-	if [[ -f "$group/widget-snapshot.json" ]] && python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert any(f["id"]==sys.argv[2] for f in s["folders"]) and s["pendingCount"]==0 and s.get("lastConfirmedAt") is not None and s["lastConfirmedAt"] + 978307200 >= int(sys.argv[3]) and not s["transferStateStale"]' "$group/widget-snapshot.json" "$FOLDER_ID" "$widget_after" 2>/dev/null; then
+	if [[ -f "$group/widget-snapshot.json" ]] && python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); assert any(f["id"]==sys.argv[2] for f in s["folders"]) and s["pendingCount"]==0 and s.get("lastConfirmedAt") is not None and s["lastConfirmedAt"] + 978307200 >= float(sys.argv[3]) and not s["transferStateStale"]' "$group/widget-snapshot.json" "$FOLDER_ID" "$widget_after" 2>/dev/null; then
 		widget_ok=1
 		break
 	fi

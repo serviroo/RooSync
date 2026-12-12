@@ -19,7 +19,7 @@ index a08a7ea..379bd66 100644
 +	Order                   PullOrder                   `json:"order" xml:"order" restart:"false"`
 +	RooDataSaver            bool                        `json:"rooDataSaver" xml:"rooDataSaver,omitempty" restart:"false"`
 diff --git a/lib/connections/service.go b/lib/connections/service.go
-index cd0dd70..265e66b 100644
+index cd0dd70..63d3728 100644
 --- a/lib/connections/service.go
 +++ b/lib/connections/service.go
 @@ -28,0 +29 @@ import (
@@ -35,22 +35,55 @@ index cd0dd70..265e66b 100644
 +		dialNowDevices:   make(map[protocol.DeviceID]struct{}),
 +		rooRetryRequests: make(chan struct{}, 1),
 +		rooImmediateDial: make(map[protocol.DeviceID]struct{}),
-@@ -229,0 +236 @@ func NewService(cfg config.Wrapper, myID protocol.DeviceID, mdl Model, tlsCfg *t
+@@ -228,0 +235 @@ func NewService(cfg config.Wrapper, myID protocol.DeviceID, mdl Model, tlsCfg *t
 +	service.Add(svcutil.AsService(service.rooRetryLoop, fmt.Sprintf("%s/rooRetry", service)))
-@@ -503,0 +511,6 @@ func (s *service) connect(ctx context.Context) error {
-+			for device := range s.rooImmediateDial {
-+				if s.numConnectionsForDevice(device) == 0 {
-+					delete(nextDialAt, device)
+@@ -478 +485 @@ func (s *service) connect(ctx context.Context) error {
+-			sleep = initialRampup
++			sleep = min(initialRampup, nextDialAt.sleepDurationAndCleanup(now))
+@@ -502 +509,9 @@ func (s *service) connect(ctx context.Context) error {
+-				nextDialAt.redialDevice(device, now)
++				nextDialAt.redialDevice(device, time.Now())
++				if len(nextDialAt[device].nextDial) == 0 && s.numConnectionsForDevice(device) == 0 {
++					nextDialAt.rooRetryDevice(device)
 +				}
 +			}
++			for device := range s.rooImmediateDial {
++				if s.numConnectionsForDevice(device) == 0 {
++					nextDialAt.rooRetryDevice(device)
++				}
+@@ -503,0 +519 @@ func (s *service) connect(ctx context.Context) error {
 +			clear(s.rooImmediateDial)
-@@ -914,4 +927,2 @@ func (s *service) checkAndSignalConnectLoopOnUpdatedDevices(from, to config.Conf
+@@ -637,0 +654 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
++	delay := nextDialAt[deviceID].rooRetryDelay
+@@ -646 +663 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
+-		if !initial && nextDialAt.get(deviceID, addr).After(now) {
++		if (!initial || delay > 0) && nextDialAt.get(deviceID, addr).After(now) {
+@@ -698 +715,5 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
+-		nextDialAt.set(deviceID, addr, now.Add(dialer.RedialFrequency()))
++		frequency := dialer.RedialFrequency()
++		if delay > 0 && currentConns == 0 {
++			frequency = min(frequency, delay)
++		}
++		nextDialAt.set(deviceID, addr, now.Add(frequency))
+@@ -708,0 +730,9 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
++	if delay > 0 && len(dialTargets) > 0 {
++		dev := nextDialAt[deviceID]
++		dev.rooRetryDelay = min(delay*2, rooRetryMaxBackoff)
++		if s.numConnectionsForDevice(deviceID) > 0 {
++			dev.rooRetryDelay = 0
++		}
++		nextDialAt[deviceID] = dev
++	}
++
+@@ -914,4 +944,2 @@ func (s *service) checkAndSignalConnectLoopOnUpdatedDevices(from, to config.Conf
 -		if oldDev, ok := oldDevices[dev.DeviceID]; !ok || oldDev.Paused {
 -			s.dialNowDevices[dev.DeviceID] = struct{}{}
 -			dial = true
 -		} else if !slices.Equal(oldDev.Addresses, dev.Addresses) {
 +		if oldDev, ok := oldDevices[dev.DeviceID]; !ok || oldDev.Paused || !slices.Equal(oldDev.Addresses, dev.Addresses) || !slices.Equal(oldDev.AllowedNetworks, dev.AllowedNetworks) {
 +			s.rooImmediateDial[dev.DeviceID] = struct{}{}
+@@ -1205,0 +1234 @@ type nextDialDevice struct {
++	rooRetryDelay         time.Duration
 diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
 index 9902dc5..2577310 100644
 --- a/lib/model/folder_sendrecv.go
@@ -133,7 +166,7 @@ index 9902dc5..2577310 100644
 +}
 +
 diff --git a/lib/model/model.go b/lib/model/model.go
-index 4c77949..3d4112f 100644
+index 4c77949..2dcea03 100644
 --- a/lib/model/model.go
 +++ b/lib/model/model.go
 @@ -178,0 +179,2 @@ type model struct {
@@ -142,7 +175,16 @@ index 4c77949..3d4112f 100644
 @@ -254,0 +257,2 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
 +		rooNetworkMetered:              true,
 +		rooAnnouncements:               make(map[protocol.DeviceID]map[string]*clusterConfigDeviceInfo),
-@@ -1042 +1046,8 @@ func (m *model) NeedFolderFiles(folder string, page, perpage int) ([]protocol.Fi
+@@ -923 +927,7 @@ func (m *model) folderCompletion(device protocol.DeviceID, folder string) (Folde
+-	state := m.remoteFolderStates[device][folder]
++	states, received := m.remoteFolderStates[device]
++	state, listed := states[folder]
++	if received && !listed && device != protocol.LocalDeviceID {
++		if cfg, ok := m.folderCfgs[folder]; ok && cfg.SharedWith(device) {
++			state = remoteFolderNotSharing
++		}
++	}
+@@ -1042 +1052,8 @@ func (m *model) NeedFolderFiles(folder string, page, perpage int) ([]protocol.Fi
 -		it, errFn := m.sdb.AllNeededGlobalFiles(folder, protocol.LocalDeviceID, config.PullOrderAlphabetic, 0, 0)
 +		order := cfg.Order
 +		if current, ok := m.cfg.Folder(folder); ok {
@@ -152,25 +194,25 @@ index 4c77949..3d4112f 100644
 +			order = config.PullOrderAlphabetic
 +		}
 +		it, errFn := m.sdb.AllNeededGlobalFiles(folder, protocol.LocalDeviceID, order, 0, 0)
-@@ -1297,0 +1309 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
+@@ -1297,0 +1315 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
 +	m.rooAnnouncements[deviceID] = ccDeviceInfos
-@@ -1906,0 +1919 @@ func (m *model) Closed(conn protocol.Connection, err error) {
+@@ -1906,0 +1925 @@ func (m *model) Closed(conn protocol.Connection, err error) {
 +		delete(m.rooAnnouncements, deviceID)
-@@ -2047,0 +2061,6 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+@@ -2047,0 +2067,6 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 +		if m.RooDataSaverActive(req.Folder) {
 +			target, ok, readErr := m.sdb.GetGlobalFile(req.Folder, req.Name)
 +			if readErr != nil || !ok || target.Size > RooDataSaverLargeFileSize {
 +				return nil, protocol.ErrNoSuchFile
 +			}
 +		}
-@@ -2050 +2069,2 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+@@ -2050 +2075,2 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 -		if info, err := folderFs.Lstat(tempFn); err != nil || !info.IsRegular() {
 +		info, statErr := folderFs.Lstat(tempFn)
 +		if statErr != nil || !info.IsRegular() {
-@@ -2053 +2073 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+@@ -2053 +2079 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 -			l.Debugf("%v REQ(in) failed stating temp file (%v): %s: %q / %q o=%d s=%d", m, err, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size)
 +			l.Debugf("%v REQ(in) failed stating temp file (%v): %s: %q / %q o=%d s=%d", m, statErr, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size)
-@@ -2056,3 +2076,5 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+@@ -2056,3 +2082,5 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 -		_, err := readOffsetIntoBuf(folderFs, tempFn, req.Offset, res.data)
 -		if err == nil && scanner.Validate(res.data, req.Hash) {
 -			return res, nil
@@ -179,10 +221,10 @@ index 4c77949..3d4112f 100644
 +			if err == nil && scanner.Validate(res.data, req.Hash) {
 +				return res, nil
 +			}
-@@ -2064 +2086 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+@@ -2064 +2092 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 -	if info, err := folderFs.Lstat(req.Name); err != nil || !info.IsRegular() {
 +	if info, err := folderFs.Lstat(req.Name); err != nil || !info.IsRegular() || (m.RooDataSaverActive(req.Folder) && info.Size() > RooDataSaverLargeFileSize) {
-@@ -3028,0 +3051,17 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
+@@ -3028,0 +3057,18 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
 +		if fromCfg.Order != toCfg.Order || fromCfg.RooDataSaver != toCfg.RooDataSaver {
 +			m.mut.Lock()
 +			m.folderCfgs[folderID] = toCfg
@@ -196,6 +238,7 @@ index 4c77949..3d4112f 100644
 +				}
 +				if fromCfg.RooDataSaver && !toCfg.RooDataSaver {
 +					runner.SchedulePull()
++					clusterConfigDevices.add(toCfg.DeviceIDs())
 +				}
 +			}
 +		}

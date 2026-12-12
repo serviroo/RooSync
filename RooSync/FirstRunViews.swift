@@ -78,15 +78,16 @@ struct FirstRunOtherDeviceView: View {
                     ShareTailscaleInviteButton()
                 }
                 Section {
-                    DisclosureGroup("Advanced") {
+                    DisclosureGroup {
                         Button {
                             showingManual = true
                         } label: {
                             Label("Enter a device ID manually", systemImage: "keyboard")
                         }
                         .accessibilityIdentifier("first-run-enter-manually")
+                    } label: {
+                        Text("Advanced").accessibilityIdentifier("first-run-advanced")
                     }
-                    .accessibilityIdentifier("first-run-advanced")
                 }
             }
             .navigationTitle("Files on another device")

@@ -1497,8 +1497,6 @@ rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER
 relaunch_app_and_rebase_vault "conflict-filter UI-test"
 printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and keeping the original left them intact.'
 
-run_pending_folder_collision_test
-
 printf 'Share extension fixture bytes\n' > "$APP_DATA/Documents/Share extension fixture.txt"
 cp "$APP_DATA/Documents/Share extension fixture.txt" "$E2E_DIR/share-extension-source-before.bin"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
@@ -1513,9 +1511,11 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/share-extension-test.log" | tail -80 >&2 || true
 	fail "Share-extension UI test failed; see $E2E_DIR/share-extension-test.log."
 }
-APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
-APP_FOLDER="$APP_DATA/Documents/Vaults/$(basename "$APP_FOLDER")"
+relaunch_app_and_rebase_vault "share-extension UI test"
 cmp "$E2E_DIR/share-extension-source-before.bin" "$APP_FOLDER/Share extension fixture.txt" || fail "The share-extension destination bytes differ from the shared file."
+wait_for_file "$DESKTOP_FOLDER/Share extension fixture.txt" "shared file on Docker"
+cmp "$E2E_DIR/share-extension-source-before.bin" "$DESKTOP_FOLDER/Share extension fixture.txt" || fail "The shared file changed before reaching Docker."
+run_pending_folder_collision_test
 
 printf '%s\n' \
 	'PASS: embedded iOS Syncthing core paired with Docker Syncthing.' \

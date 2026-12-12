@@ -730,6 +730,14 @@ final class RooSyncUITests: XCTestCase {
         let addButton = app.buttons["add-device-confirmation"]
         XCTAssertTrue(addButton.waitForExistence(timeout: 10))
         addButton.tap()
+        let fullID = app.staticTexts["manual-device-full-id"]
+        XCTAssertTrue(fullID.waitForExistence(timeout: 10))
+        XCTAssertEqual(fullID.label, peerID)
+        addButton.tap()
+        let pickerNotNow = app.buttons["folder-pick-not-now"]
+        XCTAssertTrue(pickerNotNow.waitForExistence(timeout: 30))
+        pickerNotNow.tap()
+        XCTAssertTrue(pickerNotNow.waitForNonExistence(timeout: 15))
 
         let folder = app.staticTexts["RooSync E2E Vault"]
         XCTAssertTrue(folder.waitForExistence(timeout: 30))
@@ -987,6 +995,7 @@ final class RooSyncUITests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: "first-run-advanced").firstMatch.tap()
         let manual = app.buttons["first-run-enter-manually"]
         XCTAssertTrue(manual.waitForExistence(timeout: 10))
+        XCTAssertEqual(manual.label, "Enter a device ID manually")
         manual.tap()
         let field = app.descendants(matching: .any).matching(identifier: "device-id-entry").firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 15))
@@ -998,6 +1007,7 @@ final class RooSyncUITests: XCTestCase {
         app.buttons["manual-device-cancel"].tap()
         XCTAssertTrue(field.waitForExistence(timeout: 10))
         app.buttons["manual-device-cancel"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 10))
         app.buttons["first-run-other-cancel"].tap()
         XCTAssertTrue(app.staticTexts["first-run-title"].waitForExistence(timeout: 15))
     }

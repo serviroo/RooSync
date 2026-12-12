@@ -94,7 +94,7 @@ measure() {
 		loss5) shape "$sync_port" loss 5% ;;
 		loss10) shape "$sync_port" loss 10% ;;
 		combined) shape "$sync_port" delay 250ms loss 5% ;;
-		resume|encrypted)
+		resume|resume-refused|encrypted)
 			cuts=2
 			if [[ $profile == encrypted ]]; then
 				folder_type=receiveencrypted
@@ -180,6 +180,9 @@ measure() {
 	api "$target_port" "$resume" -X POST >/dev/null
 	for ((;;)); do
 		events
+		if [[ $profile == resume-refused ]] && ((interrupted && now-interrupted > 30000)); then
+			die "No renewed progress within 30s of resume"
+		fi
 		((now < deadline)) || die "Transfer timed out: $route $profile $order"
 		stats=$(connections)
 		kind=$(jq -r --arg id "$sender" '.connections[$id] | if .connected then .type else "" end' <<<"$stats")
@@ -231,9 +234,21 @@ measure() {
 				((now < cut_deadline)) || die "Peer did not disconnect"
 			done
 			previous=$(network_blocks)
+			if [[ $profile == resume-refused && $cuts -eq 1 ]]; then
+				api "$source_port" "system/pause?device=$receiver" -X POST >/dev/null
+				start_line=$(wc -l <"$work/$target_port.log")
+			fi
 			clock_ms
 			interrupted=$now cuts=$((cuts - 1))
 			api "$target_port" "$resume" -X POST >/dev/null
+			if [[ $profile == resume-refused && $cuts -eq 0 ]]; then
+				until tail -n +$((start_line+1)) "$work/$target_port.log" | grep -F "Failed to exchange Hello" >/dev/null; do
+					events
+					((now < interrupted + 15000)) || die "Missing first refused hello"
+				done
+				api "$source_port" "system/resume?device=$receiver" -X POST >/dev/null
+				printf "peer available again after failed dial at %dms\n" "$((now-interrupted))" >&2
+			fi
 			continue
 		fi
 		if [[ $profile == slow && $first_note != null && -z $lifted ]] && ((previous > at_note + 1048576)); then
@@ -267,7 +282,10 @@ measure() {
 	(cd "$verified" && sha256sum --check --status "$work/hashes") || die "Content mismatch"
 	[[ $profile != slow || -n $lifted ]] || die "No sustained video progress after the note opened at 128 Kbps"
 	[[ $metered_port == 0 || $allowed_progress != null ]] || die "No video progress after the metered period"
-	if [[ $profile == resume || $profile == encrypted ]]; then
+	if ((metered_port)); then
+		((allowed_progress <= 30000)) || die "Video progress took too long after unmetering"
+	fi
+	if [[ $profile == resume || $profile == resume-refused || $profile == encrypted ]]; then
 		[[ $(jq length <<<"$recovery") == 2 ]] || die "Did not observe two resumptions"
 		[[ $profile == encrypted || $reused -gt 0 ]] || die "No verified partial blocks reused"
 	fi
@@ -289,13 +307,13 @@ measure() {
 }
 
 usage() {
-	printf '%s\n' "Usage: bash $0 ENGINE random|smallestFirst direct|relay healthy|slow|latency|loss5|loss10|resume|encrypted|combined|metered-download|metered-upload [STRELAYSRV]" >&2
+	printf '%s\n' "Usage: bash $0 ENGINE random|smallestFirst direct|relay healthy|slow|latency|loss5|loss10|resume|resume-refused|encrypted|combined|metered-download|metered-upload [STRELAYSRV]" >&2
 	exit 2
 }
 [[ $# == 4 || $# == 5 ]] || usage
 [[ -x $1 && -f $1 && ( $2 == random || $2 == smallestFirst ) ]] || usage
 [[ ( $3 == direct && $# == 4 ) || ( $3 == relay && -x ${5:-} && -f ${5:-} ) ]] || usage
-case "$4" in healthy|slow|latency|loss5|loss10|resume|encrypted|combined|metered-download|metered-upload) ;; *) usage ;; esac
+case "$4" in healthy|slow|latency|loss5|loss10|resume|resume-refused|encrypted|combined|metered-download|metered-upload) ;; *) usage ;; esac
 export -f measure
 unshare --user --map-root-user --net bash -euo pipefail -c 'measure "$@"' _ \
 	"$(realpath "$1")" "$2" "$3" "$4" "${5:-}" "$(readlink /proc/self/ns/net)"
