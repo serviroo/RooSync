@@ -163,7 +163,7 @@ capture_failure_diagnostics() {
 	)
 	mkdir -p "$diagnostics"
 	print_xcresult_failure_diagnostics "$E2E_DIR/RooSync-E2E.xcresult" ui
-	print_xcresult_failure_diagnostics "$E2E_DIR/DeleteConflict-E2E.xcresult" delete-conflict
+	print_xcresult_failure_diagnostics "$E2E_DIR/KeepOriginalConflict-E2E.xcresult" keep-original-conflict
 	print_xcresult_failure_diagnostics "$E2E_DIR/PendingFolderIDCollision-E2E.xcresult" pending-collision
 	print_xcresult_failure_diagnostics "$E2E_DIR/FocusedSelfAddAndOffer-E2E.xcresult" focused-ui
 	print_xcresult_failure_diagnostics "$E2E_DIR/FocusedDuoLayout-E2E.xcresult" duo-focused-ui
@@ -542,6 +542,67 @@ add_device() {
 	api_request "$base" "$key" POST /rest/config/devices "$body" >/dev/null
 }
 
+refresh_app_container_key_and_identity() {
+	APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+	APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
+	APP_API_KEY=""
+	APP_ID="${APP_ID:-}"
+	xcrun simctl launch "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null
+	for _ in $(seq 1 30); do
+		if [[ -f "$APP_CONFIG" ]]; then
+			APP_API_KEY="$(python3 - "$APP_CONFIG" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+node = ET.parse(sys.argv[1]).getroot().find("./gui/apikey")
+print(node.text if node is not None and node.text else "")
+PY
+)"
+			if [[ -n "$APP_API_KEY" ]] && curl --noproxy '*' --max-time 2 -fsS \
+				-H "X-API-Key: $APP_API_KEY" "$APP_REST/rest/system/status" >/dev/null 2>&1; then
+				APP_ID="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/system/status | python3 -c 'import json,sys; print(json.load(sys.stdin).get("myID", ""))' 2>/dev/null || true)"
+				[[ -n "$APP_ID" ]] && break
+			fi
+		fi
+		sleep 1
+	done
+	[[ -n "$APP_API_KEY" && -n "$APP_ID" ]] || fail "The simulator did not expose a fresh REST API key and device ID after relaunching."
+}
+
+relaunch_app_and_rebase_vault() {
+	APP_FOLDER=""
+	refresh_app_container_key_and_identity
+	for _ in $(seq 1 30); do
+		APP_FOLDER="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders | python3 -c 'import json,sys; folder_id=sys.argv[1]; folders=json.load(sys.stdin); folder=next((item for item in folders if item.get("id")==folder_id), None); print(folder.get("path", "") if folder else "")' "$APP_FOLDER_ID" 2>/dev/null || true)"
+		[[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]] && break
+		sleep 1
+	done
+	[[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]] || \
+		fail "The simulator did not rebase its E2E vault after the $1 app container changed."
+}
+
+mkdir -p "$APP_DATA/Documents/Files-first fixture"
+printf 'Files-first picker fixture
+' > "$APP_DATA/Documents/Files-first fixture/inside.md"
+printf 'Share extension fixture bytes
+' > "$APP_DATA/Documents/Share extension fixture.txt"
+xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+APP_INSTALLED=1
+TEST_RUNNER_ROOSYNC_E2E_PEER_ID="$PEER_ID" \
+xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
+	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
+	-maximum-concurrent-test-simulator-destinations 1 \
+	CODE_SIGNING_ALLOWED=NO test-without-building \
+	-only-testing:RooSyncUITests/RooSyncUITests/testFirstRunQRCodeOpensAndCancels \
+	-only-testing:RooSyncUITests/RooSyncUITests/testFirstRunFilesFirstPickAndCancelDoesNotShare \
+	-only-testing:RooSyncUITests/RooSyncUITests/testManualDeviceVerificationShowsFingerprintAndCancel \
+	-resultBundlePath "$E2E_DIR/FirstRun-E2E.xcresult" >"$E2E_DIR/first-run-test.log" 2>&1 || {
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/first-run-test.log" | tail -80 >&2 || true
+	fail "First-run UI tests failed; see $E2E_DIR/first-run-test.log."
+}
+refresh_app_container_key_and_identity
+
 APP_DEVICE_ADDRESS="tcp://127.0.0.1:$PEER_SYNC_PORT"
 add_device "$APP_REST" "$APP_API_KEY" "$PEER_ID" "Docker Syncthing E2E" "$APP_DEVICE_ADDRESS"
 add_device "$PEER_REST" "$PEER_API_KEY" "$APP_ID" "RooSync Simulator" ""
@@ -625,9 +686,11 @@ set_device_paused() {
 }
 
 wait_for_device_connection_state() {
-	local base=$1 key=$2 device_id=$3 paused=$4 expected_connected connections ready
-	expected_connected=false
-	[[ "$paused" == true ]] || expected_connected=true
+	local base=$1 key=$2 device_id=$3 paused=$4 expected_connected=${5:-} connections ready
+	if [[ -z "$expected_connected" ]]; then
+		expected_connected=false
+		[[ "$paused" == true ]] || expected_connected=true
+	fi
 	for _ in $(seq 1 90); do
 		connections="$(api_request "$base" "$key" GET /rest/system/connections)"
 		ready="$(python3 -c 'import json,sys; data=json.load(sys.stdin); status=data.get("connections", {}).get(sys.argv[1], {}); paused=sys.argv[2]=="true"; connected=sys.argv[3]=="true"; print(str(bool(status.get("paused"))==paused and bool(status.get("connected"))==connected).lower())' "$device_id" "$paused" "$expected_connected" <<<"$connections")"
@@ -858,9 +921,8 @@ PEER_CONFLICT_BASE_VERSION="$(local_file_version "$PEER_REST" "$PEER_API_KEY" "$
 [[ "$APP_CONFLICT_BASE_VERSION" != null && "$PEER_CONFLICT_BASE_VERSION" != null ]] || \
 	fail "The base conflict file was missing from one peer's local Syncthing index."
 
-set_device_paused "$APP_REST" "$APP_API_KEY" "$PEER_ID" true
 set_device_paused "$PEER_REST" "$PEER_API_KEY" "$APP_ID" true
-wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" true
+wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" false false
 wait_for_device_connection_state "$PEER_REST" "$PEER_API_KEY" "$APP_ID" true
 
 cp "$ROOT/docs/fixtures/ObsidianVault/Conflict-iPhone.md" "$APP_FOLDER/Conflicted note.md"
@@ -896,6 +958,23 @@ cmp "$ROOT/docs/fixtures/ObsidianVault/Conflict-iPhone.md" "$APP_FOLDER/Conflict
 	cat "/vault/Conflicted note.md" | cmp - "$ROOT/docs/fixtures/ObsidianVault/Conflict-Docker.md"
 
 set_device_paused "$APP_REST" "$APP_API_KEY" "$PEER_ID" false
+wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" false false
+xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+APP_INSTALLED=1
+TEST_RUNNER_ROOSYNC_E2E_PEER_ID="$PEER_ID" \
+xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
+	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
+	-maximum-concurrent-test-simulator-destinations 1 \
+	CODE_SIGNING_ALLOWED=NO test-without-building \
+	-only-testing:RooSyncUITests/RooSyncUITests/testOfflinePeerDoesNotConfirmTransfer \
+	-resultBundlePath "$E2E_DIR/OfflineTransfer-E2E.xcresult" >"$E2E_DIR/offline-transfer-test.log" 2>&1 || {
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/offline-transfer-test.log" | tail -80 >&2 || true
+	fail "Offline transfer-state UI test failed; see $E2E_DIR/offline-transfer-test.log."
+}
+relaunch_app_and_rebase_vault "offline transfer UI test"
+
+set_device_paused "$APP_REST" "$APP_API_KEY" "$PEER_ID" false
 set_device_paused "$PEER_REST" "$PEER_API_KEY" "$APP_ID" false
 wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" false
 wait_for_device_connection_state "$PEER_REST" "$PEER_API_KEY" "$APP_ID" false
@@ -910,6 +989,21 @@ for _ in $(seq 1 90); do
 done
 [[ -n "$APP_CONFLICT" ]] || fail "No Syncthing conflict copy appeared in the simulator vault."
 grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_CONFLICT" || fail "The simulator conflict copy has unexpected contents."
+
+xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+APP_INSTALLED=1
+TEST_RUNNER_ROOSYNC_E2E_PEER_ID="$PEER_ID" \
+xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
+	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
+	-maximum-concurrent-test-simulator-destinations 1 \
+	CODE_SIGNING_ALLOWED=NO test-without-building \
+	-only-testing:RooSyncUITests/RooSyncUITests/testPeerConfirmedAfterRecipientReceives \
+	-resultBundlePath "$E2E_DIR/ConfirmedTransfer-E2E.xcresult" >"$E2E_DIR/confirmed-transfer-test.log" 2>&1 || {
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/confirmed-transfer-test.log" | tail -80 >&2 || true
+	fail "Confirmed transfer-state UI test failed; see $E2E_DIR/confirmed-transfer-test.log."
+}
+relaunch_app_and_rebase_vault "confirmed transfer UI test"
 
 set_folder_paused "$PEER_REST" "$PEER_API_KEY" true
 LEGACY_CONFLICT_TIMESTAMP="$(date -u +%Y%m%d-%H%M%S)"
@@ -938,7 +1032,9 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-only-testing:RooSyncUITests/RooSyncUITests/testDuplicateExternalFolderIDIsRejected \
 	-only-testing:RooSyncUITests/RooSyncUITests/testPauseE2ESyncFolder \
 	-only-testing:RooSyncUITests/RooSyncUITests/testResumeE2ESyncFolder \
-	-only-testing:RooSyncUITests/RooSyncUITests/testConflictCopyCanBeKept \
+	-only-testing:RooSyncUITests/RooSyncUITests/testFolderTransferOptionsAndIgnorePreviewsPersist \
+	-only-testing:RooSyncUITests/RooSyncUITests/testActivityRecordsFolderPause \
+	-only-testing:RooSyncUITests/RooSyncUITests/testLegacyConflictsCanKeepBoth \
 	-only-testing:RooSyncUITests/RooSyncUITests/testScheduledHoursPauseFoldersWithReason \
 	-only-testing:RooSyncUITests/RooSyncUITests/testRenamePairedDevice \
 	-only-testing:RooSyncUITests/RooSyncUITests/testSpeedPresetPersists \
@@ -1007,7 +1103,7 @@ grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Extensionless conflic
 grep -Fxq "$LEGACY_MARKDOWN_CONTENT" "$APP_FOLDER/Legacy note (conflict copy).md" || fail "The kept legacy Markdown conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_EXTENSIONLESS_CONTENT" "$APP_FOLDER/Legacy extensionless (conflict copy)" || fail "The kept legacy extensionless conflict copy has unexpected contents."
 if find "$APP_FOLDER" -path "$APP_FOLDER/.stversions" -prune -o -type f -name '*sync-conflict-*' -print -quit | grep -q .; then
-	fail "A conflict file remained after choosing Keep copy."
+	fail "A conflict file remained after choosing Keep both."
 fi
 [[ "$(shasum -a 256 "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME" 2>/dev/null | cut -d' ' -f1)" == "$ARCHIVED_CONFLICT_SUM" ]] || \
 	fail "Resolving conflicts changed or removed a copy in the .stversions archive."
@@ -1026,12 +1122,12 @@ for _ in $(seq 1 90); do
 done
 [[ -z "$APP_CONFLICT" && -z "$PEER_CONFLICT" ]] || fail "The conflict reappeared after the Docker peer resumed."
 
-DELETE_FIXTURE_NAME="Delete action fixture.md"
-DELETE_APP_CONTENT="Delete fixture edited on the iPhone peer"
-DELETE_PEER_CONTENT="Delete fixture edited on the Docker peer"
-printf 'Delete action fixture base content\n' > "$APP_FOLDER/$DELETE_FIXTURE_NAME"
+DELETE_FIXTURE_NAME="Keep-original action fixture.md"
+DELETE_APP_CONTENT="keep-original fixture edited on the iPhone peer"
+DELETE_PEER_CONTENT="keep-original fixture edited on the Docker peer"
+printf 'Keep-original action fixture base content\n' > "$APP_FOLDER/$DELETE_FIXTURE_NAME"
 api_request "$APP_REST" "$APP_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null
-wait_for_file "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" "Delete-action fixture on the Docker peer"
+wait_for_file "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" "keep-original fixture on the Docker peer"
 cmp "$APP_FOLDER/$DELETE_FIXTURE_NAME" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME"
 DELETE_FILE_QUERY="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$DELETE_FIXTURE_NAME")"
 DELETE_BASE_APP_VERSION="null"
@@ -1047,7 +1143,7 @@ for _ in $(seq 1 90); do
 done
 [[ "$DELETE_BASE_APP_VERSION" != null && "$DELETE_BASE_PEER_VERSION" != null && \
 	"$DELETE_BASE_APP_VERSION" == "$DELETE_BASE_PEER_VERSION" ]] || \
-	fail "Both peers did not index the same Delete fixture baseline version."
+	fail "Both peers did not index the same keep-original fixture baseline version."
 
 set_device_paused "$APP_REST" "$APP_API_KEY" "$PEER_ID" true
 set_device_paused "$PEER_REST" "$PEER_API_KEY" "$APP_ID" true
@@ -1070,7 +1166,7 @@ for _ in $(seq 1 90); do
 	sleep 1
 done
 [[ "$DELETE_APP_VERSION" != "$DELETE_BASE_APP_VERSION" && "$DELETE_PEER_VERSION" != "$DELETE_BASE_PEER_VERSION" ]] || \
-	fail "Both peers did not index the independent Delete fixture edits while disconnected."
+	fail "Both peers did not index the independent keep-original fixture edits while disconnected."
 set_device_paused "$APP_REST" "$APP_API_KEY" "$PEER_ID" false
 set_device_paused "$PEER_REST" "$PEER_API_KEY" "$APP_ID" false
 wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" false
@@ -1078,7 +1174,7 @@ wait_for_device_connection_state "$PEER_REST" "$PEER_API_KEY" "$APP_ID" false
 
 DELETE_CONFLICT_PATH=""
 for _ in $(seq 1 90); do
-	DELETE_CONFLICT_PATH="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
+	DELETE_CONFLICT_PATH="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
 	if [[ -n "$DELETE_CONFLICT_PATH" && -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" && -f "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" ]] && \
 		cmp -s "$APP_FOLDER/$DELETE_FIXTURE_NAME" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME"; then
 		break
@@ -1087,13 +1183,13 @@ for _ in $(seq 1 90); do
 	api_request "$PEER_REST" "$PEER_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null 2>&1 || true
 	sleep 2
 done
-[[ -n "$DELETE_CONFLICT_PATH" ]] || fail "The real-core Delete fixture did not produce a conflict copy on the simulator."
+[[ -n "$DELETE_CONFLICT_PATH" ]] || fail "The real-core keep-original fixture did not produce a conflict copy on the simulator."
 DELETE_CONFLICT_FILENAME="$(basename "$DELETE_CONFLICT_PATH")"
-wait_for_file "$DESKTOP_FOLDER/$DELETE_CONFLICT_FILENAME" "Delete-action conflict copy on the Docker peer"
+wait_for_file "$DESKTOP_FOLDER/$DELETE_CONFLICT_FILENAME" "keep-original conflict copy on the Docker peer"
 cmp "$APP_FOLDER/$DELETE_FIXTURE_NAME" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME"
-DELETE_ORIGINAL_SNAPSHOT="$E2E_DIR/Delete-action-original-before-delete.bin"
+DELETE_ORIGINAL_SNAPSHOT="$E2E_DIR/keep-original-original-before-delete.bin"
 cp "$APP_FOLDER/$DELETE_FIXTURE_NAME" "$DELETE_ORIGINAL_SNAPSHOT"
-cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The Delete fixture original differs between peers before resolution."
+cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The keep-original fixture original differs between peers before resolution."
 set_folder_paused "$PEER_REST" "$PEER_API_KEY" true
 
 UNNAMED_FOLDER_PATH="$APP_DATA/Documents/Vaults/Unnamed E2E Folder"
@@ -1219,6 +1315,34 @@ name_peers_pass() {
 ) &
 NAME_PEERS_PID=$!
 
+APP_SHORT_ID="${APP_ID//-/}"
+APP_SHORT_ID="${APP_SHORT_ID:0:7}"
+PEER_SHORT_ID="${PEER_ID//-/}"
+PEER_SHORT_ID="${PEER_SHORT_ID:0:7}"
+CHOICE_TS="$(date -u +%Y%m%d-%H%M%S)"
+printf 'Mine fixture original bytes
+' > "$APP_FOLDER/Choice mine fixture.md"
+printf 'Mine fixture conflict bytes
+' > "$APP_FOLDER/Choice mine fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md"
+printf 'Theirs fixture original bytes
+' > "$APP_FOLDER/Choice theirs fixture.md"
+printf 'Theirs fixture conflict bytes
+' > "$APP_FOLDER/Choice theirs fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md"
+printf 'Reverse mine fixture original bytes
+' > "$APP_FOLDER/Reverse mine fixture.md"
+printf 'Reverse mine fixture conflict bytes
+' > "$APP_FOLDER/Reverse mine fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md"
+printf 'Both fixture original bytes
+' > "$APP_FOLDER/Choice both fixture.md"
+printf 'Both fixture conflict bytes
+' > "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md"
+cp "$APP_FOLDER/Choice mine fixture.md" "$E2E_DIR/choice-mine-original-before.bin"
+cp "$APP_FOLDER/Choice theirs fixture.md" "$E2E_DIR/choice-theirs-original-before.bin"
+cp "$APP_FOLDER/Reverse mine fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" "$E2E_DIR/reverse-mine-conflict-before.bin"
+cp "$APP_FOLDER/Choice both fixture.md" "$E2E_DIR/choice-both-original-before.bin"
+cp "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" "$E2E_DIR/choice-both-conflict-before.bin"
+api_request "$APP_REST" "$APP_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null 2>&1 || true
+
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
 APP_INSTALLED=1
 TEST_RUNNER_ROOSYNC_E2E_UNNAMED_PEER_ID="$UNNAMED_PEER_ID" \
@@ -1229,19 +1353,51 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
 	-maximum-concurrent-test-simulator-destinations 1 \
 	CODE_SIGNING_ALLOWED=NO test-without-building \
-	-only-testing:RooSyncUITests/RooSyncUITests/testConflictCopyCanBeDeleted \
+	-only-testing:RooSyncUITests/RooSyncUITests/testConflictKeepOriginalRemovesCopy \
+	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepMineVerifiesOriginalVersion \
+	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepTheirsUsesAtomicReplacement \
+	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndReverseKeepMineUsesAtomicReplacement \
+	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepBothPreservesBothVersions \
 	-only-testing:RooSyncUITests/RooSyncUITests/testPendingShareShowsSharingDeviceName \
 	-only-testing:RooSyncUITests/RooSyncUITests/testUnlabeledPendingShareShowsFolderIDAndAcceptsAsNamedFolder \
 	-only-testing:RooSyncUITests/RooSyncUITests/testUnnamedPendingDeviceShowsIDPrefixAndLearnsItsNameAfterAccept \
 	-only-testing:RooSyncUITests/RooSyncUITests/testUnlabeledFolderShowsItsIDAndUnnamedDeviceToggle \
 	-only-testing:RooSyncUITests/RooSyncUITests/testUnnamedPairedDeviceShowsIDPrefix \
 	-only-testing:RooSyncUITests/RooSyncUITests/testAddingUnnamedDeviceShowsIDPrefixUntilItAnnouncesItsName \
-	-resultBundlePath "$E2E_DIR/DeleteConflict-E2E.xcresult" >"$E2E_DIR/delete-conflict-test.log" 2>&1 || {
+	-resultBundlePath "$E2E_DIR/KeepOriginalConflict-E2E.xcresult" >"$E2E_DIR/keep-original-conflict-test.log" 2>&1 || {
 	kill "$NAME_PEERS_PID" >/dev/null 2>&1 || true
-	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/delete-conflict-test.log" | tail -80 >&2 || true
-	fail "Real-core Delete conflict or folder and device name UI tests failed; see $E2E_DIR/delete-conflict-test.log."
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/keep-original-conflict-test.log" | tail -80 >&2 || true
+	fail "Real-core conflict or folder and device name UI tests failed; see $E2E_DIR/keep-original-conflict-test.log."
 }
 kill "$NAME_PEERS_PID" >/dev/null 2>&1 || true
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+relaunch_app_and_rebase_vault "conflict-choice UI tests"
+cmp "$E2E_DIR/choice-mine-original-before.bin" "$APP_FOLDER/Choice mine fixture.md" || fail "Keep mine did not preserve the original bytes."
+cmp "$E2E_DIR/choice-theirs-original-before.bin" "$APP_FOLDER/Choice theirs fixture.md" || fail "Keep theirs did not preserve the original bytes."
+cmp "$E2E_DIR/reverse-mine-conflict-before.bin" "$APP_FOLDER/Reverse mine fixture.md" || fail "Reverse keep mine did not atomically install the conflict-copy bytes."
+cmp "$E2E_DIR/choice-both-original-before.bin" "$APP_FOLDER/Choice both fixture.md" || fail "Keep both changed the original bytes."
+cmp "$E2E_DIR/choice-both-conflict-before.bin" "$APP_FOLDER/Choice both fixture (conflict copy).md" || fail "Keep both did not preserve the conflict-copy bytes."
+[[ ! -e "$APP_FOLDER/Choice mine fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" ]] || fail "The resolved mine conflict copy remained."
+[[ ! -e "$APP_FOLDER/Choice theirs fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" ]] || fail "The resolved theirs conflict copy remained."
+[[ ! -e "$APP_FOLDER/Reverse mine fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" ]] || fail "The resolved reverse mine conflict copy remained."
+[[ ! -e "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" ]] || fail "The resolved both conflict copy remained."
+
+remote_choice_synced=false
+for _ in $(seq 1 90); do
+	mine_remote=false
+	theirs_remote=false
+	reverse_remote=false
+	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" cat "/vault/Choice mine fixture.md" 2>/dev/null | cmp -s - "$E2E_DIR/choice-mine-original-before.bin" && mine_remote=true
+	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" cat "/vault/Choice theirs fixture.md" 2>/dev/null | cmp -s - "$E2E_DIR/choice-theirs-original-before.bin" && theirs_remote=true
+	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" cat "/vault/Reverse mine fixture.md" 2>/dev/null | cmp -s - "$E2E_DIR/reverse-mine-conflict-before.bin" && reverse_remote=true
+	if [[ "$mine_remote" == true && "$theirs_remote" == true && "$reverse_remote" == true ]]; then
+		remote_choice_synced=true
+		break
+	fi
+	sleep 1
+done
+[[ "$remote_choice_synced" == true ]] || fail "Resolved conflict bytes did not reach the Docker peer."
+
 ACCEPTED_UNNAMED_NAME="$(cat "$E2E_DIR/accepted-unnamed-device-name.json" 2>/dev/null || true)"
 [[ "$ACCEPTED_UNNAMED_NAME" == '""' ]] || fail "Accepting the unnamed pending device saved the name ${ACCEPTED_UNNAMED_NAME:-nothing} instead of an empty name."
 python3 -c 'import sys,xml.etree.ElementTree as ET; labels={f.get("id"): f.get("label") for f in ET.parse(sys.argv[1]).getroot().findall("./folder")}; raise SystemExit(any(labels.get(i) != i for i in sys.argv[2:]))' \
@@ -1250,51 +1406,23 @@ python3 -c 'import sys,xml.etree.ElementTree as ET; labels={f.get("id"): f.get("
 	fail "Accepted folder offers without a label were not saved with their folder ID as the label."
 printf '%s\n' 'PASS: unnamed devices were saved with an empty name and unlabeled folders with their folder ID.'
 
-relaunch_app_and_rebase_vault() {
-	APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
-	APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
-	APP_API_KEY=""
-	APP_FOLDER=""
-	xcrun simctl launch "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null
-	for _ in $(seq 1 30); do
-		if [[ -f "$APP_CONFIG" ]]; then
-			APP_API_KEY="$(python3 - "$APP_CONFIG" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
-
-node = ET.parse(sys.argv[1]).getroot().find("./gui/apikey")
-print(node.text if node is not None and node.text else "")
-PY
-)"
-			if [[ -n "$APP_API_KEY" ]] && curl --noproxy '*' --max-time 2 -fsS \
-				-H "X-API-Key: $APP_API_KEY" "$APP_REST/rest/system/status" >/dev/null 2>&1; then
-				APP_FOLDER="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders | python3 -c 'import json,sys; folder_id=sys.argv[1]; folders=json.load(sys.stdin); folder=next((item for item in folders if item.get("id")==folder_id), None); print(folder.get("path", "") if folder else "")' "$APP_FOLDER_ID" || true)"
-				if [[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]]; then break; fi
-			fi
-		fi
-		sleep 1
-	done
-	[[ "$APP_FOLDER" == "$APP_DATA/Documents/Vaults/"* && -d "$APP_FOLDER" ]] || \
-		fail "The simulator did not rebase its E2E vault after the $1 app container changed."
-}
 
 APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
 EXISTING_OFFER_PATH="$APP_DATA/Documents/Vaults/Existing E2E Offer"
 UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
-relaunch_app_and_rebase_vault "Delete UI-test"
-[[ -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" ]] || fail "The Delete action removed the original file on the simulator."
-cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The simulator's original Delete fixture bytes changed during resolution."
-DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
-[[ -z "$DELETE_APP_CONFLICT" ]] || fail "A Delete fixture conflict remained on the simulator."
+[[ -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" ]] || fail "The keep-original action removed the original file on the simulator."
+cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The simulator's original keep-original fixture bytes changed during resolution."
+DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
+[[ -z "$DELETE_APP_CONFLICT" ]] || fail "A keep-original fixture conflict remained on the simulator."
 [[ -f "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" && -f "$DESKTOP_FOLDER/$DELETE_CONFLICT_FILENAME" ]] || \
-	fail "The Docker peer lost the original or conflict copy before Delete convergence."
+	fail "The Docker peer lost the original or conflict copy before keep-original convergence."
 
 set_folder_paused "$PEER_REST" "$PEER_API_KEY" false
 for _ in $(seq 1 90); do
 	api_request "$APP_REST" "$APP_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null 2>&1 || true
 	api_request "$PEER_REST" "$PEER_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null 2>&1 || true
-	DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
-	DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
+	DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
+	DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
 	if [[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] && \
 		[[ -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" && -f "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" ]] && \
 		cmp -s "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" && \
@@ -1303,11 +1431,11 @@ for _ in $(seq 1 90); do
 	fi
 	sleep 1
 done
-DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
-DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Delete action fixture.sync-conflict-*' -print -quit)"
-[[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] || fail "A Delete fixture conflict reappeared on one or both peers."
-cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the simulator."
-cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Delete did not preserve the original fixture bytes on the Docker peer."
+DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
+DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
+[[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] || fail "A keep-original fixture conflict reappeared on one or both peers."
+cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keeping the original did not preserve the original fixture bytes on the simulator."
+cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keeping the original did not preserve the original fixture bytes on the Docker peer."
 
 printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
 mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
@@ -1343,9 +1471,27 @@ grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "Th
 [[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
 rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
 relaunch_app_and_rebase_vault "conflict-filter UI-test"
-printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and Delete left them intact.'
+printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and keeping the original left them intact.'
 
 run_pending_folder_collision_test
+
+printf 'Share extension fixture bytes\n' > "$APP_DATA/Documents/Share extension fixture.txt"
+cp "$APP_DATA/Documents/Share extension fixture.txt" "$E2E_DIR/share-extension-source-before.bin"
+xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+APP_INSTALLED=1
+xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
+	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
+	-maximum-concurrent-test-simulator-destinations 1 \
+	CODE_SIGNING_ALLOWED=NO test-without-building \
+	-only-testing:RooSyncUITests/RooSyncUITests/testShareExtensionQueuesFileForVault \
+	-resultBundlePath "$E2E_DIR/ShareExtension-E2E.xcresult" >"$E2E_DIR/share-extension-test.log" 2>&1 || {
+	grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/share-extension-test.log" | tail -80 >&2 || true
+	fail "Share-extension UI test failed; see $E2E_DIR/share-extension-test.log."
+}
+APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
+APP_FOLDER="$APP_DATA/Documents/Vaults/$(basename "$APP_FOLDER")"
+cmp "$E2E_DIR/share-extension-source-before.bin" "$APP_FOLDER/Share extension fixture.txt" || fail "The share-extension destination bytes differ from the shared file."
 
 printf '%s\n' \
 	'PASS: embedded iOS Syncthing core paired with Docker Syncthing.' \
@@ -1359,8 +1505,8 @@ printf '%s\n' \
 	'PASS: pending-ID collisions fail closed while configured status and policy refresh.' \
 	'PASS: sample Obsidian vault synced in both directions.' \
 	'PASS: concurrent edits created a Syncthing conflict copy.' \
-	'PASS: app Keep copy preserved the conflict and removed its conflict suffix.' \
+	'PASS: app Keep both preserved every conflict copy without its conflict suffix.' \
 	'PASS: timestamp-only legacy conflicts kept their original extension behavior.' \
 	'PASS: extensionless Syncthing conflicts were kept without retaining the conflict suffix.' \
-	'PASS: kept copy synced to Docker and removed the conflict on both peers.' \
-	'PASS: app Delete copy removed a distinct real-core conflict while preserving the original on both peers.'
+	'PASS: kept conflict copies synced to Docker and removed the conflict names on both peers.' \
+	'PASS: keeping the original removed a distinct real-core conflict copy while preserving the original on both peers.'

@@ -60,7 +60,7 @@ framework_stale() {
 	local framework="$ROOT/Frameworks/RooSyncCore.xcframework"
 	[[ -d "$framework" ]] || return 0
 	local newest
-	newest="$(find "$ROOT/Core" "$ROOT/Scripts/build-core.sh" -type f -newer "$framework" 2>/dev/null | head -1)"
+	newest="$(find "$ROOT/Core" "$ROOT/Scripts/build-core.sh" "$ROOT/Scripts/prepare-transfers.sh" -type f -newer "$framework" 2>/dev/null | head -1)"
 	[[ -n "$newest" ]]
 }
 if framework_stale; then

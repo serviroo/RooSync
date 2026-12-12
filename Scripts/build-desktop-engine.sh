@@ -33,13 +33,7 @@ fi
 WORK="$(mktemp -d /tmp/roosync-engine-build-XXXX)"
 trap 'rm -rf -- "$WORK"' EXIT
 mkdir -p "$WORK/src"
-git -C "$SOURCE_CACHE" archive "$SYNCTHING_COMMIT" | tar -x -C "$WORK/src"
-PATCH_FILE="$ROOT/Core/syncthing-profile-transactions.patch"
-(
-	cd "$WORK/src"
-	git init -q .
-	git apply "$PATCH_FILE" || { echo "the profile-transactions patch does not apply to the pinned commit" >&2; exit 1; }
-)
+"$ROOT/Scripts/prepare-transfers.sh" "$SOURCE_CACHE" "$SYNCTHING_COMMIT" "$WORK/src" desktop
 mkdir -p "$WORK/src/lib/roospairing"
 cp "$ROOT/Core/Pairing/invite.go" "$WORK/src/lib/roospairing/invite.go"
 cp "$ROOT/Core/DesktopAPI/roosync.go" "$WORK/src/lib/api/roosync.go"

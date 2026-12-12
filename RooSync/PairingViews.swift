@@ -11,6 +11,7 @@ struct PairingConnectView: View {
     @State private var isLoadingPreflight = false
     @State private var connected = false
     let invite: PairingInvite
+    var showsFolderPicker = true
     var onConnected: (() -> Void)?
 
     var body: some View {
@@ -29,6 +30,10 @@ struct PairingConnectView: View {
     private var reviewForm: some View {
         Form {
                 Section("Device") {
+                    if let inviteName {
+                        LabeledContent("Name", value: inviteName)
+                            .accessibilityIdentifier("invite-name")
+                    }
                     LabeledContent("Fingerprint", value: invite.fingerprint)
                         .accessibilityIdentifier("invite-fingerprint")
                     Text(invite.id)
@@ -40,7 +45,7 @@ struct PairingConnectView: View {
                         .accessibilityIdentifier("invite-endpoint")
                 }
                 Section {
-                    Text("Only connect if you expected this exact invite. The other device still has to approve this one in Syncthing, and folders are shared explicitly.")
+                    Text("Only connect if you expected this exact invite. Next, approve this iPhone on \(inviteName ?? "the other device"). Folders are shared explicitly after approval.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -100,6 +105,14 @@ struct PairingConnectView: View {
             }
     }
 
+    private var inviteName: String? {
+        let canonical = SyncStore.canonicalDeviceID(invite.id)
+        if let paired = store.devices.first(where: { SyncStore.canonicalDeviceID($0.deviceID) == canonical }) {
+            return paired.displayName
+        }
+        return store.connectableNames[canonical]
+    }
+
     private func loadExistingDeviceWarning() async {
         guard !isLoadingPreflight else { return }
         isLoadingPreflight = true
@@ -140,8 +153,13 @@ struct PairingConnectView: View {
         Task {
             do {
                 try await store.connectInvite(invite)
-                connected = true
                 isConnecting = false
+                if showsFolderPicker {
+                    connected = true
+                } else {
+                    dismiss()
+                    onConnected?()
+                }
             } catch {
                 connectError = error.localizedDescription
                 isConnecting = false

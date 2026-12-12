@@ -143,6 +143,19 @@ pub fn syncthing_config_path() -> Result<String, String> {
     Ok(path)
 }
 
+
+pub fn local_device_id_from_config() -> Option<String> {
+    let path = syncthing_config_path().ok()?;
+    let cert_path = Path::new(&path).parent()?.join("cert.pem");
+    let mut data = std::io::BufReader::new(std::fs::File::open(cert_path).ok()?);
+    let der = rustls_pemfile::certs(&mut data).next()?.ok()?;
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(der.as_ref());
+    let mut sum = [0u8; 32];
+    sum.copy_from_slice(&digest);
+    Some(crate::invite::device_id_from_sha256(&sum))
+}
+
 #[derive(Debug, Clone)]
 pub struct GuiConfig {
     pub address: String,

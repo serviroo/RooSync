@@ -46,6 +46,7 @@ pub fn agent_loop() -> Result<(), String> {
                 Err(_) => crate::syncconfig::invalidate_config_cache(),
                 Ok(client) => {
                     if crate::syncconfig::rest_reachable_now(&client) {
+                        crate::transfers::report_current_network(&client, false);
                         if let Err(e) = crate::policy::apply_power_policy(&client) {
                             crate::engine::log_line(&format!("roosync agent: {}", e));
                         }
