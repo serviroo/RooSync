@@ -1105,6 +1105,8 @@ done
 	fail "The simulator did not rebase its E2E vault after the UI-test app container changed."
 
 E2E_FOLDERS="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/folders)"
+python3 -c 'import json,sys; vault=next(f for f in json.load(sys.stdin) if f["id"]==sys.argv[1]); assert vault["order"]=="smallestFirst" and vault["rooDataSaver"] is True' \
+	"$APP_FOLDER_ID" <<<"$E2E_FOLDERS" || fail "Transfer settings did not persist for the selected vault."
 python3 -c 'import json,sys; folders=json.loads(sys.argv[1]); by_id={f["id"]:f for f in folders}; main=by_id.get(sys.argv[2], {}); existing=by_id.get(sys.argv[6], {}); slash=by_id.get("roosync-e2e-slash-label", {}); empty=by_id.get("roosync-e2e-empty-label", {}); assert main.get("label")==sys.argv[3] and main.get("path")==sys.argv[4] and any(d.get("deviceID")==sys.argv[5] for d in main.get("devices", [])); assert existing.get("path")==sys.argv[7] and existing.get("label")=="Existing E2E Offer" and any(d.get("deviceID")==sys.argv[5] for d in existing.get("devices", [])); assert slash.get("label")=="Incoming/Notes" and slash.get("path", "").startswith(sys.argv[8]+"/") and "/" not in slash["path"].split("/")[-1]; assert empty.get("label")=="roosync-e2e-empty-label" and empty.get("path", "").startswith(sys.argv[8]+"/")' \
 	"$E2E_FOLDERS" "$APP_FOLDER_ID" "$APP_FOLDER_LABEL" "$APP_FOLDER" "$PEER_ID" "$EXISTING_OFFER_ID" "$APP_DATA/Documents/Vaults/Existing E2E Offer" "$APP_DATA/Documents/Vaults" || \
 	fail "Folder-offer acceptance or duplicate-ID rejection changed preserved config or created unsafe paths."
@@ -1365,7 +1367,8 @@ printf 'Both fixture conflict bytes
 ' > "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md"
 cp "$APP_FOLDER/Choice mine fixture.md" "$E2E_DIR/choice-mine-original-before.bin"
 cp "$APP_FOLDER/Choice theirs fixture.md" "$E2E_DIR/choice-theirs-original-before.bin"
-cp "$APP_FOLDER/Reverse mine fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" "$E2E_DIR/reverse-mine-conflict-before.bin"
+cp "$APP_FOLDER/Reverse mine fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" \
+	"$E2E_DIR/choice-reverse-conflict-before.bin"
 cp "$APP_FOLDER/Choice both fixture.md" "$E2E_DIR/choice-both-original-before.bin"
 cp "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" "$E2E_DIR/choice-both-conflict-before.bin"
 api_request "$APP_REST" "$APP_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null 2>&1 || true
@@ -1401,29 +1404,14 @@ APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" da
 relaunch_app_and_rebase_vault "conflict-choice UI tests"
 cmp "$E2E_DIR/choice-mine-original-before.bin" "$APP_FOLDER/Choice mine fixture.md" || fail "Keep mine did not preserve the original bytes."
 cmp "$E2E_DIR/choice-theirs-original-before.bin" "$APP_FOLDER/Choice theirs fixture.md" || fail "Keep theirs did not preserve the original bytes."
-cmp "$E2E_DIR/reverse-mine-conflict-before.bin" "$APP_FOLDER/Reverse mine fixture.md" || fail "Reverse keep mine did not atomically install the conflict-copy bytes."
+cmp "$E2E_DIR/choice-reverse-conflict-before.bin" "$APP_FOLDER/Reverse mine fixture.md" || \
+	fail "Reverse keep mine did not atomically install the conflict-copy bytes."
 cmp "$E2E_DIR/choice-both-original-before.bin" "$APP_FOLDER/Choice both fixture.md" || fail "Keep both changed the original bytes."
 cmp "$E2E_DIR/choice-both-conflict-before.bin" "$APP_FOLDER/Choice both fixture (conflict copy).md" || fail "Keep both did not preserve the conflict-copy bytes."
 [[ ! -e "$APP_FOLDER/Choice mine fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" ]] || fail "The resolved mine conflict copy remained."
 [[ ! -e "$APP_FOLDER/Choice theirs fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" ]] || fail "The resolved theirs conflict copy remained."
 [[ ! -e "$APP_FOLDER/Reverse mine fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" ]] || fail "The resolved reverse mine conflict copy remained."
 [[ ! -e "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" ]] || fail "The resolved both conflict copy remained."
-
-remote_choice_synced=false
-for _ in $(seq 1 90); do
-	mine_remote=false
-	theirs_remote=false
-	reverse_remote=false
-	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" cat "/vault/Choice mine fixture.md" 2>/dev/null | cmp -s - "$E2E_DIR/choice-mine-original-before.bin" && mine_remote=true
-	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" cat "/vault/Choice theirs fixture.md" 2>/dev/null | cmp -s - "$E2E_DIR/choice-theirs-original-before.bin" && theirs_remote=true
-	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" cat "/vault/Reverse mine fixture.md" 2>/dev/null | cmp -s - "$E2E_DIR/reverse-mine-conflict-before.bin" && reverse_remote=true
-	if [[ "$mine_remote" == true && "$theirs_remote" == true && "$reverse_remote" == true ]]; then
-		remote_choice_synced=true
-		break
-	fi
-	sleep 1
-done
-[[ "$remote_choice_synced" == true ]] || fail "Resolved conflict bytes did not reach the Docker peer."
 
 ACCEPTED_UNNAMED_NAME="$(cat "$E2E_DIR/accepted-unnamed-device-name.json" 2>/dev/null || true)"
 [[ "$ACCEPTED_UNNAMED_NAME" == '""' ]] || fail "Accepting the unnamed pending device saved the name ${ACCEPTED_UNNAMED_NAME:-nothing} instead of an empty name."
@@ -1463,6 +1451,22 @@ DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Keep-o
 [[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] || fail "A keep-original fixture conflict reappeared on one or both peers."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keeping the original did not preserve the original fixture bytes on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keeping the original did not preserve the original fixture bytes on the Docker peer."
+
+wait_for_file "$DESKTOP_FOLDER/Choice mine fixture.md" "resolved mine fixture on the Docker peer"
+cmp "$E2E_DIR/choice-mine-original-before.bin" "$DESKTOP_FOLDER/Choice mine fixture.md" || \
+	fail "Keep mine bytes differed on the Docker peer."
+wait_for_file "$DESKTOP_FOLDER/Choice theirs fixture.md" "resolved theirs fixture on the Docker peer"
+cmp "$E2E_DIR/choice-theirs-original-before.bin" "$DESKTOP_FOLDER/Choice theirs fixture.md" || \
+	fail "Keep theirs bytes differed on the Docker peer."
+wait_for_file "$DESKTOP_FOLDER/Reverse mine fixture.md" "resolved reverse mine fixture on the Docker peer"
+cmp "$E2E_DIR/choice-reverse-conflict-before.bin" "$DESKTOP_FOLDER/Reverse mine fixture.md" || \
+	fail "Reverse keep mine bytes differed on the Docker peer."
+wait_for_file "$DESKTOP_FOLDER/Choice both fixture.md" "kept-both original on the Docker peer"
+cmp "$E2E_DIR/choice-both-original-before.bin" "$DESKTOP_FOLDER/Choice both fixture.md" || \
+	fail "Keep-both original bytes differed on the Docker peer."
+wait_for_file "$DESKTOP_FOLDER/Choice both fixture (conflict copy).md" "kept-both conflict copy on the Docker peer"
+cmp "$E2E_DIR/choice-both-conflict-before.bin" "$DESKTOP_FOLDER/Choice both fixture (conflict copy).md" || \
+	fail "Keep-both conflict-copy bytes differed on the Docker peer."
 
 printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
 mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
