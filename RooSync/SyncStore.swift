@@ -615,7 +615,7 @@ final class SyncStore {
     func addFolder(id: String, name: String) async throws {
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
-        try await addDocumentsFolder(id: id, name: name, sharedWith: [])
+        try await addDocumentsFolder(id: id, name: name)
     }
 
     func addFolder(id: String, name: String, externalURL: URL) async throws {
@@ -667,7 +667,7 @@ final class SyncStore {
             }.value
             bookmarks[folderID] = bookmark
             UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
-            try await api.addFolder(id: folderID, name: label, path: url.path, sharedWith: [])
+            try await api.addFolder(id: folderID, name: label, path: url.path)
             activeScopes[folderID] = url
             foldersNeedingReauthorization.remove(folderID)
             await refresh()
@@ -933,7 +933,7 @@ final class SyncStore {
         }
     }
 
-    func accept(_ folder: PendingFolder) async {
+    func accept(_ folder: PendingFolder, expectedPath: String?) async {
         await Self.sharedFolderGate.acquire()
         var gateHeld = true
         func releaseGate() {
@@ -950,6 +950,7 @@ final class SyncStore {
             let configuredFolders = try await loadConfiguredFolders()
             try await requirePendingOffer(folder)
             if let existing = configuredFolders.first(where: { folderIDsMatchExactly($0.id, folder.id) }) {
+                guard let expectedPath, existing.path.utf8.elementsEqual(expectedPath.utf8) else { throw SyncStoreError.offerChanged }
                 let folderID = existing.id
                 let livePath = existing.path
                 let offeringDevice = folder.deviceID
@@ -964,8 +965,12 @@ final class SyncStore {
             } else if configuredFolders.contains(where: { $0.id == folder.id }) {
                 throw SyncStoreError.canonicalFolderIDCollision
             } else {
-                try await addFolder(id: folder.id, name: folder.name, sharedWith: [folder.deviceID])
+                guard expectedPath == nil else { throw SyncStoreError.offerChanged }
+                let vaults = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Vaults", isDirectory: true)
+                try await api.acceptNewOffer(folder, base: vaults.path)
                 releaseGate()
+                await refresh()
             }
         } catch {
             releaseGate()
@@ -2039,24 +2044,10 @@ final class SyncStore {
         return rebasedPath
     }
 
-    private func addFolder(id: String, name: String, sharedWith: [String]) async throws {
-        try await addDocumentsFolder(id: id, name: name, sharedWith: sharedWith, incomingLabel: true)
-    }
-
-    private func addDocumentsFolder(id: String, name: String, sharedWith: [String], incomingLabel: Bool = false) async throws {
+    private func addDocumentsFolder(id: String, name: String) async throws {
         let folderID = try normalizedFolderID(id)
-        let label: String
-        var component: String
-        if incomingLabel {
-            let remoteLabel = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            label = remoteLabel.isEmpty ? folderID : remoteLabel
-            component = safeFolderComponent(label, fallbackID: folderID)
-        } else {
-            label = try normalizedFolderName(name)
-            component = label
-        }
+        let label = try normalizedFolderName(name)
         try await ensureFolderIDAvailable(folderID)
-        let initialComponent = component
         let path = try await Task.detached { () throws -> URL in
             let fileManager = FileManager.default
             let vaults = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -2066,7 +2057,7 @@ final class SyncStore {
                 .filter { CharacterSet.alphanumerics.contains($0) }
                 .map { String($0) }
                 .joined()
-            var mutableComponent = initialComponent
+            var mutableComponent = label
             var path = vaults.appendingPathComponent(mutableComponent, isDirectory: true)
             if fileManager.fileExists(atPath: path.path) {
                 mutableComponent += " (\(idSuffix.prefix(8).isEmpty ? "folder" : String(idSuffix.prefix(8))))"
@@ -2086,28 +2077,12 @@ final class SyncStore {
             return path
         }.value
         do {
-            try await api.addFolder(id: folderID, name: label, path: path.path, sharedWith: sharedWith)
+            try await api.addFolder(id: folderID, name: label, path: path.path)
             await refresh()
         } catch {
             _ = Darwin.rmdir(path.path)
             throw error
         }
-    }
-
-    private func safeFolderComponent(_ label: String, fallbackID: String) -> String {
-        let sanitized = String(label.unicodeScalars.map { scalar in
-            scalar == "/" || scalar == "\\" || CharacterSet.controlCharacters.contains(scalar)
-                ? "-"
-                : String(scalar)
-        }.joined())
-        let component = sanitized.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if !component.isEmpty && component != "." && component != ".." {
-            return component
-        }
-        let safeID = String(fallbackID.map { character in
-            character.isLetter || character.isNumber || character == "-" || character == "_" ? character : "-"
-        }).trimmingCharacters(in: CharacterSet(charactersIn: ".- "))
-        return safeID.isEmpty ? "syncthing-folder" : safeID
     }
 
     private func ensureFolderIDAvailable(_ folderID: String) async throws {

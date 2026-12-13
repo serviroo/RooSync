@@ -370,7 +370,7 @@ enum Command {
     ActivityEvents(Vec<ActivityItem>),
     AcceptDevice { id: String, name: String },
     DismissDevice(String),
-    AcceptFolder { id: String, label: String, offered_by: String },
+    AcceptFolder { id: String, label: String, offered_by: String, expected_path: Option<String> },
     DismissFolder { id: String, device: String },
     ScanResults(HashMap<String, Vec<roosync::status::ConflictFile>>),
 }
@@ -1608,7 +1608,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
-            Command::AcceptFolder { id, label, offered_by } => {
+            Command::AcceptFolder { id, label, offered_by, expected_path } => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
                     let snapshot = roosync::pair::fetch_snapshot(&client).map_err(|e| e.to_string())?;
@@ -1622,79 +1622,18 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                         .find(|device| device.device_id == offered_by && device.device_id != *my_id)
                         .ok_or("The offering device is not paired.")?
                         .untrusted;
-                    if let Some(folder) = snapshot.folders.iter().find(|f| f.id == id) {
+                    if let Some(path) = expected_path {
                         let body = serde_json::json!({
                             "deviceID": canonical,
-                            "folderID": folder.id,
-                            "expectedPath": folder.path,
+                            "folderID": id,
+                            "expectedPath": path,
                             "expectedUntrusted": untrusted,
                         });
                         client.do_request("POST", "/rest/roosync/v1/share", Some(body.to_string().as_bytes()))?;
                         return Ok(());
                     }
-                    if untrusted { return Err("Choose an encrypted folder for this untrusted device.".into()); }
-                    let options = client.do_request("GET", "/rest/config/options", None)?;
-                    let options: serde_json::Value = serde_json::from_slice(&options)
-                        .map_err(|_| "Could not read the default folder location.")?;
-                    let base = match options.get("defaultFolderPath").and_then(|path| path.as_str()) {
-                        Some(path) if !path.trim().is_empty() => std::path::PathBuf::from(path),
-                        _ => dirs::home_dir().ok_or("No home directory is available for the shared folder.")?,
-                    };
-                    if !base.is_absolute() {
-                        return Err("The default folder location must be an absolute path.".into());
-                    }
-                    let trimmed_label = label.trim();
-                    let folder_label = if trimmed_label.is_empty() { id.clone() } else { trimmed_label.to_string() };
-                    let mut dirname: String = folder_label
-                        .chars()
-                        .map(|c| {
-                            if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control() {
-                                '-'
-                            } else {
-                                c
-                            }
-                        })
-                        .collect();
-                    dirname = dirname.trim_matches('.').to_string();
-                    if dirname.is_empty() || dirname == "." || dirname == ".." {
-                        dirname = id
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-                            .collect::<String>()
-                            .trim_matches(|c| c == '.' || c == '-' || c == ' ')
-                            .to_string();
-                    }
-                    if dirname.is_empty() {
-                        dirname = "syncthing-folder".to_string();
-                    }
-                    let mut suffix = 1u32;
-                    let path = loop {
-                        let name = if suffix == 1 { dirname.clone() } else { format!("{} ({})", dirname, suffix) };
-                        let path = base.join(&name);
-                        if path.parent() != Some(base.as_path()) || path.file_name() != Some(std::ffi::OsStr::new(&name)) {
-                            return Err("Choose a folder name without path separators.".into());
-                        }
-                        let path = path.to_str().ok_or("The shared folder path is not valid UTF-8.")?;
-                        match std::fs::create_dir(path) {
-                            Ok(()) => break path.to_owned(),
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                                suffix = suffix.checked_add(1).ok_or("No available folder name.")?;
-                            }
-                            Err(e) => return Err(format!("Could not create the shared folder: {}", e)),
-                        }
-                    };
-                    let devices = [serde_json::json!({ "deviceID": my_id }), serde_json::json!({ "deviceID": canonical })];
-                    let body = serde_json::json!({
-                        "id": id,
-                        "label": folder_label,
-                        "path": path,
-                        "type": "sendreceive",
-                        "devices": devices,
-                        "rescanIntervalS": 3600,
-                        "fsWatcherEnabled": true,
-                        "fsWatcherDelayS": 10,
-                    });
-                    client.do_request("POST", "/rest/config/folders", Some(body.to_string().as_bytes()))?;
+                    let body = serde_json::json!({"folderID": id, "deviceID": canonical, "label": label});
+                    client.do_request("POST", "/rest/roosync/v1/accept-new", Some(body.to_string().as_bytes()))?;
                     Ok(())
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
@@ -2478,7 +2417,8 @@ impl RoosyncApp {
                             let accept = primary_button(ui, "Accept");
                             access_label(ui.ctx(), accept.id, &format!("Accept folder {}", fid));
                             if accept.clicked() {
-                                actions.push(Command::AcceptFolder { id: fid.clone(), label: label.clone(), offered_by: device.clone() });
+                                let expected_path = self.state.folders.iter().find(|f| f.id == *fid).map(|f| f.path.clone());
+                                actions.push(Command::AcceptFolder { id: fid.clone(), label: label.clone(), offered_by: device.clone(), expected_path });
                             }
                             let dismiss = secondary_button(ui, "Dismiss");
                             access_label(ui.ctx(), dismiss.id, &format!("Dismiss folder {}", fid));

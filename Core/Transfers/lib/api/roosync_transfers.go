@@ -57,6 +57,7 @@ func (s *service) registerRooSyncTransfers(restMux *httprouter.Router) {
 	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/transfers", s.getRooSyncTransfers)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/network", s.postRooSyncNetwork)
 	restMux.HandlerFunc(http.MethodPatch, "/rest/roosync/v1/folder", s.patchRooSyncFolder)
+	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/accept-new", s.postRooNewOffer)
 }
 
 func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {

@@ -1565,8 +1565,19 @@ ensure_team_share_fixture
 start_ui_stack
 launch_window
 DRV click "Devices" || fail "could not open the devices tab for pending offers"
-mkdir -p "$HOME/Shared notes" "$WORK/safe-peer"
-printf 'private\n' > "$HOME/Shared notes/private.md"
+OFFER_BASE="$HOME"
+ORIGINAL_DEFAULT_PATH="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/defaults/folder | jq -r '.path // empty')" \
+	|| fail "could not read the default folder settings"
+json_patch "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/defaults/folder \
+	"$(jq -nc --arg path "$OFFER_BASE" '{path:$path}')" \
+	>/dev/null || fail "could not bind the pending-offer base"
+mkdir -p "$OFFER_BASE/Shared notes" "$WORK/safe-peer"
+printf 'private\n' > "$OFFER_BASE/Shared notes/private.md"
+json_post "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders \
+	"$(jq -nc --arg path "$OFFER_BASE/Shared notes (2)" \
+		'{id:"reserved",label:"Reserved",path:$path,paused:true,devices:[]}')" \
+	>/dev/null || fail "could not reserve the paused share"
+[ ! -e "$OFFER_BASE/Shared notes (2)" ] || fail "reserved directory wasn't missing"
 printf 'only shared bytes\n' > "$WORK/safe-peer/note.md"
 json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders \
 	"$(jq -nc --arg path "$WORK/safe-peer" --arg dev "$ALPHA_ID" \
@@ -1575,16 +1586,17 @@ json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders \
 DRV wait_text "Accept folder safe-offer" 30 || { DRV dump; fail "safe offer accept action missing"; }
 DRV click "Accept folder safe-offer" || fail "could not accept the safe offer"
 wait_json "distinct local directory" "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders \
-	'any(.[]; .id == "safe-offer" and (.path | endswith("/Shared notes (2)")))' \
+	'any(.[]; .id == "safe-offer" and (.path | endswith("/Shared notes (3)")))' \
 	|| fail "safe offer did not choose a distinct local directory"
 for _ in $(seq 1 30); do
-	cmp -s "$WORK/safe-peer/note.md" "$HOME/Shared notes (2)/note.md" && break
+	cmp -s "$WORK/safe-peer/note.md" "$OFFER_BASE/Shared notes (3)/note.md" && break
 	sleep 1
 done
-cmp -s "$WORK/safe-peer/note.md" "$HOME/Shared notes (2)/note.md" || fail "offer bytes did not arrive separately"
+cmp -s "$WORK/safe-peer/note.md" "$OFFER_BASE/Shared notes (3)/note.md" || fail "offer bytes did not arrive separately"
 [ ! -e "$WORK/safe-peer/private.md" ] || fail "unrelated private file reached the sender"
-[ "$(cat "$HOME/Shared notes/private.md")" = "private" ] || fail "preexisting directory bytes changed"
-json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e --arg path "$HOME/Shared notes" 'all(.[]; .path != $path)' >/dev/null || fail "preexisting directory was shared"
+[ ! -e "$OFFER_BASE/Shared notes (2)" ] || fail "accept recreated a paused share"
+[ "$(cat "$OFFER_BASE/Shared notes/private.md")" = "private" ] || fail "preexisting directory bytes changed"
+json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e --arg path "$OFFER_BASE/Shared notes" 'all(.[]; .path != $path)' >/dev/null || fail "preexisting directory was shared"
 for offer in $'caf\xc3\xa9-guard' $'cafe\xcc\x81-guard'; do
 	mkdir -p "$WORK/$offer"
 	json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders \
@@ -1604,6 +1616,9 @@ for offer in $'caf\xc3\xa9-guard' $'cafe\xcc\x81-guard'; do
 		"(.pendingFolders // {}) | has($offer_json) | not" 30 \
 		|| fail "normalized-collision offer remained pending"
 done
+json_patch "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/defaults/folder \
+	"$(jq -nc --arg path "$ORIGINAL_DEFAULT_PATH" '{path:$path}')" \
+	>/dev/null || fail "could not restore the default folder settings"
 kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
 green "pending offer isolation"
@@ -2085,7 +2100,7 @@ fi
 echo "testing binary: $BIN_OUT ($(stat -c %y "$BIN_OUT" | cut -d. -f1))"
 cp "$BIN_OUT" "$OUTER_TMP/roosync"
 ENGINE_CACHE="$ROOT_OUTER/.build/desktop-engine-cache"
-ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-close-on-network-change.patch" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Core/syncthing-transfers.patch" "$ROOT_OUTER/Core/Transfers/lib/api/roosync_transfers.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync_pressure.go" "$ROOT_OUTER/Core/Transfers/lib/connections/roosync.go" "$ROOT_OUTER/Scripts/prepare-transfers.sh" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
+ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-close-on-network-change.patch" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Core/syncthing-transfers.patch" "$ROOT_OUTER/Core/Transfers/lib/api/roosync_transfers.go" "$ROOT_OUTER/Core/Transfers/lib/api/roosync_offers.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync_pressure.go" "$ROOT_OUTER/Core/Transfers/lib/connections/roosync.go" "$ROOT_OUTER/Scripts/prepare-transfers.sh" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
 mkdir -p "$ENGINE_CACHE"
 if [ ! -x "$ENGINE_CACHE/syncthing" ] || [ "$(cat "$ENGINE_CACHE/inputs.sha" 2>/dev/null)" != "$ENGINE_INPUTS" ]; then
 	FRESH="$ENGINE_CACHE/.build-$RANDOM-$RANDOM"

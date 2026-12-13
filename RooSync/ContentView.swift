@@ -259,6 +259,7 @@ private struct FolderListView: View {
                             }
                         }
                         ForEach(store.pendingFolders, id: \.rowID) { folder in
+                            let expectedPath = store.folders.first { $0.id.utf8.elementsEqual(folder.id.utf8) }?.path
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(folder.displayName)
@@ -266,7 +267,9 @@ private struct FolderListView: View {
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button("Accept") { Task { await store.accept(folder) } }
+                                Button("Accept") {
+                                    Task { await store.accept(folder, expectedPath: expectedPath) }
+                                }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
                                     .accessibilityIdentifier("accept-folder-\(folder.id)-\(folder.deviceID)")

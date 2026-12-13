@@ -458,13 +458,21 @@ final class SyncthingAPI: Sendable {
         try await send(try deviceConfigPath(deviceID), method: "PATCH", json: ["allowedNetworks": networks])
     }
 
-    func addFolder(id: String, name: String, path: String, sharedWith: [String] = []) async throws {
+    func addFolder(id: String, name: String, path: String) async throws {
         var value = try await json("/rest/config/defaults/folder") as? [String: Any] ?? [:]
         value["id"] = id
         value["label"] = name
         value["path"] = path
-        value["devices"] = sharedWith.map { ["deviceID": $0] }
+        value["devices"] = [[String: String]]()
         try await send("/rest/config/folders", method: "POST", json: value)
+    }
+
+    func acceptNewOffer(_ folder: PendingFolder, base: String) async throws {
+        try await send(
+            "/rest/roosync/v1/accept-new",
+            method: "POST",
+            json: ["folderID": folder.id, "deviceID": folder.deviceID, "label": folder.name, "base": base]
+        )
     }
 
     func folderDefaultType() async throws -> String {
