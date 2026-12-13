@@ -5,12 +5,14 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/syncthing/syncthing/lib/protocol"
 )
 
 func TestRooPressureCompletionOrders(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for failed := 0; failed < 4; failed++ {
-			for freshAt := 1; freshAt <= 4; freshAt++ {
+		for failed := 0; failed < 8; failed++ {
+			for freshAt := 5; freshAt <= 8; freshAt++ {
 				gate := newRooAdaptivePressure()
 				take := func() time.Time {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
@@ -20,20 +22,22 @@ func TestRooPressureCompletionOrders(t *testing.T) {
 					}
 					return time.Now()
 				}
-				for range 3 {
-					gate.observe(take(), nil)
-					gate.give()
+				started := make([]time.Time, defaultPullerPendingKiB*1024/protocol.MinBlockSize)
+				for i := range started {
+					started[i] = take()
 				}
-				started := [4]time.Time{take(), take(), take(), take()}
 				for _, start := range started {
 					<-time.After(time.Second)
 					gate.observe(start, nil)
 					gate.give()
 				}
-				if gate.capacity != 8 {
+				if gate.capacity != len(started) {
 					t.Fatalf("responses arriving every second reduced the pipeline to %d", gate.capacity)
 				}
-				pending := [4]time.Time{take(), take(), take(), take()}
+				var pending [8]time.Time
+				for i := range pending {
+					pending[i] = take()
+				}
 				<-time.After(3 * time.Second)
 				finish := func(index int) {
 					var err error
@@ -47,8 +51,11 @@ func TestRooPressureCompletionOrders(t *testing.T) {
 				if gate.capacity != 4 {
 					t.Fatalf("no backoff after stall: %d", gate.capacity)
 				}
+				for i := 1; i < 5; i++ {
+					finish(i)
+				}
 				fresh := take()
-				for i := 1; i <= len(pending); i++ {
+				for i := 5; i <= len(pending); i++ {
 					if i == freshAt {
 						gate.observe(fresh, nil)
 						gate.give()

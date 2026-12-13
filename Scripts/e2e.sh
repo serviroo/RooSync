@@ -173,6 +173,7 @@ capture_failure_diagnostics() {
 	print_xcresult_failure_diagnostics "$E2E_DIR/ShareExtension-E2E.xcresult" share-extension
 	print_xcresult_failure_diagnostics "$E2E_DIR/RooSync-E2E.xcresult" ui
 	print_xcresult_failure_diagnostics "$E2E_DIR/KeepOriginalConflict-E2E.xcresult" keep-original-conflict
+	print_xcresult_failure_diagnostics "$E2E_DIR/FilterConflicts-E2E.xcresult" filter-conflicts
 	print_xcresult_failure_diagnostics "$E2E_DIR/PendingFolderIDCollision-E2E.xcresult" pending-collision
 	print_xcresult_failure_diagnostics "$E2E_DIR/FocusedSelfAddAndOffer-E2E.xcresult" focused-ui
 	print_xcresult_failure_diagnostics "$E2E_DIR/FocusedDuoLayout-E2E.xcresult" duo-focused-ui
@@ -1468,6 +1469,8 @@ wait_for_file "$DESKTOP_FOLDER/Choice both fixture (conflict copy).md" "kept-bot
 cmp "$E2E_DIR/choice-both-conflict-before.bin" "$DESKTOP_FOLDER/Choice both fixture (conflict copy).md" || \
 	fail "Keep-both conflict-copy bytes differed on the Docker peer."
 
+printf 'Filter fixture original\n' > "$E2E_DIR/filter-original-before.bin"
+cp "$E2E_DIR/filter-original-before.bin" "$APP_FOLDER/Filter note.md"
 printf 'Filter fixture conflict\n' > "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md"
 mkdir -p "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG"
 printf 'inner content\n' > "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md"
@@ -1500,8 +1503,13 @@ filter_fixture_snapshot "after the UI test"
 grep -Fxq 'inner content' "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG/inner.md" || fail "A file inside the conflict-named directory was lost during conflict resolution."
 grep -Fxq 'garbage content' "$APP_FOLDER/x.sync-conflict-garbage.md" || fail "The unparseable conflict-named file was touched during conflict resolution."
 [[ ! -e "$APP_FOLDER/Filter note.sync-conflict-20260101-120000-ABCDEFG.md" ]] || fail "The parseable filter conflict was not deleted through the UI."
+cmp "$E2E_DIR/filter-original-before.bin" "$APP_FOLDER/Filter note.md" || \
+	fail "Keeping the original changed the filter note on the simulator."
 rm -rf -- "$APP_FOLDER/notes.sync-conflict-20260101-120000-ABCDEFG" "$APP_FOLDER/x.sync-conflict-garbage.md"
 relaunch_app_and_rebase_vault "conflict-filter UI-test"
+wait_for_file "$DESKTOP_FOLDER/Filter note.md" "the original filter note on Docker"
+cmp "$E2E_DIR/filter-original-before.bin" "$DESKTOP_FOLDER/Filter note.md" || \
+	fail "Keeping the original changed the filter note on Docker."
 printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names and keeping the original left them intact.'
 
 printf 'Share extension fixture bytes\n' > "$APP_DATA/Documents/Share extension fixture.txt"

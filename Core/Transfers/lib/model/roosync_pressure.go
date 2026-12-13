@@ -4,11 +4,13 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/syncthing/syncthing/lib/protocol"
 )
 
 const (
 	rooAdaptiveMinCapacity = 1
-	rooAdaptiveMaxCapacity = 32
+	rooAdaptiveMaxCapacity = defaultPullerPendingKiB * 1024 / protocol.MinBlockSize
 	rooAdaptiveStall       = 2 * time.Second
 )
 
@@ -20,7 +22,7 @@ type rooAdaptivePressure struct {
 }
 
 func newRooAdaptivePressure() *rooAdaptivePressure {
-	return &rooAdaptivePressure{ready: make(chan struct{}, 1), capacity: rooAdaptiveMinCapacity}
+	return &rooAdaptivePressure{ready: make(chan struct{}, 1), capacity: rooAdaptiveMaxCapacity}
 }
 
 func (a *rooAdaptivePressure) take(ctx context.Context) error {
@@ -69,7 +71,7 @@ func (a *rooAdaptivePressure) observe(started time.Time, err error) {
 	}
 	if err != nil || stalled {
 		a.lastDecrease = now
-		a.capacity = max(rooAdaptiveMinCapacity, a.capacity/2)
+		a.capacity = max(rooAdaptiveMinCapacity, min(a.capacity, a.inFlight)/2)
 		return
 	}
 	a.capacity = min(rooAdaptiveMaxCapacity, a.capacity+1)

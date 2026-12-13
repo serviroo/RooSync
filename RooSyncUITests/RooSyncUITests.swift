@@ -1095,7 +1095,7 @@ final class RooSyncUITests: XCTestCase {
     func testShareExtensionQueuesFileForVault() {
         let app = appWithTestGUIAddress()
         app.launch()
-        XCTAssertTrue(app.collectionViews.firstMatch.waitForExistence(timeout: 30))
+        _ = visibleFolderRow("roosync-e2e-vault", in: app)
         app.terminate()
 
         let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
@@ -1107,22 +1107,42 @@ final class RooSyncUITests: XCTestCase {
         let share = files.buttons["Share"]
         XCTAssertTrue(share.waitForExistence(timeout: 10))
         share.tap()
-        let rooSyncAction = files.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Add to RooSync")).firstMatch
-        XCTAssertTrue(rooSyncAction.waitForExistence(timeout: 20))
+        let activities = files.collectionViews["activityCollectionView"]
+        let rooSyncAction = activities.cells.matching(NSPredicate(
+            format: "identifier == %@ AND label IN %@", "shareCell", ["RooSync", "Add to RooSync"]
+        )).firstMatch
+        guard rooSyncAction.waitForExistence(timeout: 20), rooSyncAction.isHittable else {
+            return XCTFail("Files did not offer RooSync as a share destination.")
+        }
         rooSyncAction.tap()
 
         let extensionApp = XCUIApplication(bundleIdentifier: "com.rooindustries.roosync.share")
-        _ = extensionApp.wait(for: .runningForeground, timeout: 15)
-        let destination = extensionApp.buttons["share-extension-folder-roosync-e2e-vault"]
-        XCTAssertTrue(destination.waitForExistence(timeout: 30))
+        let destinationID = "share-extension-folder-roosync-e2e-vault"
+        let hosts = [files, extensionApp]
+        var host: XCUIApplication?
+        guard waitUntil(timeout: 30, poll: 0.25, {
+            host = hosts.first { $0.buttons[destinationID].exists || $0.navigationBars["Add to RooSync"].exists }
+            return host != nil
+        }), let host else {
+            return XCTFail("The RooSync folder chooser did not open in Files.")
+        }
+        let destination = host.buttons[destinationID]
+        guard scrollToReveal(destination, in: host),
+              waitUntil(timeout: 10, poll: 0.25, { destination.isEnabled && destination.isHittable }) else {
+            return XCTFail("The share extension did not make the selected vault available.")
+        }
         destination.tap()
-        XCTAssertTrue(extensionApp.buttons["share-extension-done"].waitForExistence(timeout: 30))
-        extensionApp.buttons["share-extension-done"].tap()
+        let done = host.buttons["share-extension-done"]
+        guard done.waitForExistence(timeout: 30) else {
+            return XCTFail("RooSync did not confirm the queued file.")
+        }
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 15))
 
         app.launch()
         openE2EFolder(in: app)
-        XCTAssertTrue(app.buttons["Activity"].waitForExistence(timeout: 15))
-        app.buttons["Activity"].tap()
+        XCTAssertTrue(app.tabBars.buttons["Activity"].waitForExistence(timeout: 15))
+        app.tabBars.buttons["Activity"].tap()
         XCTAssertTrue(app.staticTexts["Added Share extension fixture.txt"].waitForExistence(timeout: 30))
     }
 
@@ -1632,8 +1652,10 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["x.sync-conflict-garbage.md"].exists,
             "A file with an unparseable conflict name was listed.")
 
-        let keepOriginal = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "conflict-keep-current-Filter note.sync-conflict-")).firstMatch
-        XCTAssertTrue(scrollToReveal(keepOriginal, in: app, timeout: 20))
+        let keepOriginal = app.buttons["conflict-keep-current-Filter note.sync-conflict-20260101-120000-ABCDEFG.md"]
+        guard scrollToReveal(keepOriginal, in: app, timeout: 20), keepOriginal.isEnabled else {
+            return XCTFail("The filter note needs an original to keep.")
+        }
         keepOriginal.tap()
         XCTAssertTrue(app.staticTexts["No conflicts"].waitForExistence(timeout: 30),
             "Keeping the original listed version did not reach the empty state.")
