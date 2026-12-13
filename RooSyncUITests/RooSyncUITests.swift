@@ -1119,16 +1119,23 @@ final class RooSyncUITests: XCTestCase {
         let extensionApp = XCUIApplication(bundleIdentifier: "com.rooindustries.roosync.share")
         let destinationID = "share-extension-folder-roosync-e2e-vault"
         let hosts = [files, extensionApp]
+        let folders = NSPredicate(format: "identifier BEGINSWITH %@", "share-extension-folder-")
+        func chooser(in host: XCUIApplication) -> XCUIElement {
+            host.collectionViews.containing(folders).firstMatch
+        }
         var host: XCUIApplication?
         guard waitUntil(timeout: 30, poll: 0.25, {
-            host = hosts.first { $0.buttons[destinationID].exists || $0.navigationBars["Add to RooSync"].exists }
+            host = hosts.first { chooser(in: $0).exists }
             return host != nil
         }), let host else {
             return XCTFail("The RooSync folder chooser did not open in Files.")
         }
-        let destination = host.buttons[destinationID]
-        guard scrollToReveal(destination, in: host),
-              waitUntil(timeout: 10, poll: 0.25, { destination.isEnabled && destination.isHittable }) else {
+        let list = chooser(in: host)
+        let destination = list.buttons[destinationID]
+        guard scrollToReveal(destination, in: host, within: list),
+              waitUntil(timeout: 10, poll: 0.25, {
+                  destination.exists && destination.isEnabled && destination.isHittable
+              }) else {
             return XCTFail("The share extension did not make the selected vault available.")
         }
         destination.tap()
@@ -2204,7 +2211,8 @@ final class RooSyncUITests: XCTestCase {
         _ element: XCUIElement,
         in app: XCUIApplication,
         timeout: TimeInterval = 30,
-        fullyVisible: Bool = false
+        fullyVisible: Bool = false,
+        within container: XCUIElement? = nil
     ) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         let lists = app.collectionViews
@@ -2213,16 +2221,17 @@ final class RooSyncUITests: XCTestCase {
         var towardEnd = true
         repeat {
             let row = element.exists ? element.frame : .zero
-            let visibleLists = lists.allElementsBoundByIndex.filter { !$0.frame.isEmpty }
+            let candidates = container.map { [$0] } ?? lists.allElementsBoundByAccessibilityElement
+            let visibleLists = candidates.filter { $0.exists && !$0.frame.isEmpty }
             let containing = visibleLists.first { !row.isEmpty && $0.frame.minX <= row.midX && row.midX <= $0.frame.maxX }
             guard let list = containing ?? visibleLists.max(by: { $0.frame.width < $1.frame.width }) else {
                 if element.exists && element.isHittable { return true }
-                guard lists.firstMatch.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)) else { return false }
+                guard (container ?? lists.firstMatch).waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)) else { return false }
                 continue
             }
             let frame = list.frame.intersection(app.frame)
-            let top = nav.exists ? max(frame.minY, nav.frame.maxY) : frame.minY
-            let bottom = bar.exists ? min(frame.maxY, bar.frame.minY) : frame.maxY
+            let top = container == nil && nav.exists ? max(frame.minY, nav.frame.maxY) : frame.minY
+            let bottom = container == nil && bar.exists ? min(frame.maxY, bar.frame.minY) : frame.maxY
             if !row.isEmpty {
                 let visible = fullyVisible ? row.minY >= top && row.maxY <= bottom : row.midY > top && row.midY < bottom
                 if visible && element.isHittable { return true }
