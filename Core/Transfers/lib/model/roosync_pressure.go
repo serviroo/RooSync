@@ -9,14 +9,14 @@ import (
 const (
 	rooAdaptiveMinCapacity = 1
 	rooAdaptiveMaxCapacity = 32
-	rooAdaptiveWindow      = 2
-	rooAdaptiveSlowRequest = 2 * time.Second
+	rooAdaptiveStall       = 2 * time.Second
 )
 
 type rooAdaptivePressure struct {
-	mut                           sync.Mutex
-	ready                         chan struct{}
-	capacity, inFlight, successes int
+	mut                        sync.Mutex
+	ready                      chan struct{}
+	capacity, inFlight         int
+	lastProgress, lastDecrease time.Time
 }
 
 func newRooAdaptivePressure() *rooAdaptivePressure {
@@ -56,19 +56,21 @@ func (a *rooAdaptivePressure) give() {
 	}
 }
 
-func (a *rooAdaptivePressure) observe(elapsed time.Duration, err error) {
+func (a *rooAdaptivePressure) observe(started time.Time, err error) {
 	a.mut.Lock()
 	defer a.mut.Unlock()
-	if err != nil || elapsed >= rooAdaptiveSlowRequest {
-		a.successes = 0
+	now := time.Now()
+	stalled := now.Sub(started) >= rooAdaptiveStall && now.Sub(a.lastProgress) >= rooAdaptiveStall
+	if err == nil {
+		a.lastProgress = now
+	}
+	if started.Before(a.lastDecrease) {
+		return
+	}
+	if err != nil || stalled {
+		a.lastDecrease = now
 		a.capacity = max(rooAdaptiveMinCapacity, a.capacity/2)
 		return
 	}
-	a.successes++
-	if a.successes >= rooAdaptiveWindow {
-		a.successes = 0
-		if a.capacity < rooAdaptiveMaxCapacity {
-			a.capacity++
-		}
-	}
+	a.capacity = min(rooAdaptiveMaxCapacity, a.capacity+1)
 }

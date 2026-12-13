@@ -136,7 +136,7 @@ index 9902dc5..2577310 100644
 +		}
 +		requestStarted := time.Now()
 @@ -1673,0 +1702 @@ loop:
-+		adaptive.observe(time.Since(requestStarted), lastError)
++		adaptive.observe(requestStarted, lastError)
 @@ -1770 +1799 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 -			if err != nil {
 +			if err != nil && !errors.Is(err, errRooDataSaverDeferred) {

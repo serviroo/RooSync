@@ -677,8 +677,8 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertEqual(fullID.label, peerID)
         addButton.tap()
         let pickerNotNow = app.buttons["folder-pick-not-now"]
-        XCTAssertTrue(pickerNotNow.waitForExistence(timeout: 30))
-        pickerNotNow.tap()
+        XCTAssertTrue(app.navigationBars["Folders for Docker Syncthing E2E"].waitForExistence(timeout: 30))
+        tapFolderPickerButton(pickerNotNow, in: app)
         XCTAssertTrue(pickerNotNow.waitForNonExistence(timeout: 15))
 
         let folder = app.staticTexts["RooSync E2E Vault"]
@@ -1264,7 +1264,7 @@ final class RooSyncUITests: XCTestCase {
         attachScreenshot(named: "pairing-deeplink-before-connect")
         app.buttons["invite-connect"].tap()
         XCTAssertTrue(
-            app.buttons["folder-pick-not-now"].waitForExistence(timeout: 30),
+            waitForFolderPicker(in: app, timeout: 30),
             "A successful connect must transition to the folder picker inside the sheet."
         )
         attachScreenshot(named: "pairing-folder-picker")
@@ -1278,7 +1278,7 @@ final class RooSyncUITests: XCTestCase {
         openInviteDeepLink(invite, in: app)
         XCTAssertTrue(app.staticTexts["invite-fingerprint"].waitForExistence(timeout: 20))
         app.buttons["invite-connect"].tap()
-        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 30))
+        XCTAssertTrue(waitForFolderPicker(in: app, timeout: 30))
         XCTAssertFalse(
             app.staticTexts["invite-connect-error"].exists,
             "Reimporting the same invite surfaced an error."
@@ -1322,7 +1322,7 @@ final class RooSyncUITests: XCTestCase {
         let chooser = app.buttons["choose-folders-\(peerID)"]
         XCTAssertTrue(scrollToReveal(chooser, in: app), "The paired peer must offer a choose-folders row.")
         chooser.tap()
-        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        XCTAssertTrue(waitForFolderPicker(in: app, timeout: 15))
 
         let row = app.buttons["pick-folder-picker-test-folder"]
         let privateRow = app.buttons["pick-folder-picker-test-private"]
@@ -1332,13 +1332,14 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertEqual(privateRow.value as? String, "Not selected", "The private folder must start unshared.")
         row.tap()
         XCTAssertEqual(row.value as? String, "Selected", "Tapping the row must stage the folder.")
+        XCTAssertTrue(revealInFolderPicker(app.buttons["folder-pick-share"], in: app))
         XCTAssertTrue(app.buttons["folder-pick-share"].isEnabled, "Share must enable once a folder is staged.")
         tapFolderPickerButton(app.buttons["folder-pick-not-now"], in: app)
         XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForNonExistence(timeout: 10))
 
         XCTAssertTrue(scrollToReveal(chooser, in: app), "The choose-folders row must be reachable after skipping.")
         chooser.tap()
-        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        XCTAssertTrue(waitForFolderPicker(in: app, timeout: 15))
         let rowAgain = app.buttons["pick-folder-picker-test-folder"]
         let privateAgain = app.buttons["pick-folder-picker-test-private"]
         XCTAssertTrue(rowAgain.waitForExistence(timeout: 10), "A skipped folder must not already be shared or staged.")
@@ -1346,6 +1347,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertEqual(privateAgain.value as? String, "Not selected", "The private folder must stay unstaged after skipping.")
         rowAgain.tap()
         XCTAssertEqual(rowAgain.value as? String, "Selected", "The row must stage on tap.")
+        XCTAssertTrue(revealInFolderPicker(app.buttons["folder-pick-share"], in: app))
         XCTAssertTrue(app.buttons["folder-pick-share"].isEnabled, "Share must be enabled before pressing.")
         attachScreenshot(named: "picker-one-folder-staged")
         tapFolderPickerButton(app.buttons["folder-pick-share"], in: app)
@@ -1354,7 +1356,7 @@ final class RooSyncUITests: XCTestCase {
 
         XCTAssertTrue(scrollToReveal(chooser, in: app), "The choose-folders row must be reachable after sharing.")
         chooser.tap()
-        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        XCTAssertTrue(waitForFolderPicker(in: app, timeout: 15))
         XCTAssertFalse(app.buttons["pick-folder-picker-test-folder"].exists, "An already shared folder must not be offered as a selectable row.")
         let privateAfterShare = app.buttons["pick-folder-picker-test-private"]
         XCTAssertTrue(privateAfterShare.waitForExistence(timeout: 10), "The unshared private folder must still be offered.")
@@ -1499,7 +1501,7 @@ final class RooSyncUITests: XCTestCase {
         let chooser = app.buttons["choose-folders-\(peerID)"]
         XCTAssertTrue(scrollToReveal(chooser, in: app), "The untrusted peer must offer a choose-folders row.")
         chooser.tap()
-        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        XCTAssertTrue(waitForFolderPicker(in: app, timeout: 15))
 
         let privateRow = app.buttons["pick-folder-picker-test-private"]
         XCTAssertTrue(privateRow.waitForExistence(timeout: 10), "The unshared private folder must be offered.")
@@ -1507,6 +1509,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertEqual(privateRow.value as? String, "Selected", "The row must stage on tap.")
         let passwordField = app.secureTextFields["pick-password-picker-test-private"]
         XCTAssertTrue(passwordField.waitForExistence(timeout: 10), "An untrusted peer must require the secure folder password field.")
+        XCTAssertTrue(revealInFolderPicker(app.buttons["folder-pick-share"], in: app))
         XCTAssertFalse(app.buttons["folder-pick-share"].isEnabled, "Share must stay disabled until the password is provided.")
 
         tapFolderPickerButton(app.buttons["folder-pick-not-now"], in: app)
@@ -1514,7 +1517,7 @@ final class RooSyncUITests: XCTestCase {
 
         XCTAssertTrue(scrollToReveal(chooser, in: app), "The choose-folders row must be reachable after the encrypted skip.")
         chooser.tap()
-        XCTAssertTrue(app.buttons["folder-pick-not-now"].waitForExistence(timeout: 15))
+        XCTAssertTrue(waitForFolderPicker(in: app, timeout: 15))
         let privateAgain = app.buttons["pick-folder-picker-test-private"]
         XCTAssertTrue(privateAgain.waitForExistence(timeout: 10), "A skipped encrypted share must leave the folder unshared.")
         XCTAssertEqual(privateAgain.value as? String, "Not selected", "The folder must stay unstaged after skipping.")
@@ -1536,6 +1539,7 @@ final class RooSyncUITests: XCTestCase {
         fieldAgain.tap()
         fieldAgain.typeText("e2e-synthetic-test-value")
         fieldAgain.typeText("\n")
+        XCTAssertTrue(revealInFolderPicker(app.buttons["folder-pick-share"], in: app))
         XCTAssertTrue(app.buttons["folder-pick-share"].isEnabled, "Share must enable once the password is provided.")
         attachScreenshot(named: "encrypted-share-staged")
         tapFolderPickerButton(app.buttons["folder-pick-share"], in: app)
@@ -2086,7 +2090,12 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["manual-device-full-id"].waitForExistence(timeout: 10))
         addButton.tap()
         let notNow = app.buttons["folder-pick-not-now"]
-        XCTAssertTrue(notNow.waitForExistence(timeout: 30), "A successful manual add must transition to the folder picker inside the same sheet.")
+        let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = "Folders for \(displayName.isEmpty ? String(id.prefix(7)) : displayName)"
+        XCTAssertTrue(
+            app.navigationBars[title].waitForExistence(timeout: 30),
+            "A successful manual add must transition to the folder picker inside the same sheet."
+        )
         tapFolderPickerButton(notNow, in: app)
         XCTAssertTrue(notNow.waitForNonExistence(timeout: 15))
     }
@@ -2205,6 +2214,14 @@ final class RooSyncUITests: XCTestCase {
             if !before.isEmpty && edge.exists && edge.frame == before { towardEnd.toggle() }
         } while Date() < deadline
         return false
+    }
+
+    @MainActor
+    private func waitForFolderPicker(in app: XCUIApplication, timeout: TimeInterval = 15) -> Bool {
+        app.navigationBars.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ OR label BEGINSWITH %@",
+            "Folders for ", "Folders for "
+        )).firstMatch.waitForExistence(timeout: timeout)
     }
 
     @MainActor
