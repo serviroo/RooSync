@@ -2197,9 +2197,11 @@ final class RooSyncUITests: XCTestCase {
     private func assertPairedDeviceVisible(_ name: String, in app: XCUIApplication) {
         let folderList = app.collectionViews.firstMatch
         XCTAssertTrue(folderList.waitForExistence(timeout: 15))
-        let pairedDevice = app.staticTexts.matching(NSPredicate(format: "label == %@", name)).firstMatch
-        XCTAssertTrue(scrollToReveal(pairedDevice, in: app, timeout: 15, fullyVisible: true))
-        XCTAssertTrue(pairedDevice.waitForExistence(timeout: 15))
+        let pairedDevice = app.staticTexts["paired-device-name-\(name)"]
+        guard scrollToReveal(pairedDevice, in: app, timeout: 15, fullyVisible: true) else {
+            return XCTFail("The paired device name was not fully visible.")
+        }
+        XCTAssertEqual(pairedDevice.label, name)
     }
 
     @MainActor
@@ -2265,32 +2267,42 @@ final class RooSyncUITests: XCTestCase {
         let nav = app.navigationBars.firstMatch
         let bar = app.tabBars.firstMatch
         var towardEnd = true
-        repeat {
+        var previousEdge = CGRect.zero
+        while true {
             let row = element.exists ? element.frame : .zero
             let candidates = container.map { [$0] } ?? lists.allElementsBoundByAccessibilityElement
-            let visibleLists = candidates.filter { $0.exists && !$0.frame.isEmpty }
+            let visibleLists = candidates.compactMap { list -> (list: XCUIElement, frame: CGRect)? in
+                guard list.exists else { return nil }
+                let frame = list.frame
+                return frame.isEmpty ? nil : (list, frame)
+            }
             let containing = visibleLists.first { !row.isEmpty && $0.frame.minX <= row.midX && row.midX <= $0.frame.maxX }
-            guard let list = containing ?? visibleLists.max(by: { $0.frame.width < $1.frame.width }) else {
-                if element.exists && element.isHittable { return true }
-                guard (container ?? lists.firstMatch).waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)) else { return false }
+            guard let selected = containing ?? visibleLists.max(by: { $0.frame.width < $1.frame.width }) else {
+                if !fullyVisible && element.exists && element.isHittable { return true }
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0, (container ?? lists.firstMatch).waitForExistence(timeout: remaining) else { return false }
                 continue
             }
-            let frame = list.frame.intersection(app.frame)
-            let top = container == nil && nav.exists ? max(frame.minY, nav.frame.maxY) : frame.minY
-            let bottom = container == nil && bar.exists ? min(frame.maxY, bar.frame.minY) : frame.maxY
+            let list = selected.list
             if !row.isEmpty {
+                let frame = selected.frame.intersection(app.frame)
+                let top = container == nil && nav.exists ? max(frame.minY, nav.frame.maxY) : frame.minY
+                let bottom = container == nil && bar.exists ? min(frame.maxY, bar.frame.minY) : frame.maxY
                 let visible = fullyVisible ? row.minY >= top && row.maxY <= bottom : row.midY > top && row.midY < bottom
                 if visible && element.isHittable { return true }
                 towardEnd = row.midY >= (top + bottom) / 2
+                previousEdge = .zero
+            } else {
+                let edge = list.cells.firstMatch
+                let current = edge.exists ? edge.frame : .zero
+                if !current.isEmpty && current == previousEdge { towardEnd.toggle() }
+                previousEdge = current
             }
-            let edge = list.cells.firstMatch
-            let before = edge.exists ? edge.frame : .zero
+            guard Date() < deadline else { return false }
             let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: towardEnd ? 0.7 : 0.32))
             let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: towardEnd ? 0.32 : 0.7))
             start.press(forDuration: 0.05, thenDragTo: end)
-            if !before.isEmpty && edge.exists && edge.frame == before { towardEnd.toggle() }
-        } while Date() < deadline
-        return false
+        }
     }
 
     @MainActor
