@@ -699,12 +699,16 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
     pending_devices.sort();
     state.pending_devices = pending_devices;
     let mut pending_folders: Vec<(String, String, String, String)> = Vec::new();
-    for (fid, pf) in &snapshot.pending_folders {
-        for (dev, offer) in &pf.offered_by {
-            let canonical = roosync::pair::canonical_of(dev);
-            let name = device_name.get(&canonical).cloned().unwrap_or_default();
-            let display = if name.is_empty() { dev.clone() } else { name };
-            pending_folders.push((fid.clone(), offer.label.clone(), display, dev.clone()));
+    if let Err(message) = snapshot.check_offer_ids() {
+        state.status_line = message.into();
+    } else {
+        for (fid, pf) in &snapshot.pending_folders {
+            for (dev, offer) in &pf.offered_by {
+                let canonical = roosync::pair::canonical_of(dev);
+                let name = device_name.get(&canonical).cloned().unwrap_or_default();
+                let display = if name.is_empty() { dev.clone() } else { name };
+                pending_folders.push((fid.clone(), offer.label.clone(), display, dev.clone()));
+            }
         }
     }
     pending_folders.sort();
@@ -1607,42 +1611,49 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             Command::AcceptFolder { id, label, offered_by } => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let my_id = match roosync::pair::fetch_snapshot(&client) {
-                        Ok(snap) => snap.my_id,
-                        Err(e) => return Err(e.to_string()),
-                    };
-                    let base = client
-                        .do_request("GET", "/rest/config/options", None)
-                        .ok()
-                        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-                        .and_then(|v| v.get("defaultFolderPath").and_then(|x| x.as_str()).map(String::from))
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or_else(|| std::env::var_os("HOME").map(|h| h.to_string_lossy().to_string()).unwrap_or_default());
-                    if base.is_empty() {
-                        return Err("no default folder location is known".into());
+                    let snapshot = roosync::pair::fetch_snapshot(&client).map_err(|e| e.to_string())?;
+                    if snapshot.require_offer(&id, &offered_by)?.label != label {
+                        return Err("This folder offer changed. Review the pending shares again.".into());
                     }
+                    let my_id = &snapshot.my_id;
                     let canonical = roosync::pair::canonical_of(&offered_by);
-                    let untrusted = if canonical.is_empty() {
-                        false
-                    } else {
-                        roosync::pair::get_device_config(&client, &canonical).map(|d| d.untrusted).unwrap_or(false)
-                    };
-                    if let Ok(existing) = roosync::pair::list_folders(&client) {
-                        if let Some(folder) = existing.iter().find(|f| f.id == id) {
-                            let body = serde_json::json!({
-                                "deviceID": canonical,
-                                "folderID": folder.id,
-                                "expectedPath": folder.path,
-                                "expectedUntrusted": untrusted,
-                            });
-                            client.do_request("POST", "/rest/roosync/v1/share", Some(body.to_string().as_bytes()))?;
-                            return Ok(());
-                        }
+                    if canonical.is_empty() { return Err("The offering device ID is invalid.".into()); }
+                    let untrusted = snapshot.devices.iter()
+                        .find(|device| device.device_id == offered_by && device.device_id != *my_id)
+                        .ok_or("The offering device is not paired.")?
+                        .untrusted;
+                    if let Some(folder) = snapshot.folders.iter().find(|f| f.id == id) {
+                        let body = serde_json::json!({
+                            "deviceID": canonical,
+                            "folderID": folder.id,
+                            "expectedPath": folder.path,
+                            "expectedUntrusted": untrusted,
+                        });
+                        client.do_request("POST", "/rest/roosync/v1/share", Some(body.to_string().as_bytes()))?;
+                        return Ok(());
                     }
-                    let raw_dirname = if label.is_empty() { id.clone() } else { label.clone() };
-                    let mut dirname: String = raw_dirname
+                    if untrusted { return Err("Choose an encrypted folder for this untrusted device.".into()); }
+                    let options = client.do_request("GET", "/rest/config/options", None)?;
+                    let options: serde_json::Value = serde_json::from_slice(&options)
+                        .map_err(|_| "Could not read the default folder location.")?;
+                    let base = match options.get("defaultFolderPath").and_then(|path| path.as_str()) {
+                        Some(path) if !path.trim().is_empty() => std::path::PathBuf::from(path),
+                        _ => dirs::home_dir().ok_or("No home directory is available for the shared folder.")?,
+                    };
+                    if !base.is_absolute() {
+                        return Err("The default folder location must be an absolute path.".into());
+                    }
+                    let trimmed_label = label.trim();
+                    let folder_label = if trimmed_label.is_empty() { id.clone() } else { trimmed_label.to_string() };
+                    let mut dirname: String = folder_label
                         .chars()
-                        .map(|c| if c == '/' || c == '\\' || c.is_control() { '-' } else { c })
+                        .map(|c| {
+                            if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control() {
+                                '-'
+                            } else {
+                                c
+                            }
+                        })
                         .collect();
                     dirname = dirname.trim_matches('.').to_string();
                     if dirname.is_empty() || dirname == "." || dirname == ".." {
@@ -1656,20 +1667,26 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                     if dirname.is_empty() {
                         dirname = "syncthing-folder".to_string();
                     }
-                    let base_path = std::path::Path::new(&base);
-                    let path = base_path.join(&dirname).to_string_lossy().to_string();
-                    let resolved = std::path::Path::new(&path);
-                    if !resolved.starts_with(base_path) {
-                        return Err("the folder location escapes the default folder path".into());
-                    }
-                    std::fs::create_dir_all(resolved).map_err(|e| format!("could not create the folder: {}", e))?;
-                    let mut devices = vec![serde_json::json!({ "deviceID": my_id })];
-                    if !canonical.is_empty() {
-                        devices.push(serde_json::json!({ "deviceID": canonical }));
-                    }
+                    let mut suffix = 1u32;
+                    let path = loop {
+                        let name = if suffix == 1 { dirname.clone() } else { format!("{} ({})", dirname, suffix) };
+                        let path = base.join(&name);
+                        if path.parent() != Some(base.as_path()) || path.file_name() != Some(std::ffi::OsStr::new(&name)) {
+                            return Err("Choose a folder name without path separators.".into());
+                        }
+                        let path = path.to_str().ok_or("The shared folder path is not valid UTF-8.")?;
+                        match std::fs::create_dir(path) {
+                            Ok(()) => break path.to_owned(),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                suffix = suffix.checked_add(1).ok_or("No available folder name.")?;
+                            }
+                            Err(e) => return Err(format!("Could not create the shared folder: {}", e)),
+                        }
+                    };
+                    let devices = [serde_json::json!({ "deviceID": my_id }), serde_json::json!({ "deviceID": canonical })];
                     let body = serde_json::json!({
                         "id": id,
-                        "label": label,
+                        "label": folder_label,
                         "path": path,
                         "type": "sendreceive",
                         "devices": devices,
@@ -1685,6 +1702,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             Command::DismissFolder { id, device } => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
+                    roosync::pair::fetch_snapshot(&client).map_err(|e| e.to_string())?.require_offer(&id, &device)?;
                     client.do_request("DELETE", &format!("/rest/cluster/pending/folders?folder={}&device={}", roosync::status::url_escape(&id), roosync::status::url_escape(&device)), None)?;
                     Ok(())
                 })();
@@ -2406,6 +2424,11 @@ impl RoosyncApp {
             );
             ui.add_space(8.0);
         }
+        let first_run = setup == "ready"
+            && self.state.rows.is_empty()
+            && self.state.folders.is_empty()
+            && self.state.pending_devices.is_empty()
+            && self.state.pending_folders.is_empty();
         if setup == "ready" && (!self.state.pending_devices.is_empty() || !self.state.pending_folders.is_empty()) {
             section_header(ui, "Pending shares");
             let pending_devices = self.state.pending_devices.clone();
@@ -2470,6 +2493,35 @@ impl RoosyncApp {
                         card_separator(ui);
                     }
                 }
+            });
+            ui.add_space(16.0);
+        }
+        if first_run {
+            card(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Where are your files?").size(17.0).family(semibold_family()));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Start with a folder here or connect another device first.").size(12.5).color(caption_color(dark)));
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    let other = secondary_button(ui, "On another device");
+                    access_label(ui.ctx(), other.id, "On another device");
+                    if other.clicked() {
+                        self.focus_paste_invite = true;
+                    }
+                    let here = primary_button(ui, "On this computer");
+                    access_label(ui.ctx(), here.id, "On this computer");
+                    if here.clicked() {
+                        self.first_run_pick = true;
+                        actions.push(Command::PickFolder);
+                    }
+                    let qr = secondary_button(ui, "Show my QR code");
+                    access_label(ui.ctx(), qr.id, "Show my QR code");
+                    if qr.clicked() {
+                        actions.push(Command::GenerateQr);
+                    }
+                });
+                ui.add_space(8.0);
             });
             ui.add_space(16.0);
         }
@@ -2574,10 +2626,12 @@ impl RoosyncApp {
                     ui.set_min_height(36.0);
                     ui.label(egui::RichText::new("Share this computer").size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let qr_button = secondary_button(ui, "Show my QR code");
-                        access_label(ui.ctx(), qr_button.id, "Show my QR code");
-                        if qr_button.clicked() {
-                            actions.push(Command::GenerateQr);
+                        if !first_run {
+                            let qr_button = secondary_button(ui, "Show my QR code");
+                            access_label(ui.ctx(), qr_button.id, "Show my QR code");
+                            if qr_button.clicked() {
+                                actions.push(Command::GenerateQr);
+                            }
                         }
                         let copied = self.copied_at.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false);
                         let label = if copied { "Copied" } else { "Copy invite link" };
@@ -2624,36 +2678,6 @@ impl RoosyncApp {
                 });
                 ui.add_space(4.0);
             });
-            if self.state.rows.is_empty() && self.state.folders.is_empty() {
-                ui.add_space(12.0);
-                card(ui, |ui| {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Where are your files?").size(17.0).family(semibold_family()));
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Start with a folder here or connect another device first.").size(12.5).color(caption_color(dark)));
-                    ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let other = secondary_button(ui, "On another device");
-                        access_label(ui.ctx(), other.id, "On another device");
-                        if other.clicked() {
-                            self.state.status_line = "Paste an invite link below, or show your QR code to the other device.".to_string();
-                            self.focus_paste_invite = true;
-                        }
-                        let here = primary_button(ui, "On this computer");
-                        access_label(ui.ctx(), here.id, "On this computer");
-                        if here.clicked() {
-                            self.first_run_pick = true;
-                            actions.push(Command::PickFolder);
-                        }
-                        let qr = secondary_button(ui, "Show my QR code");
-                        access_label(ui.ctx(), qr.id, "Show my QR code");
-                        if qr.clicked() {
-                            actions.push(Command::GenerateQr);
-                        }
-                    });
-                    ui.add_space(8.0);
-                });
-            }
         }
         for command in actions {
             self.send(command);

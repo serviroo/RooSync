@@ -533,6 +533,36 @@ curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Cont
 export PATH="$FIXBIN:$PATH"
 export ROOSYNC_ENGINE="$SYNCTHING_BIN"
 
+if want_lane "first run and qr"; then
+say "lane: first run and qr"
+start_ui_stack
+launch_window
+DRV wait_text "Where are your files?" 20 || fail "no first-run choices"
+DRV wait_text "e2e-beta" 20 || fail "nearby device missing on first run"
+DRV assert_text "On this computer" || fail "no local folder choice"
+DRV assert_text "On another device" || fail "no remote folder choice"
+if command -v import >/dev/null 2>&1; then
+	FIRST_RUN_WIN="$(xdotool search --onlyvisible --name '^RooSync' 2>/dev/null | head -1)"
+	[ -n "$FIRST_RUN_WIN" ] && import -window "$FIRST_RUN_WIN" "$EVIDENCE/first-run.png" 2>/dev/null || true
+fi
+DRV dump > "$WORK/first-run.txt"
+awk '
+/Where are your files\?/ { start = NR }
+tolower($0) ~ /nearby on tailscale/ { nearby = NR }
+END { exit !(start && start < nearby) }
+' "$WORK/first-run.txt" || fail "nearby devices pushed first-run choices down"
+[ "$(grep -Fc 'Show my QR code' "$WORK/first-run.txt")" = 1 ] || fail "expected one QR action"
+DRV click "Show my QR code" || fail "first-run QR action did not open"
+DRV wait_text "Advanced invite details" 15 || fail "first-run QR sheet missing"
+DRV click "Cancel" || fail "could not close the first-run QR sheet"
+DRV assert_no_text "Advanced invite details" || fail "first-run QR sheet remained"
+DRV assert_text "Where are your files?" || fail "QR cancel lost first-run choices"
+json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e 'length == 0' >/dev/null || fail "QR shared a folder"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "first run and qr"
+fi
+
 if want_lane "invite generation"; then
 say "lane: invite generation"
 INVITE_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" invite 2>&1)" || fail "roosync invite failed: $INVITE_OUT"
@@ -1453,8 +1483,8 @@ ORIGINAL_OPTIONS="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/option
 json_patch "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/options '{"maxRecvKbps":32,"limitBandwidthInLan":true}' >/dev/null || fail "could not apply the receive cap fixture"
 curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/folder?folder=team%2Fnotes-one' -f -X PATCH -H 'Content-Type: application/json' -d '{"order":"alphabetic"}' >/dev/null || fail "could not set deterministic queue order"
 json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$ALPHA_ID" '{"paused":true}' >/dev/null || fail "could not pause beta for queue seeding"
-dd if=/dev/urandom of="$WORK/beta-one/a-active.bin" bs=1M count=6 status=none || fail "could not seed the active file"
-dd if=/dev/urandom of="$WORK/beta-one/b-queue-02.bin" bs=1M count=4 status=none || fail "could not seed queued file 02"
+dd if=/dev/urandom of="$WORK/beta-one/a-active.bin" bs=1M count=40 status=none || fail "could not seed the active file"
+dd if=/dev/urandom of="$WORK/beta-one/b-queue-02.bin" bs=1M count=40 status=none || fail "could not seed queued file 02"
 for queue_index in 03 04 05 06 07 08; do
 	dd if=/dev/urandom of="$WORK/beta-one/b-queue-$queue_index.bin" bs=512K count=1 status=none || fail "could not seed queued file $queue_index"
 done
@@ -1527,6 +1557,56 @@ DRV wait_text "Copy invite link" 10 || fail "did not return to the invite contro
 kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
 green "transfers offline priority qr and activity"
+fi
+
+if want_lane "pending offer isolation"; then
+say "lane: pending offer isolation"
+ensure_team_share_fixture
+start_ui_stack
+launch_window
+DRV click "Devices" || fail "could not open the devices tab for pending offers"
+mkdir -p "$HOME/Shared notes" "$WORK/safe-peer"
+printf 'private\n' > "$HOME/Shared notes/private.md"
+printf 'only shared bytes\n' > "$WORK/safe-peer/note.md"
+json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders \
+	"$(jq -nc --arg path "$WORK/safe-peer" --arg dev "$ALPHA_ID" \
+		'{id:"safe-offer",label:"Shared notes",path:$path,devices:[{deviceID:$dev}]}')" \
+	>/dev/null || fail "could not offer the safe shared-notes folder"
+DRV wait_text "Accept folder safe-offer" 30 || { DRV dump; fail "safe offer accept action missing"; }
+DRV click "Accept folder safe-offer" || fail "could not accept the safe offer"
+wait_json "distinct local directory" "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders \
+	'any(.[]; .id == "safe-offer" and (.path | endswith("/Shared notes (2)")))' \
+	|| fail "safe offer did not choose a distinct local directory"
+for _ in $(seq 1 30); do
+	cmp -s "$WORK/safe-peer/note.md" "$HOME/Shared notes (2)/note.md" && break
+	sleep 1
+done
+cmp -s "$WORK/safe-peer/note.md" "$HOME/Shared notes (2)/note.md" || fail "offer bytes did not arrive separately"
+[ ! -e "$WORK/safe-peer/private.md" ] || fail "unrelated private file reached the sender"
+[ "$(cat "$HOME/Shared notes/private.md")" = "private" ] || fail "preexisting directory bytes changed"
+json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e --arg path "$HOME/Shared notes" 'all(.[]; .path != $path)' >/dev/null || fail "preexisting directory was shared"
+for offer in $'caf\xc3\xa9-guard' $'cafe\xcc\x81-guard'; do
+	mkdir -p "$WORK/$offer"
+	json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders \
+		"$(jq -nc --arg id "$offer" --arg path "$WORK/$offer" --arg dev "$ALPHA_ID" \
+			'{id:$id,label:$id,path:$path,devices:[{deviceID:$dev}]}')" \
+		>/dev/null || fail "could not offer normalized-collision folder"
+done
+DRV wait_text "Folder IDs differ only by Unicode normalization" 30 || { DRV dump; fail "normalization warning missing"; }
+DRV assert_no_text 'Accept folder caf' || fail "ambiguous offer still had an accept action"
+DRV assert_no_text 'Dismiss folder caf' || fail "ambiguous offer still had a dismiss action"
+for offer in $'caf\xc3\xa9-guard' $'cafe\xcc\x81-guard'; do
+	encoded_offer="$(jq -rn --arg value "$offer" '$value | @uri')"
+	curlconf "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/folders/$encoded_offer" -f -X DELETE \
+		>/dev/null || fail "could not withdraw normalized-collision folder"
+	offer_json="$(jq -nc --arg value "$offer" '$value')"
+	wait_json "withdrawn collision offer" "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/roosync/v1/snapshot \
+		"(.pendingFolders // {}) | has($offer_json) | not" 30 \
+		|| fail "normalized-collision offer remained pending"
+done
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "pending offer isolation"
 fi
 
 if want_lane "presence rename and folder status"; then

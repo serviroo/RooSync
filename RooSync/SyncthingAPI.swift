@@ -125,6 +125,10 @@ struct PendingFolder: Identifiable, Equatable, Sendable {
     let name: String
     let deviceID: String
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id.utf8.elementsEqual(rhs.id.utf8) && lhs.deviceID == rhs.deviceID && lhs.name == rhs.name
+    }
+
     var rowID: String { id + "\u{1F}" + deviceID }
     var displayName: String { nonBlank(name, or: id) }
 }

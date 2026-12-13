@@ -381,6 +381,9 @@ final class SyncStore {
                     if pendingFolders != value { pendingFolders = value }
                     if pendingFolderWarning != nil { pendingFolderWarning = nil }
                 case .failure(let error):
+                    if let apiError = error as? APIError, case .canonicalFolderIDCollision = apiError {
+                        pendingFolders = []
+                    }
                     let warning = error.localizedDescription
                     if pendingFolderWarning != warning { pendingFolderWarning = warning }
                 }
@@ -924,6 +927,12 @@ final class SyncStore {
     }
 
 
+    private func requirePendingOffer(_ folder: PendingFolder) async throws {
+        guard try await api.pendingFolders().contains(folder) else {
+            throw SyncStoreError.offerChanged
+        }
+    }
+
     func accept(_ folder: PendingFolder) async {
         await Self.sharedFolderGate.acquire()
         var gateHeld = true
@@ -939,6 +948,7 @@ final class SyncStore {
                 throw SyncStoreError.localDeviceCannotBeShared
             }
             let configuredFolders = try await loadConfiguredFolders()
+            try await requirePendingOffer(folder)
             if let existing = configuredFolders.first(where: { folderIDsMatchExactly($0.id, folder.id) }) {
                 let folderID = existing.id
                 let livePath = existing.path
@@ -959,6 +969,7 @@ final class SyncStore {
             }
         } catch {
             releaseGate()
+            await refresh()
             errorMessage = error.localizedDescription
         }
     }
@@ -974,9 +985,11 @@ final class SyncStore {
 
     func dismissPendingFolder(_ folder: PendingFolder) async {
         do {
+            try await requirePendingOffer(folder)
             try await api.dismissPendingFolder(folderID: folder.id, deviceID: folder.deviceID)
             await refresh()
         } catch {
+            await refresh()
             errorMessage = error.localizedDescription
         }
     }
@@ -2473,6 +2486,7 @@ private enum SyncStoreError: LocalizedError {
     case invalidDeviceID
     case staleTransferState
     case conflictChanged
+    case offerChanged
 
     var errorDescription: String? {
         switch self {
@@ -2490,6 +2504,7 @@ private enum SyncStoreError: LocalizedError {
         case .invalidDeviceID: "This is not a valid Syncthing device ID."
         case .staleTransferState: "Transfer state is stale. Wait for a fresh update before changing priority."
         case .conflictChanged: "One of these versions changed after the preview. RooSync did not replace it."
+        case .offerChanged: "This folder offer changed. Review the pending shares again."
         }
     }
 }

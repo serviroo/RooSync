@@ -5,6 +5,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 export PATH="$HOME/.local/go/bin:$PATH"
 
+if [[ $(uname -s) == Darwin ]]; then
+	soft=$(ulimit -Sn)
+	hard=$(ulimit -Hn)
+	target=8192
+	if [[ $hard != unlimited && $hard -lt $target ]]; then target=$hard; fi
+	if [[ $soft != unlimited && $soft -lt $target ]]; then ulimit -Sn "$target"; fi
+fi
+
 if [[ $# -gt 1 ]]; then
 	printf 'usage: %s [fresh-output-dir]\n' "$0" >&2
 	exit 2
@@ -150,10 +158,12 @@ have_zigbuild=0
 cargo zigbuild --help >/dev/null 2>&1 && have_zigbuild=1
 
 rustbuild() {
-	if [[ $have_zigbuild -eq 1 ]]; then
-		cargo zigbuild --release --target "$1"
+	if [[ $have_zigbuild -eq 1 && $1 == aarch64-pc-windows-gnullvm ]]; then
+		RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Clink-arg=-lunwind" cargo zigbuild --locked --release --target "$1"
+	elif [[ $have_zigbuild -eq 1 && $1 != *-apple-darwin ]]; then
+		cargo zigbuild --locked --release --target "$1"
 	else
-		cargo build --release --target "$1"
+		cargo build --locked --release --target "$1"
 	fi
 }
 
@@ -180,7 +190,7 @@ for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
 		build_target="$rls_target.2.31"
 		out_target="$rls_target.2.31"
 	fi
-	(cd "$ROOT/Desktop" && rustbuild "$build_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$build_target" >&2; exit 1; }
+	(cd "$ROOT/Desktop" && rustbuild "$build_target") || { printf 'rust build failed for %s\n' "$build_target" >&2; exit 1; }
 	built_bin="$ROOT/Desktop/target/$out_target/release/roosync$suffix"
 	[ -x "$built_bin" ] || built_bin="$ROOT/Desktop/target/$rls_target/release/roosync$suffix"
 	if [ ! -x "$built_bin" ]; then
@@ -203,7 +213,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
 	for arch in amd64 arm64; do
 		helper="$WORK/helper-darwin-$arch"
 		rls_target="$(rust_target_for darwin "$arch")"
-		(cd "$ROOT/Desktop" && rustbuild "$rls_target" 2>&1 | tail -3) || { printf 'rust build failed for %s\n' "$rls_target" >&2; exit 1; }
+		(cd "$ROOT/Desktop" && rustbuild "$rls_target") || { printf 'rust build failed for %s\n' "$rls_target" >&2; exit 1; }
 		cp "$ROOT/Desktop/target/$rls_target/release/roosync" "$helper"
 		applet="$WORK/RooSync Pair.app"
 		rm -rf "$applet"

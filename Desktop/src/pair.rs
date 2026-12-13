@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Deserialize, Default)]
 pub struct SystemStatus {
@@ -764,6 +765,27 @@ pub struct Snapshot {
     pub pending_folders: std::collections::HashMap<String, SnapshotPendingFolder>,
     #[serde(default)]
     pub options: SnapshotOptions,
+}
+
+impl Snapshot {
+    pub fn check_offer_ids(&self) -> Result<(), &'static str> {
+        if self.pending_folders.is_empty() { return Ok(()); }
+        let mut ids = std::collections::HashMap::new();
+        for id in self.folders.iter().map(|folder| &folder.id).chain(self.pending_folders.keys()) {
+            if let Some(previous) = ids.insert(id.nfc().collect::<String>(), id) {
+                if previous != id {
+                    return Err("Folder IDs differ only by Unicode normalization. Review them on the sending device.");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn require_offer(&self, id: &str, device: &str) -> Result<&SnapshotPendingFolderOffer, String> {
+        self.check_offer_ids()?;
+        self.pending_folders.get(id).and_then(|folder| folder.offered_by.get(device))
+            .ok_or_else(|| "This folder offer changed. Review the pending shares again.".to_string())
+    }
 }
 
 #[derive(Debug)]
