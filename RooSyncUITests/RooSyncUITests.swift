@@ -1161,7 +1161,10 @@ final class RooSyncUITests: XCTestCase {
         browseTimeout: TimeInterval = 60,
         folderMarker: String? = nil
     ) -> Bool {
-        let browse = files.buttons["Browse"]
+        let backButtons = ["DOC.navBarButton.backInHistory", "BackButton"]
+        let browse = files.buttons.matching(NSPredicate(
+            format: "label == %@ AND NOT (identifier IN %@)", "Browse", backButtons
+        )).element
         guard waitUntil(timeout: browseTimeout, poll: 0.25, { browse.exists && browse.isHittable }) else {
             attachDocumentPickerDiagnostics(in: host, picker: nil, service: files, state: "Browse-unavailable")
             XCTFail("Files did not make Browse available.")
@@ -1170,7 +1173,6 @@ final class RooSyncUITests: XCTestCase {
         if !browse.isSelected { browse.tap() }
         let local = "DOC.sidebar.item.On My iPhone"
         let container = "RooSync, Container"
-        let history = "DOC.navBarButton.backInHistory"
         let target = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", item)).firstMatch
         var visited = Set<String>()
         while true {
@@ -1212,7 +1214,7 @@ final class RooSyncUITests: XCTestCase {
                         menu = node.label
                     case .button where node.label == "Open" && node.isEnabled:
                         canOpen = true
-                    case .button where node.isEnabled && (node.identifier == history || node.identifier == "BackButton"):
+                    case .button where node.isEnabled && backButtons.contains(node.identifier):
                         back = node.identifier
                     default: break
                     }
