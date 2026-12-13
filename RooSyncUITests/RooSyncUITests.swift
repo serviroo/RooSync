@@ -1159,56 +1159,92 @@ final class RooSyncUITests: XCTestCase {
         host: XCUIApplication,
         item: String,
         browseTimeout: TimeInterval = 60,
-        alreadyInside: () -> Bool = { false }
+        folderMarker: String? = nil
     ) -> Bool {
         let browse = files.buttons["Browse"]
-        let container = files.cells.matching(identifier: "RooSync, Container").firstMatch
-        let target = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", item)).firstMatch
-        let local = files.descendants(matching: .any).matching(NSPredicate(
-            format: "label CONTAINS %@ AND NOT (label ENDSWITH %@)",
-            "On My iPhone",
-            "Actions Menu"
-        )).firstMatch
-        let back = files.buttons["DOC.navBarButton.backInHistory"]
-        let inRooSync = files.navigationBars.buttons["RooSync, Actions Menu"]
-        func reachedTarget() -> Bool {
-            alreadyInside() || (target.exists && (inRooSync.exists || files.navigationBars["RooSync"].exists))
-        }
-        if alreadyInside() { return true }
         guard waitUntil(timeout: browseTimeout, poll: 0.25, { browse.exists && browse.isHittable }) else {
             attachDocumentPickerDiagnostics(in: host, picker: nil, service: files, state: "Browse-unavailable")
             XCTFail("Files did not make Browse available.")
             return false
         }
         if !browse.isSelected { browse.tap() }
-        var previousTitles = Set<String>()
-        while waitUntil(timeout: 15, poll: 0.25, {
-            reachedTarget() || (container.exists && container.isHittable) || (local.exists && local.isHittable) || (back.exists && back.isEnabled && back.isHittable)
-        }) {
-            if reachedTarget() { return true }
-            if !container.exists && local.exists && local.isHittable && !files.navigationBars.buttons["On My iPhone, Actions Menu"].exists {
-                local.tap()
-                guard container.waitForExistence(timeout: 15) else { break }
+        let local = "DOC.sidebar.item.On My iPhone"
+        let container = "RooSync, Container"
+        let history = "DOC.navBarButton.backInHistory"
+        let target = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", item)).firstMatch
+        var visited = Set<String>()
+        while true {
+            var next: XCUIElement?
+            var location = ""
+            let ready = waitUntil(timeout: 15, poll: 0.25) {
+                next = nil
+                location = ""
+                guard let snapshot = try? files.snapshot() else { return false }
+                var nodes = snapshot.children
+                var cells = Set<String>()
+                var hasTarget = false
+                var atItem = false
+                var atRooSyncMenu = false
+                var atLocalMenu = false
+                var atRoot = false
+                var canOpen = false
+                var menu = ""
+                var back: String?
+                while let node = nodes.popLast() {
+                    nodes.append(contentsOf: node.children)
+                    guard !node.frame.isEmpty && (snapshot.frame.isEmpty || snapshot.frame.intersects(node.frame)) else { continue }
+                    switch node.elementType {
+                    case .cell:
+                        cells.insert(node.identifier)
+                        hasTarget = hasTarget || node.label.hasPrefix(item)
+                    case .navigationBar:
+                        atRoot = atRoot || node.identifier == "RooSync"
+                    case .button where node.label == "\(item), Actions Menu":
+                        atItem = true
+                        menu = node.label
+                    case .button where node.label == "RooSync, Actions Menu":
+                        atRooSyncMenu = true
+                        menu = node.label
+                    case .button where node.label == "On My iPhone, Actions Menu":
+                        atLocalMenu = true
+                        menu = node.label
+                    case .button where node.label.hasSuffix(", Actions Menu"):
+                        menu = node.label
+                    case .button where node.label == "Open" && node.isEnabled:
+                        canOpen = true
+                    case .button where node.isEnabled && (node.identifier == history || node.identifier == "BackButton"):
+                        back = node.identifier
+                    default: break
+                    }
+                }
+                if let folderMarker, atItem {
+                    return cells.contains(folderMarker) && canOpen
+                }
+                if atRoot || atRooSyncMenu {
+                    guard hasTarget else { return false }
+                    if folderMarker == nil { return true }
+                    location = "RooSync"
+                    next = target
+                } else if cells.contains(container) {
+                    location = container
+                    next = files.cells[container]
+                } else if atLocalMenu {
+                    return false
+                } else if cells.contains(local) {
+                    location = local
+                    next = files.cells[local]
+                } else if let back, !menu.isEmpty {
+                    location = menu
+                    next = files.buttons[back]
+                } else {
+                    return false
+                }
+                return !visited.contains(location)
             }
-            if container.exists && container.isHittable {
-                container.tap()
-                if target.waitForExistence(timeout: 15) { return true }
-                break
-            }
-            if alreadyInside() { return true }
-            guard back.exists && back.isEnabled && back.isHittable else { break }
-            let title = files.navigationBars.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", Actions Menu")).firstMatch
-            let oldTitle = title.exists ? title.label : ""
-            guard previousTitles.insert(oldTitle).inserted else { break }
-            back.tap()
-            guard waitUntil(timeout: 10, poll: 0.25, {
-                reachedTarget() || container.exists || local.exists || !title.exists || title.label != oldTitle
-            }) else { break }
-            if alreadyInside() { return true }
-            if inRooSync.exists || files.navigationBars["RooSync"].exists {
-                if target.waitForExistence(timeout: 15) { return true }
-                break
-            }
+            guard ready else { break }
+            guard let next else { return true }
+            visited.insert(location)
+            next.tap()
         }
         attachDocumentPickerDiagnostics(in: host, picker: nil, service: files, state: "RooSync-unavailable")
         XCTFail("Could not reach \(item) inside the RooSync container in Files.")
@@ -1218,27 +1254,13 @@ final class RooSyncUITests: XCTestCase {
     @MainActor
     private func chooseFilesFirstFixture(in app: XCUIApplication) -> Bool {
         let picker = XCUIApplication(bundleIdentifier: "com.apple.DocumentManagerUICore.Service")
-        let name = "Files-first fixture"
-        let title = picker.navigationBars.buttons["\(name), Actions Menu"]
-        let marker = picker.cells["inside, md"]
-        func insideFixture() -> Bool { title.exists }
-        guard revealRooSyncContents(in: picker, host: app, item: name, alreadyInside: insideFixture) else {
+        guard revealRooSyncContents(in: picker, host: app, item: "Files-first fixture", folderMarker: "inside, md") else {
             return false
         }
-        if !insideFixture() {
-            let candidate = picker.cells.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
-            guard candidate.waitForExistence(timeout: 15) else {
-                XCTFail("Files did not show the fixture folder.")
-                return false
-            }
-            candidate.tap()
-        }
         let open = picker.buttons["Open"]
-        guard waitUntil(timeout: 15, poll: 0.25, {
-            insideFixture() && marker.exists && open.exists && open.isEnabled && open.isHittable
-        }) else {
+        guard waitUntil(timeout: 15, poll: 0.25, { open.exists && open.isEnabled && open.isHittable }) else {
             attachDocumentPickerDiagnostics(in: app, picker: nil, service: picker, state: "Files-first-unavailable")
-            XCTFail("Files did not open the folder containing inside.md.")
+            XCTFail("Files did not enable Open for the folder containing inside.md.")
             return false
         }
         open.tap()
