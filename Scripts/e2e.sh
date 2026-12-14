@@ -1250,19 +1250,19 @@ start_unpaired_peer() {
 	done
 	fail "Docker Syncthing peer $container REST API did not start on 127.0.0.1:$port."
 }
-start_unpaired_peer "$UNNAMED_PEER_CONTAINER_NAME" "$UNNAMED_PEER_REST_PORT"
-UNNAMED_PEER_REST="http://127.0.0.1:$UNNAMED_PEER_REST_PORT"
-UNNAMED_PEER_API_KEY="$STARTED_PEER_API_KEY"
-UNNAMED_PEER_ID="$STARTED_PEER_ID"
-api_request "$UNNAMED_PEER_REST" "$UNNAMED_PEER_API_KEY" PATCH "/rest/config/devices/$UNNAMED_PEER_ID" '{"name":""}' >/dev/null
-add_device "$UNNAMED_PEER_REST" "$UNNAMED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://host.docker.internal:$APP_SYNC_PORT"
 start_announcing_peer() {
 	local container=$1 port=$2 name=$3
 	start_unpaired_peer "$container" "$port"
-	api_request "http://127.0.0.1:$port" "$STARTED_PEER_API_KEY" PATCH "/rest/config/devices/$STARTED_PEER_ID" "{\"name\":\"$name\"}" >/dev/null
+	api_request "http://127.0.0.1:$port" "$STARTED_PEER_API_KEY" PATCH "/rest/config/devices/$STARTED_PEER_ID" \
+		"{\"name\":\"$name\"}" >/dev/null
 	api_request "http://127.0.0.1:$port" "$STARTED_PEER_API_KEY" PATCH /rest/config/options \
 		'{"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"relaysEnabled":false}' >/dev/null
 }
+start_announcing_peer "$UNNAMED_PEER_CONTAINER_NAME" "$UNNAMED_PEER_REST_PORT" ""
+UNNAMED_PEER_REST="http://127.0.0.1:$UNNAMED_PEER_REST_PORT"
+UNNAMED_PEER_API_KEY="$STARTED_PEER_API_KEY"
+UNNAMED_PEER_ID="$STARTED_PEER_ID"
+add_device "$UNNAMED_PEER_REST" "$UNNAMED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://host.docker.internal:$APP_SYNC_PORT"
 start_announcing_peer "$ANNOUNCED_PEER_CONTAINER_NAME" "$ANNOUNCED_PEER_REST_PORT" "Announced E2E Peer"
 ANNOUNCED_PEER_API_KEY="$STARTED_PEER_API_KEY"
 ANNOUNCED_PEER_ID="$STARTED_PEER_ID"
