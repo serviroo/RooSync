@@ -18,7 +18,7 @@ enum HumanStatus {
         ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .file) + "/s"
     }
 
-    static func folderDetail(folder: SyncthingFolder, status: FolderStatus?, devices: [SyncthingDevice], connected: Set<String>, pauseReason: String?, now: Date = Date()) -> String? {
+    static func folderDetail(folder: SyncthingFolder, status: FolderStatus?, devices: [SyncthingDevice], connected: Set<String>, pauseReason: String?, confirmedAt: Date? = nil, now: Date = Date()) -> String? {
         if let status, status.isSyncing {
             if status.state == "scanning" { return "Checking for changes" }
             if status.needFiles > 0 {
@@ -38,9 +38,9 @@ enum HumanStatus {
                 }
                 return "Waiting for \(shared.count) devices to come online"
             }
-            if let changed = status.stateChanged {
-                if now.timeIntervalSince(changed) < 60 { return "Synced just now" }
-                return "Synced \(relativeFormatter.localizedString(for: changed, relativeTo: now))"
+            if let confirmedAt {
+                if now.timeIntervalSince(confirmedAt) < 60 { return "Confirmed just now" }
+                return "Confirmed \(relativeFormatter.localizedString(for: confirmedAt, relativeTo: now))"
             }
         }
         return nil
@@ -75,6 +75,8 @@ struct ContentView: View {
         TabView {
             FolderListView()
                 .tabItem { Label("Folders", systemImage: "folder") }
+            ActivityView()
+                .tabItem { Label("Activity", systemImage: "clock.arrow.circlepath") }
             NetworkSettingsView()
                 .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }
         }
@@ -117,6 +119,45 @@ struct ContentView: View {
     }
 }
 
+private struct ActivityView: View {
+    private var store: SyncStore { SyncStore.shared }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if store.activities.isEmpty {
+                    ContentUnavailableView("No recent activity", systemImage: "clock", description: Text("Completed transfers, errors, conflicts and shared files will appear here."))
+                }
+                ForEach(store.activities) { entry in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(entry.title)
+                            .font(.headline)
+                        if !entry.detail.isEmpty {
+                            Text(entry.detail)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(entry.date.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let folderID = entry.folderID,
+                           store.folders.contains(where: { $0.id == folderID }),
+                           entry.action == "Open folder" {
+                            NavigationLink("Open folder") {
+                                FolderDetailView(folderID: folderID)
+                            }
+                            .accessibilityIdentifier("activity-open-folder-\(folderID)")
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .accessibilityIdentifier("activity-entry-\(entry.id)")
+                }
+            }
+            .navigationTitle("Activity")
+        }
+    }
+}
+
 private struct FolderSelection: Hashable {
     let folderID: String
 }
@@ -125,6 +166,11 @@ struct FolderTarget: Identifiable {
     let deviceID: String
     let name: String
     var id: String { deviceID + "\u{1F}" + name }
+}
+
+private struct PickedFolder: Identifiable {
+    let url: URL
+    var id: String { url.path }
 }
 
 private struct FolderListView: View {
@@ -137,13 +183,25 @@ private struct FolderListView: View {
     @State private var folderTarget: FolderTarget?
     @State private var renamingDevice: SyncthingDevice?
     @State private var renameDraft = ""
+    @State private var showingMyQR = false
+    @State private var showingOtherDevice = false
+    @State private var showingFilesPicker = false
+    @State private var pickedFolder: PickedFolder?
 
     var body: some View {
         NavigationSplitView {
             List(selection: $selectedFolder) {
-                Section("This device") {
-                    DeviceIdentityView(deviceID: store.deviceID)
-                }
+                if store.needsFirstRun {
+                    if store.deviceID.isEmpty {
+                        Section {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .accessibilityIdentifier("first-run-loading")
+                        }
+                    } else {
+                        FirstRunHome(showingMyQR: $showingMyQR, showingOtherDevice: $showingOtherDevice, showingFilesPicker: $showingFilesPicker)
+                    }
+                } else {
                 if store.pendingFolderWarning != nil || !store.pendingDevices.isEmpty || !store.pendingFolders.isEmpty {
                     Section("Pending shares") {
                         if let warning = store.pendingFolderWarning {
@@ -156,10 +214,15 @@ private struct FolderListView: View {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(device.displayName)
-                                    Text(device.id)
-                                        .font(.caption.monospaced())
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                    DisclosureGroup {
+                                        Text(device.id)
+                                            .font(.caption.monospaced())
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .accessibilityIdentifier("pending-device-full-id-\(device.id)")
+                                    } label: {
+                                        Text("Device details").accessibilityIdentifier("device-details-\(device.id)")
+                                    }
                                 }
                                 Spacer()
                                 Button("Accept") {
@@ -196,6 +259,7 @@ private struct FolderListView: View {
                             }
                         }
                         ForEach(store.pendingFolders, id: \.rowID) { folder in
+                            let expectedPath = store.folders.first { $0.id.utf8.elementsEqual(folder.id.utf8) }?.path
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(folder.displayName)
@@ -203,7 +267,9 @@ private struct FolderListView: View {
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button("Accept") { Task { await store.accept(folder) } }
+                                Button("Accept") {
+                                    Task { await store.accept(folder, expectedPath: expectedPath) }
+                                }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
                                     .accessibilityIdentifier("accept-folder-\(folder.id)-\(folder.deviceID)")
@@ -216,10 +282,6 @@ private struct FolderListView: View {
                         }
                     }
                 }
-                ConnectDevicesSection(
-                    onSelectInvite: { invite in reviewInvite = invite },
-                    onAddDevice: { showingAddDevice = true }
-                )
                 Section {
                     if store.folders.isEmpty {
                         ContentUnavailableView("No folders yet", systemImage: "folder.badge.plus", description: Text("Add a folder to start syncing."))
@@ -235,7 +297,8 @@ private struct FolderListView: View {
                                     status: store.statuses[folder.id],
                                     devices: store.devices,
                                     connected: store.connectedDeviceIDs,
-                                    pauseReason: store.isPausedByPolicy(folder.id) ? store.pauseReason : nil
+                                    pauseReason: store.isPausedByPolicy(folder.id) ? store.pauseReason : nil,
+                                    confirmedAt: store.confirmedDate(for: folder.id)
                                 )
                             )
                         }
@@ -259,11 +322,16 @@ private struct FolderListView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(device.displayName)
                                     .accessibilityIdentifier("paired-device-name-\(device.displayName)")
-                                Text(device.deviceID)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                DisclosureGroup {
+                                    Text(device.deviceID)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("paired-device-full-id-\(device.deviceID)")
+                                } label: {
+                                    Text("Device details").accessibilityIdentifier("device-details-\(device.deviceID)")
+                                }
                                 Text(HumanStatus.devicePresence(deviceID: device.deviceID, connected: store.connectedDeviceIDs, lastSeen: store.deviceLastSeen, connectionTypes: store.deviceConnectionTypes))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -295,6 +363,11 @@ private struct FolderListView: View {
                         }
                     }
                 }
+                ConnectDevicesSection(
+                    onSelectInvite: { invite in reviewInvite = invite },
+                    onAddDevice: { showingAddDevice = true }
+                )
+                }
             }
             .navigationTitle("RooSync")
             .refreshable {
@@ -302,6 +375,12 @@ private struct FolderListView: View {
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    if !store.needsFirstRun {
+                        Button { showingMyQR = true } label: {
+                            Label("Show my QR code", systemImage: "qrcode")
+                        }
+                        .accessibilityIdentifier("show-my-qr")
+                    }
                     Button { Task { await store.syncNow() } } label: {
                         Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
                     }
@@ -326,6 +405,37 @@ private struct FolderListView: View {
                 }
             }
             .id(selectedFolder)
+        }
+        .sheet(isPresented: $showingMyQR) {
+            NavigationStack {
+                List {
+                    Section {
+                        DeviceIdentityView(deviceID: store.deviceID)
+                    } footer: {
+                        Text("Let the other device scan this exact QR code. Pairing never shares a folder by itself.")
+                    }
+                }
+                .navigationTitle("Show my QR code")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { showingMyQR = false }
+                            .accessibilityIdentifier("first-run-qr-cancel")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showingOtherDevice) {
+            FirstRunOtherDeviceView()
+        }
+        .fileImporter(isPresented: $showingFilesPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first else { return }
+            pickedFolder = PickedFolder(url: url)
+        }
+        .sheet(item: $pickedFolder) { picked in
+            FilesFirstShareView(url: picked.url) {
+                pickedFolder = nil
+            }
         }
         .sheet(isPresented: $showingAddDevice) {
             AddDeviceView()
@@ -368,7 +478,7 @@ private struct FolderListView: View {
     }
 }
 
-private struct DeviceIdentityView: View {
+struct DeviceIdentityView: View {
     let deviceID: String
 
     var body: some View {
@@ -389,24 +499,31 @@ private struct DeviceIdentityView: View {
     }
 
     private var qrCode: some View {
-        Group {
-            if let image = makeQRCode(deviceID) {
-                Image(uiImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 88, height: 88)
-                    .padding(8)
-                    .background(Color.white)
-                    .accessibilityLabel("QR code for this device")
-                    .accessibilityIdentifier("device-qr-code")
-            } else {
-                Image(systemName: "qrcode")
-                    .font(.system(size: 60))
-                    .frame(width: 88, height: 88)
-                    .foregroundStyle(.secondary)
+        Button {
+            UIPasteboard.general.string = deviceID
+        } label: {
+            Group {
+                if let image = makeQRCode(deviceID) {
+                    Image(uiImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 88, height: 88)
+                        .padding(8)
+                        .background(Color.white)
+                        .accessibilityLabel("QR code for this device")
+                        .accessibilityIdentifier("device-qr-code")
+                } else {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 60))
+                        .frame(width: 88, height: 88)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("device-qr-copy")
+        .accessibilityHint("Copies the full device ID")
     }
 
     private var identityDetails: some View {
@@ -493,15 +610,22 @@ private struct FolderRow: View {
     }
 }
 
-private struct AddDeviceView: View {
+struct AddDeviceView: View {
     @Environment(\.dismiss) private var dismiss
     private var store: SyncStore { SyncStore.shared }
-    @State private var deviceID = ""
+    var onAdded: (() -> Void)?
+    @State private var deviceID: String
     @State private var name = ""
     @State private var address = ""
     @State private var showingScanner = false
     @State private var scannedInvite: PairingInvite?
+    @State private var manualReviewID: String?
     @State private var added: FolderTarget?
+
+    init(initialID: String = "", onAdded: (() -> Void)? = nil) {
+        self.onAdded = onAdded
+        _deviceID = State(initialValue: initialID)
+    }
 
     var body: some View {
         NavigationStack {
@@ -510,6 +634,20 @@ private struct AddDeviceView: View {
                 DeviceFolderPicker(deviceID: added.deviceID, name: added.name, onFinished: { dismiss() })
             } else {
             Form {
+                if let manualReviewID {
+                    Section("Check this device") {
+                        Text(manualReviewID)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("manual-device-full-id")
+                        LabeledContent("Fingerprint", value: String(manualReviewID.replacingOccurrences(of: "-", with: "").prefix(14)))
+                            .accessibilityIdentifier("manual-device-fingerprint")
+                        Text("Compare the full ID with the other device before adding it. No folder is shared by adding a device.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
                 Section("Device") {
                     TextField("Device ID or QR code", text: $deviceID, axis: .vertical)
                         .accessibilityIdentifier("device-id-entry")
@@ -520,12 +658,17 @@ private struct AddDeviceView: View {
                             .foregroundStyle(.red)
                     }
                     TextField("Name", text: $name)
-                    TextField("Address (optional)", text: $address)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    DisclosureGroup {
+                        TextField("Address (optional)", text: $address)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } label: {
+                        Text("Advanced").accessibilityIdentifier("add-device-advanced")
+                    }
                     Button { showingScanner = true } label: {
                         Label("Scan device QR code", systemImage: "qrcode.viewfinder")
                     }
+                }
                 }
                 Section {
                     Text("Only add devices you trust. Device IDs are public identifiers, not passwords.")
@@ -538,9 +681,16 @@ private struct AddDeviceView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: {
+                    Button {
+                        if manualReviewID == nil {
+                            dismiss()
+                        } else {
+                            manualReviewID = nil
+                        }
+                    } label: {
                         Label("Cancel", systemImage: "xmark")
                     }
+                    .accessibilityIdentifier("manual-device-cancel")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -552,10 +702,19 @@ private struct AddDeviceView: View {
                             }
                             return
                         }
+                        if manualReviewID == nil {
+                            manualReviewID = SyncStore.canonicalDeviceID(deviceID)
+                            return
+                        }
+                        let verifiedID = manualReviewID ?? deviceID
                         Task {
                             do {
-                                try await store.addDevice(id: deviceID, name: name, address: address.isEmpty ? nil : address)
-                                added = FolderTarget(deviceID: deviceID, name: nonBlank(name, or: String(deviceID.prefix(7))))
+                                try await store.addDevice(id: verifiedID, name: name, address: address.isEmpty ? nil : address)
+                                if let onAdded {
+                                    onAdded()
+                                } else {
+                                    added = FolderTarget(deviceID: verifiedID, name: nonBlank(name, or: String(verifiedID.prefix(7))))
+                                }
                             } catch {
                                 store.report(error)
                             }
@@ -572,15 +731,19 @@ private struct AddDeviceView: View {
                     deviceID = value
                     showingScanner = false
                     if let invite = try? PairingInvite.parse(value) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        Task { @MainActor in
                             scannedInvite = invite
                         }
                     }
                 }
             }
             .sheet(item: $scannedInvite) { invite in
-                PairingConnectView(invite: invite) {
-                    dismiss()
+                PairingConnectView(invite: invite, showsFolderPicker: onAdded == nil) {
+                    if let onAdded {
+                        onAdded()
+                    } else {
+                        dismiss()
+                    }
                 }
             }
         }
@@ -732,6 +895,207 @@ private struct AddFolderView: View {
     }
 }
 
+private struct TransferSections: View {
+    private var store: SyncStore { SyncStore.shared }
+    let folder: SyncthingFolder
+
+    private var snapshot: TransferSnapshot? { store.transferSnapshots[folder.id] }
+
+    private static let orderChoices: [(String, String)] = [
+        ("random", "Random"),
+        ("alphabetic", "Alphabetic"),
+        ("smallestFirst", "Small files first"),
+        ("largestFirst", "Largest first"),
+        ("oldestFirst", "Oldest first"),
+        ("newestFirst", "Newest first")
+    ]
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
+
+    var body: some View {
+        Section("This iPhone") {
+            LabeledContent("Local state", value: folder.paused ? "Paused" : store.statuses[folder.id]?.summary ?? "Starting")
+                .accessibilityIdentifier("local-transfer-state-\(folder.id)")
+            if let status = store.statuses[folder.id] {
+                if status.needBytes > 0 {
+                    LabeledContent("Missing here", value: ByteCountFormatter.string(fromByteCount: status.needBytes, countStyle: .file))
+                }
+                if status.pullErrors > 0 {
+                    LabeledContent("Errors", value: "\(status.pullErrors)")
+                        .foregroundStyle(.red)
+                }
+            }
+            if let snapshot {
+                HStack {
+                    Text(snapshot.isStale ? "Transfer state is stale" : "Transfer state updated")
+                        .accessibilityIdentifier("transfer-stale-\(folder.id)")
+                    Spacer()
+                    Text(Self.relativeFormatter.localizedString(for: snapshot.fetchedAt, relativeTo: Date()))
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                if let reason = snapshot.staleReason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                Text("Transfer state is unavailable.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        Section("Peers") {
+            if let snapshot, !snapshot.transfer.peers.isEmpty {
+                ForEach(snapshot.transfer.peers) { peer in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(peerDisplayName(peer))
+                            Spacer()
+                            Text(peerStateLabel(visiblePeerState(peer, snapshot: snapshot, folderID: folder.id), peer: peer))
+                                .foregroundStyle(store.peerIsFreshlyConfirmed(peer, folderID: folder.id) ? Color.secondary : Color.orange)
+                                .accessibilityIdentifier("transfer-peer-state-\(peer.deviceID)")
+                        }
+                        if peer.globalBytes > 0 {
+                            ProgressView(value: peerProgress(peer))
+                            Text("\(Int((peerProgress(peer) * 100).rounded()))% present · \(ByteCountFormatter.string(fromByteCount: peer.needBytes, countStyle: .file)) left")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("No shared data yet")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if peer.needItems > 0 || peer.needDeletes > 0 {
+                            Text("\(peer.needItems) items and \(peer.needDeletes) deletions pending")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Sync now") {
+                            Task { _ = await store.syncNow() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("peer-sync-now-\(peer.deviceID)")
+                        .disabled(snapshot.isStale)
+                    }
+                    .padding(.vertical, 3)
+                }
+            } else {
+                Text("No devices are sharing this folder.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        Section("Queue") {
+            if let snapshot, !snapshot.transfer.files.isEmpty {
+                ForEach(snapshot.transfer.files) { file in
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(file.name)
+                                .font(.subheadline)
+                                .lineLimit(2)
+                            Text("\(fileStateLabel(file.state)) · \(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if file.state == "deferred" {
+                                Text("Waiting because the network is metered")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Spacer()
+                        if file.state == "queued" {
+                            Button("Get this next") {
+                                Task { await store.prioritize(file, folderID: folder.id) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("prioritize-file-\(file.name)")
+                            .disabled(snapshot.isStale)
+                        }
+                    }
+                    .accessibilityIdentifier("transfer-file-\(file.name)")
+                }
+                if snapshot.transfer.more {
+                    Text("More files are waiting.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("No files are waiting right now.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        Section("Transfer settings") {
+            Picker("Download order", selection: Binding(
+                get: { snapshot?.transfer.order ?? "random" },
+                set: { order in Task { await store.setTransferOrder(order, folderID: folder.id) } }
+            )) {
+                ForEach(Self.orderChoices, id: \.0) { choice in
+                    Text(choice.1).tag(choice.0)
+                }
+            }
+            .accessibilityIdentifier("transfer-order-picker")
+            .disabled(snapshot?.isStale != false)
+            Toggle("Data saver", isOn: Binding(
+                get: { snapshot?.transfer.dataSaver ?? false },
+                set: { enabled in Task { await store.setDataSaver(enabled, folderID: folder.id) } }
+            ))
+            .accessibilityIdentifier("data-saver-toggle")
+            .disabled(snapshot?.isStale != false)
+            if snapshot?.transfer.metered == true {
+                Text("This network is metered. Files over 10 MB wait when Data saver is on.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func peerDisplayName(_ peer: TransferPeer) -> String {
+        store.devices.first { $0.deviceID.caseInsensitiveCompare(peer.deviceID) == .orderedSame }?.displayName ?? String(peer.deviceID.prefix(7))
+    }
+
+    private func peerProgress(_ peer: TransferPeer) -> Double {
+        guard peer.globalBytes > 0 else { return 1 }
+        return min(1, max(0, Double(peer.globalBytes - min(peer.needBytes, peer.globalBytes)) / Double(peer.globalBytes)))
+    }
+
+    private func visiblePeerState(_ peer: TransferPeer, snapshot: TransferSnapshot, folderID: String) -> String {
+        if store.peerIsFreshlyConfirmed(peer, folderID: folderID) { return "confirmed" }
+        if snapshot.isStale || peer.state == "confirmed" { return "stale" }
+        return peer.state
+    }
+
+    private func peerStateLabel(_ state: String, peer: TransferPeer) -> String {
+        let name = peerDisplayName(peer)
+        return switch state {
+        case "confirmed": "Synced with \(name)"
+        case "pending": "Receiving on \(name)"
+        case "offline", "stale": "Reconnecting to \(name)"
+        case "paused": "Paused on \(name)"
+        case "notSharing": "Accept this folder on \(name)"
+        default: "Unknown state for \(name)"
+        }
+    }
+
+    private func fileStateLabel(_ state: String) -> String {
+        switch state {
+        case "progress": "Downloading"
+        case "queued": "Queued"
+        case "waiting": "Waiting"
+        case "deferred": "Deferred"
+        default: state.capitalized
+        }
+    }
+}
+
 private struct FolderDetailView: View {
     private var store: SyncStore { SyncStore.shared }
     @State private var showingFolderPicker = false
@@ -757,6 +1121,22 @@ private struct FolderDetailView: View {
                         LabeledContent("Path", value: folder.path)
                             .font(.footnote)
                             .textSelection(.enabled)
+                    }
+                    TransferSections(folder: folder)
+                    if store.shareInboxPendingCount > 0 || store.shareInboxFailedCount > 0 {
+                        Section("Shared to RooSync") {
+                            if store.shareInboxPendingCount > 0 {
+                                LabeledContent("Queued files", value: "\(store.shareInboxPendingCount)")
+                                    .accessibilityIdentifier("share-inbox-pending-count")
+                            }
+                            if store.shareInboxFailedCount > 0 {
+                                LabeledContent("Files needing attention", value: "\(store.shareInboxFailedCount)")
+                                Button("Retry failed shares") {
+                                    Task { await store.retrySharedFiles() }
+                                }
+                                .accessibilityIdentifier("retry-failed-shares")
+                            }
+                        }
                     }
                     Section("Actions") {
                         Button(folder.paused ? "Resume syncing" : "Pause syncing", systemImage: folder.paused ? "play.fill" : "pause.fill") {
@@ -841,6 +1221,12 @@ private struct IgnorePatternsView: View {
     @State private var isSaving = false
     @State private var loadState: LoadState = .loading
     let folder: SyncthingFolder
+    private static let presetGroups: [(name: String, lines: [String])] = [
+        ("Obsidian", [".obsidian/workspace*.json", ".obsidian/cache", ".trash"]),
+        ("Documents", [".DS_Store", "desktop.ini", "Thumbs.db"]),
+        ("Photos", ["*.aae", ".DS_Store"]),
+        ("Development", ["node_modules", ".git", "build", "dist", "DerivedData"])
+    ]
     private var isLoaded: Bool {
         if case .loaded = loadState { return true }
         return false
@@ -856,16 +1242,20 @@ private struct IgnorePatternsView: View {
                 }
             }
             Section("Presets") {
-                Button("Obsidian workspace files") { addPreset(".obsidian/workspace*.json") }
-                    .disabled(!isLoaded)
-                Button("Trash folder") { addPreset(".trash") }
-                    .disabled(!isLoaded)
-                Button("macOS metadata") { addPreset(".DS_Store") }
-                    .disabled(!isLoaded)
-                Button("Node modules") { addPreset("node_modules") }
-                    .disabled(!isLoaded)
-                Button("Git metadata") { addPreset(".git") }
-                    .disabled(!isLoaded)
+                ForEach(Self.presetGroups, id: \.name) { preset in
+                    DisclosureGroup {
+                        Text(preset.lines.joined(separator: "\n"))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("ignore-preset-preview-\(preset.name)")
+                        Button("Add preset") { addPresetGroup(preset.lines) }
+                            .disabled(!isLoaded)
+                            .accessibilityIdentifier("ignore-preset-add-\(preset.name)")
+                    } label: {
+                        Text(preset.name)
+                    }
+                }
             }
             Section("One pattern per line") {
                 TextEditor(text: $patterns)
@@ -893,9 +1283,11 @@ private struct IgnorePatternsView: View {
             }
         }
     }
-    private func addPreset(_ value: String) {
+    private func addPresetGroup(_ values: [String]) {
         var lines = patterns.components(separatedBy: .newlines).filter { !$0.isEmpty }
-        if !lines.contains(value) { lines.append(value) }
+        for value in values where !lines.contains(value) {
+            lines.append(value)
+        }
         patterns = lines.joined(separator: "\n")
     }
 
@@ -917,6 +1309,7 @@ private struct ConflictListView: View {
     @State private var conflicts: [ConflictFile] = []
     @State private var scanning = true
     let folder: SyncthingFolder
+
     var body: some View {
         List {
             if scanning {
@@ -942,42 +1335,170 @@ private struct ConflictListView: View {
                 .padding(.vertical, 24)
             }
             ForEach(conflicts) { conflict in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(conflict.url.lastPathComponent).font(.subheadline).textSelection(.enabled)
-                    HStack {
-                        Button("Keep copy") { resolve(conflict, keep: true) }
-                            .buttonStyle(.borderedProminent)
-                        Button("Delete", role: .destructive) { resolve(conflict, keep: false) }
-                            .buttonStyle(.bordered)
-                    }
-                }
-                .padding(.vertical, 4)
+                ConflictResolutionRow(conflict: conflict, folder: folder, onResolved: reload)
             }
         }
         .navigationTitle("Conflicts")
         .onAppear(perform: reload)
     }
+
     private func reload() {
         Task {
-            if let cached = store.cachedConflicts[folder.id] {
-                conflicts = cached
-                scanning = false
-            } else {
-                scanning = true
-            }
-            conflicts = await store.scanConflicts(in: folder)
+            scanning = true
+            let scanned = await store.scanConflicts(in: folder)
+            conflicts = await store.reviewConflicts(scanned)
             scanning = false
         }
     }
-    private func resolve(_ conflict: ConflictFile, keep: Bool) {
+}
+
+private struct ConflictResolutionRow: View {
+    private var store: SyncStore { SyncStore.shared }
+    let conflict: ConflictFile
+    let folder: SyncthingFolder
+    let onResolved: () -> Void
+
+    private var copyIsMine: Bool? { store.conflictCopyIsMine(conflict, in: folder) }
+
+    private var originalActionTitle: String {
+        switch copyIsMine {
+        case .some(true): "Keep theirs"
+        case .some(false): "Keep mine"
+        case nil: "Keep original"
+        }
+    }
+
+    private var copyActionTitle: String {
+        switch copyIsMine {
+        case .some(true): "Keep mine"
+        case .some(false): "Keep theirs"
+        case nil: "Keep conflict copy"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(conflict.originalFileName)
+                .font(.headline)
+                .accessibilityIdentifier("conflict-title-\(conflict.originalFileName)")
+            Text(provenanceText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ConflictVersionPreview(
+                title: originalPreviewTitle,
+                fileName: conflict.originalFileName,
+                size: conflict.originalSize,
+                modifiedAt: conflict.originalModifiedAt,
+                preview: conflict.originalExists ? conflict.previewText(original: true) : nil,
+                missing: !conflict.originalExists
+            )
+            ConflictVersionPreview(
+                title: copyPreviewTitle,
+                fileName: conflict.url.lastPathComponent,
+                size: conflict.conflictSize,
+                modifiedAt: conflict.conflictModifiedAt,
+                preview: conflict.previewText(original: false),
+                missing: false
+            )
+            Text("Keeping one version replaces the other atomically. Keep both keeps the original name and renames the conflict copy without overwriting anything.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button(originalActionTitle) { resolve(.original) }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("conflict-keep-current-\(conflict.url.lastPathComponent)")
+                    .disabled(!conflict.originalExists)
+                Button(copyActionTitle) { resolve(.copy) }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("conflict-keep-copy-version-\(conflict.url.lastPathComponent)")
+                Button("Keep both") { resolve(.both) }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("conflict-keep-both-\(conflict.url.lastPathComponent)")
+            }
+            .font(.subheadline)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var originalPreviewTitle: String {
+        switch copyIsMine {
+        case .some(true): "Their version"
+        case .some(false): "Your version"
+        case nil: "Current version"
+        }
+    }
+
+    private var copyPreviewTitle: String {
+        switch copyIsMine {
+        case .some(true): "Your conflict copy"
+        case .some(false): "Their conflict copy"
+        case nil: "Conflict copy"
+        }
+    }
+
+    private var provenanceText: String {
+        switch copyIsMine {
+        case .some(true):
+            "The other device kept the original name. Your edit is in the conflict copy."
+        case .some(false):
+            "Your edit kept the original name. The other edit is in the conflict copy."
+        case nil:
+            "Compare both files before choosing which one to keep."
+        }
+    }
+
+    private func resolve(_ choice: ConflictChoice) {
         Task {
             do {
-                try await store.resolve(conflict, keep: keep, folderID: folder.id)
+                try await store.resolve(conflict, choice: choice, folderID: folder.id)
             } catch {
                 store.report(error)
             }
-            reload()
+            onResolved()
         }
+    }
+}
+
+private struct ConflictVersionPreview: View {
+    let title: String
+    let fileName: String
+    let size: Int64
+    let modifiedAt: Date?
+    let preview: String?
+    let missing: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+            Text(fileName)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            if missing {
+                Text("This version is missing.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Text("\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))\(modifiedAt.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let preview {
+                    Text(preview)
+                        .font(.caption.monospaced())
+                        .lineLimit(5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                } else {
+                    Text("No text preview is available.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conflict-preview-\(fileName)")
     }
 }
 
@@ -1059,14 +1580,14 @@ private struct NetworkSettingsView: View {
                     }
                 }
                 Section {
-                    Toggle("Find devices on this Wi-Fi", isOn: $draft.discoveryEnabled)
+                    Toggle("Find devices with discovery", isOn: $draft.discoveryEnabled)
                     Toggle("Use relays when a direct link fails", isOn: $draft.relaysEnabled)
                     Toggle("Only sync on this network", isOn: $draft.lanOnly)
                         .accessibilityIdentifier("settings-lan-only")
                 } header: {
                     Text("Finding your devices")
                 } footer: {
-                    Text("When Only sync on this network is on, devices outside your local network can't sync, even over Tailscale.")
+                    Text("Discovery announces your device ID on this network and looks up peers through public servers. Only sync on this network turns off public discovery and relays and blocks peers outside your local network, including over Tailscale.")
                 }
                 Section("Speed") {
                     Picker("Upload", selection: speedBinding(\.maxSendKbps, custom: $uploadCustom)) {
@@ -1093,6 +1614,23 @@ private struct NetworkSettingsView: View {
                         .accessibilityIdentifier("settings-syncthing-logs-link")
                     LabeledContent("Current network", value: store.isCellular ? "Cellular" : "Wi-Fi or other")
                     LabeledContent("Power", value: store.isOnBattery ? "On battery" : "Plugged in")
+                }
+                Section("About") {
+                    HStack(spacing: 12) {
+                        Image("RooSyncLogo", label: Text("RooSync"))
+                            .renderingMode(.original)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .accessibilityIdentifier("settings-logo")
+                        Text("RooSync")
+                            .font(.headline)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityElement(children: .contain)
+                    NavigationLink("Privacy policy") { PrivacyPolicyView() }
+                        .accessibilityIdentifier("settings-privacy-policy")
                 }
                 Section {
                     Button(isSaving ? "Saving\u{2026}" : "Save settings") { save() }
@@ -1133,6 +1671,29 @@ private struct NetworkSettingsView: View {
                 }
             }
         }
+    }
+}
+
+private struct PrivacyPolicyView: View {
+    private static let policy = NSDataAsset(name: "PrivacyPolicy").flatMap { String(data: $0.data, encoding: .utf8) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let policy = Self.policy {
+                    Text(verbatim: policy)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("privacy-policy-text")
+                } else {
+                    Text("The privacy policy could not be read. Contact Roo Industries for a copy.")
+                }
+                Link("Email Roo Industries", destination: URL(string: "mailto:serviroo@rooindustries.com")!)
+                    .accessibilityIdentifier("privacy-contact")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+        }
+        .navigationTitle("Privacy policy")
     }
 }
 
@@ -1199,7 +1760,7 @@ private struct LogsView: View {
     }
 }
 
-private struct QRScannerView: View {
+struct QRScannerView: View {
     @Environment(\.dismiss) private var dismiss
     let onScan: (String) -> Void
 

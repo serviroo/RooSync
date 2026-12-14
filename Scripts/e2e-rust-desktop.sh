@@ -161,7 +161,7 @@ PYEOF
 
 apikey_of() { grep -oPm1 '(?<=<apikey>)[^<]+' "$1/config.xml"; }
 curlconf() {
-	curl -sS --max-time 10 -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2$3" "${@:4}"
+	curl -fsS --max-time 10 -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2$3" "${@:4}"
 }
 wait_gui() {
 	for _ in $(seq 1 100); do
@@ -176,6 +176,52 @@ seed_folder() {
 	curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
 		"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
 		-d "{\"id\":\"$id\",\"label\":\"$id\",\"path\":\"$path\",\"devices\":[]}" >/dev/null
+}
+
+json_get() {
+	curl -fsS --max-time 10 -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2$3"
+}
+
+json_patch() {
+	curl -fsS --max-time 10 -X PATCH -H "X-API-Key: $(apikey_of "$1")" -H 'Content-Type: application/json' "http://127.0.0.1:$2$3" -d "$4"
+}
+
+json_post() {
+	curl -fsS --max-time 10 -X POST -H "X-API-Key: $(apikey_of "$1")" -H 'Content-Type: application/json' "http://127.0.0.1:$2$3" -d "$4"
+}
+
+ensure_team_share_fixture() {
+	mkdir -p "$WORK/data-one" "$WORK/beta-one"
+	FIXTURE_BETA_ID="${BETA_ID:-$(json_get "$BETA_HOME" "$BETA_GUI_PORT" /rest/system/status | jq -r .myID)}"
+	FIXTURE_ALPHA_ID="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/system/status | jq -r .myID)"
+	[ -n "$FIXTURE_BETA_ID" ] && [ -n "$FIXTURE_ALPHA_ID" ] || fail "could not read fixture device IDs"
+	if ! json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/devices | jq -e --arg id "$FIXTURE_BETA_ID" 'any(.[]; .deviceID == $id)' >/dev/null; then
+		json_post "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/devices "{\"deviceID\":\"$FIXTURE_BETA_ID\",\"name\":\"e2e-beta\",\"addresses\":[\"tcp://[$BETA_IP6]:22000\"]}" >/dev/null || fail "could not add beta as a fixture device"
+	fi
+	if ! json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e --arg id "$FIXTURE_BETA_ID" 'any(.[]; .id == "team/notes-one" and any(.devices[]; .deviceID == $id))' >/dev/null; then
+		if json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e 'any(.[]; .id == "team/notes-one")' >/dev/null; then
+			fail "team/notes-one exists without beta; run the pairing lane before dependent lanes"
+		fi
+		json_post "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders "{\"id\":\"team/notes-one\",\"label\":\"team/notes-one\",\"path\":\"$WORK/data-one\",\"devices\":[{\"deviceID\":\"$FIXTURE_BETA_ID\"}]}" >/dev/null || fail "could not seed the alpha transfer folder"
+	fi
+	if ! json_get "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders | jq -e 'any(.[]; .id == "team/notes-one")' >/dev/null; then
+		json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders "{\"id\":\"team/notes-one\",\"label\":\"team/notes-one\",\"path\":\"$WORK/beta-one\",\"devices\":[{\"deviceID\":\"$FIXTURE_ALPHA_ID\"}]}" >/dev/null || fail "beta fixture did not accept team/notes-one"
+	fi
+	BETA_ID="$FIXTURE_BETA_ID"
+	ALPHA_ID="$FIXTURE_ALPHA_ID"
+}
+
+wait_json() {
+	local description="$1" home="$2" port="$3" path="$4" filter="$5" timeout="${6:-30}"
+	local deadline=$(( $(date +%s) + timeout ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		if curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$home")" "http://127.0.0.1:$port$path" 2>/dev/null | jq -e "$filter" >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 1
+	done
+	echo "timed out waiting for $description" >&2
+	return 1
 }
 
 check_folder_states() {
@@ -292,8 +338,7 @@ def click_acc(acc):
     try:
         for a in range(acc.get_n_actions()):
             if acc.get_action_name(a) == "click":
-                acc.do_action(a)
-                return True
+                return bool(acc.do_action(a))
     except Exception:
         pass
     return False
@@ -476,6 +521,8 @@ PIDS+=($!)
 
 wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || { tail -20 "$WORK/alpha.log"; fail "alpha engine did not come up"; }
 wait_gui "$BETA_HOME" "$BETA_GUI_PORT" || fail "beta engine did not come up"
+BETA_ID_FIXTURE="$(json_get "$BETA_HOME" "$BETA_GUI_PORT" /rest/system/status | jq -er .myID)"
+json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$BETA_ID_FIXTURE" '{"name":"e2e-beta"}' >/dev/null || fail "could not name the beta fixture"
 echo "engines up"
 ALPHA_ID_FIXTURE="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Content-Type: application/json' \
@@ -485,6 +532,36 @@ curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$BETA_HOME")" -H 'Cont
 
 export PATH="$FIXBIN:$PATH"
 export ROOSYNC_ENGINE="$SYNCTHING_BIN"
+
+if want_lane "first run and qr"; then
+say "lane: first run and qr"
+start_ui_stack
+launch_window
+DRV wait_text "Where are your files?" 20 || fail "no first-run choices"
+DRV wait_text "e2e-beta" 20 || fail "nearby device missing on first run"
+DRV assert_text "On this computer" || fail "no local folder choice"
+DRV assert_text "On another device" || fail "no remote folder choice"
+if command -v import >/dev/null 2>&1; then
+	FIRST_RUN_WIN="$(xdotool search --onlyvisible --name '^RooSync' 2>/dev/null | head -1)"
+	[ -n "$FIRST_RUN_WIN" ] && import -window "$FIRST_RUN_WIN" "$EVIDENCE/first-run.png" 2>/dev/null || true
+fi
+DRV dump > "$WORK/first-run.txt"
+awk '
+/Where are your files\?/ { start = NR }
+tolower($0) ~ /nearby on tailscale/ { nearby = NR }
+END { exit !(start && start < nearby) }
+' "$WORK/first-run.txt" || fail "nearby devices pushed first-run choices down"
+[ "$(grep -Fc 'Show my QR code' "$WORK/first-run.txt")" = 1 ] || fail "expected one QR action"
+DRV click "Show my QR code" || fail "first-run QR action did not open"
+DRV wait_text "Advanced invite details" 15 || fail "first-run QR sheet missing"
+DRV click "Cancel" || fail "could not close the first-run QR sheet"
+DRV assert_no_text "Advanced invite details" || fail "first-run QR sheet remained"
+DRV assert_text "Where are your files?" || fail "QR cancel lost first-run choices"
+json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e 'length == 0' >/dev/null || fail "QR shared a folder"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "first run and qr"
+fi
 
 if want_lane "invite generation"; then
 say "lane: invite generation"
@@ -1076,7 +1153,7 @@ say "lane: pairing and folder sharing"
 seed_folder "team/notes-one" "$WORK/data-one"
 seed_folder "folder-two" "$WORK/data-two"
 seed_folder "folder-three" "$WORK/data-three"
-BETA_ID="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$BETA_HOME")" "http://127.0.0.1:$BETA_GUI_PORT/rest/system/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+BETA_ID="$BETA_ID_FIXTURE"
 echo "beta id: $BETA_ID"
 start_ui_stack
 launch_window
@@ -1089,6 +1166,7 @@ DRV click "Connect" || fail "could not confirm the review"
 DRV wait_text "Which folders should" 60 || { DRV dump; fail "choose folders never appeared after connecting"; }
 DRV click "Not now" || fail "could not pick Not now"
 sleep 2
+json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e --arg id "$BETA_ID" 'all(.[]; any(.devices[]?; .deviceID == $id) | not)' >/dev/null || fail "connecting alone shared a folder before an explicit Share"
 python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'PAIRASSERTEOF'
 import json, subprocess, sys
 home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1183,11 +1261,368 @@ assert beta in ids2, f"folder-two missing beta: {ids2}"
 print("exact folder membership: slash folder and folder-two shared plaintext")
 SHAREASSERTEOF
 [ $? = 0 ] || fail "encryption assertions failed"
+DRV click "Folders" || fail "could not open folders after sharing team/notes-one"
+wait_json "beta learned by name" "$ALPHA_HOME" "$ALPHA_GUI_PORT" "/rest/config/devices/$BETA_ID" '.name == "e2e-beta"' || fail "the sender did not learn the beta engine name"
+DRV wait_text "Accept team/notes-one on e2e-beta" 30 || { DRV dump; fail "folder card did not ask for beta acceptance before beta accepted"; }
+DRV wait_text "Accept folder-two on e2e-beta" 30 || { DRV dump; fail "Second offer did not show the acceptance action"; }
+ALPHA_ID="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/system/status | jq -r .myID)"
+mkdir -p "$WORK/beta-one"
+json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders "$(jq -nc --arg path "$WORK/beta-one" --arg id "$ALPHA_ID" '{id:"team/notes-one",label:"team/notes-one",path:$path,devices:[{deviceID:$id}]}')" >/dev/null || fail "beta REST fixture could not accept team/notes-one"
+printf 'first useful note\n' > "$WORK/beta-one/note.txt"
+curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -X POST >/dev/null 2>&1 || true
+curlconf "$BETA_HOME" "$BETA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -X POST >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do
+	[ -f "$WORK/data-one/note.txt" ] && cmp -s "$WORK/beta-one/note.txt" "$WORK/data-one/note.txt" && break
+	sleep 1
+done
+cmp -s "$WORK/beta-one/note.txt" "$WORK/data-one/note.txt" || fail "beta note bytes never arrived unchanged on alpha"
+for _ in $(seq 1 45); do
+	TRANSFER_STATE="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r --arg id "$BETA_ID" '.peers[]? | select(.deviceID == $id) | .state' 2>/dev/null | head -1)"
+	[ "$TRANSFER_STATE" = "confirmed" ] && break
+	sleep 1
+done
+[ "$TRANSFER_STATE" = "confirmed" ] || fail "engine never reported a fresh confirmed peer after beta accepted (state: ${TRANSFER_STATE:-missing})"
+FOLDER_TWO_STATE="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=folder-two' -f 2>/dev/null | jq -r --arg id "$BETA_ID" '.peers[]? | select(.deviceID == $id) | .state' 2>/dev/null | head -1)"
+[ "$FOLDER_TWO_STATE" = "notSharing" ] || fail "second offer did not remain pending after slash folder acceptance (state: ${FOLDER_TWO_STATE:-missing})"
+DRV wait_text "Accept folder-two on e2e-beta" 10 || { DRV dump; fail "second offer acceptance disappeared after slash folder acceptance"; }
+DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "sender UI never showed Synced with e2e-beta"; }
 kill "$WIN_PID" 2>/dev/null
 wait "$WIN_PID" 2>/dev/null || true
 green "pairing and folder sharing"
 fi
 
+
+
+if want_lane "transfers offline priority qr and activity"; then
+say "lane: transfers offline priority qr and activity"
+open_transfers() {
+	DRV click "More actions for folder team/notes-one" \
+		&& DRV wait_text "Transfers" 10 \
+		&& DRV click "Transfers" \
+		&& DRV wait_text "Transfers in team/notes-one" 10 || {
+		DRV dump
+		fail "could not open transfers"
+	}
+}
+ensure_team_share_fixture
+mkdir -p "$WORK/data-one" "$WORK/beta-one"
+printf 'seed bytes\n' > "$WORK/beta-one/seed-note.txt"
+curlconf "$BETA_HOME" "$BETA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -X POST >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do
+	[ -f "$WORK/data-one/seed-note.txt" ] && cmp -s "$WORK/beta-one/seed-note.txt" "$WORK/data-one/seed-note.txt" && break
+	sleep 1
+done
+cmp -s "$WORK/beta-one/seed-note.txt" "$WORK/data-one/seed-note.txt" || fail "initial transfer fixture bytes never reached alpha"
+start_ui_stack
+launch_window
+DRV click "Folders" || fail "could not open folders for transfer tests"
+DRV wait_text "team/notes-one" 20 || { DRV dump; fail "team/notes-one missing before transfer tests"; }
+
+printf 'delete me while offline\n' > "$WORK/data-one/delete-me.txt"
+curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -f -X POST >/dev/null || fail "could not scan the pre-disconnect delete fixture"
+DELETE_SEEDED=0
+for _ in $(seq 1 45); do
+	[ -f "$WORK/beta-one/delete-me.txt" ] && cmp -s "$WORK/data-one/delete-me.txt" "$WORK/beta-one/delete-me.txt" && { DELETE_SEEDED=1; break; }
+	sleep 1
+done
+[ "$DELETE_SEEDED" = 1 ] || fail "delete fixture never reached beta before disconnect"
+json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$ALPHA_ID" '{"paused":true}' >/dev/null || fail "could not disconnect only the beta side"
+OFFLINE=0
+for _ in $(seq 1 40); do
+	if curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/system/connections -f 2>/dev/null | jq -e --arg id "$BETA_ID" '.connections[$id].connected == false' >/dev/null 2>&1; then
+		OFFLINE=1
+		break
+	fi
+	sleep 1
+done
+[ "$OFFLINE" = 1 ] || fail "alpha never reported a real offline beta connection"
+printf 'alpha offline edit\n' > "$WORK/data-one/alpha-offline.txt"
+printf 'beta offline edit\n' > "$WORK/beta-one/beta-offline.txt"
+printf 'offline replacement\n' > "$WORK/data-one/seed-note.txt"
+rm -f "$WORK/data-one/delete-me.txt"
+curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -f -X POST >/dev/null || fail "could not scan alpha offline changes"
+curlconf "$BETA_HOME" "$BETA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -f -X POST >/dev/null || fail "could not scan beta offline changes"
+DRV wait_text "Reconnecting to e2e-beta" 40 || { DRV dump; fail "offline folder row did not show Reconnecting to e2e-beta"; }
+DRV assert_no_text "Synced with e2e-beta" || { DRV dump; fail "UI still showed a confirmed peer while beta was offline"; }
+STATUS_OUT="$(STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" status 2>&1)" || fail "roosync status failed while beta was offline"
+printf '%s' "$STATUS_OUT" | grep -q "Reconnecting to e2e-beta" || fail "CLI status did not show the offline reconnecting state: $STATUS_OUT"
+printf '%s' "$STATUS_OUT" | grep -q "Synced with e2e-beta" && fail "CLI status still claimed a confirmed peer while offline: $STATUS_OUT"
+PENDING_DELETE=0
+for _ in $(seq 1 30); do
+	NEED_DELETES="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r --arg id "$BETA_ID" '.peers[]? | select(.deviceID == $id) | .needDeletes' 2>/dev/null | head -1)"
+	[ "${NEED_DELETES:-0}" -gt 0 ] 2>/dev/null && { PENDING_DELETE=1; break; }
+	sleep 1
+done
+[ "$PENDING_DELETE" = 1 ] || fail "engine did not retain the offline delete as pending for beta"
+DRV wait_text "last known" 20 || { DRV dump; fail "offline peer state did not retain visible last-known pending work"; }
+
+json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$ALPHA_ID" '{"paused":false}' >/dev/null || fail "could not reconnect the beta side"
+for _ in $(seq 1 90); do
+	[ -f "$WORK/beta-one/alpha-offline.txt" ] && [ -f "$WORK/data-one/beta-offline.txt" ] \
+		&& cmp -s "$WORK/data-one/alpha-offline.txt" "$WORK/beta-one/alpha-offline.txt" \
+		&& cmp -s "$WORK/beta-one/beta-offline.txt" "$WORK/data-one/beta-offline.txt" \
+		&& cmp -s "$WORK/data-one/seed-note.txt" "$WORK/beta-one/seed-note.txt" \
+		&& [ ! -e "$WORK/beta-one/delete-me.txt" ] && [ ! -e "$WORK/data-one/delete-me.txt" ] && break
+	sleep 1
+done
+cmp -s "$WORK/data-one/alpha-offline.txt" "$WORK/beta-one/alpha-offline.txt" || fail "alpha offline edit bytes did not reach beta after reconnect"
+cmp -s "$WORK/beta-one/beta-offline.txt" "$WORK/data-one/beta-offline.txt" || fail "beta offline edit bytes did not reach alpha after reconnect"
+cmp -s "$WORK/data-one/seed-note.txt" "$WORK/beta-one/seed-note.txt" || fail "offline replacement bytes differ after reconnect"
+[ ! -e "$WORK/beta-one/delete-me.txt" ] || fail "offline deletion did not propagate to beta"
+[ ! -e "$WORK/data-one/delete-me.txt" ] || fail "offline deletion reappeared on alpha"
+CONFIRMED=0
+for _ in $(seq 1 60); do
+	TRANSFER_STATE="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r --arg id "$BETA_ID" '.peers[]? | select(.deviceID == $id) | .state' 2>/dev/null | head -1)"
+	[ "$TRANSFER_STATE" = "confirmed" ] && { CONFIRMED=1; break; }
+	sleep 1
+done
+[ "$CONFIRMED" = 1 ] || fail "confirmation never renewed after reconnect (state: ${TRANSFER_STATE:-missing})"
+DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "UI never renewed Synced with e2e-beta after reconnect"; }
+
+open_transfers
+DRV click "Small files first" || { DRV dump; fail "could not click Small files first"; }
+ORDER_OK=0
+for _ in $(seq 1 20); do
+	ORDER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .order 2>/dev/null)"
+	[ "$ORDER_NOW" = "smallestFirst" ] && { ORDER_OK=1; break; }
+	sleep 1
+done
+[ "$ORDER_OK" = 1 ] || fail "Small files first did not persist as smallestFirst (got: ${ORDER_NOW:-missing})"
+DRV click "Data saver" || { DRV dump; fail "could not enable Data saver"; }
+SAVER_ON=0
+for _ in $(seq 1 20); do
+	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
+	[ "$SAVER_NOW" = "true" ] && { SAVER_ON=1; break; }
+	sleep 1
+done
+[ "$SAVER_ON" = 1 ] || fail "Data saver did not persist on (got: ${SAVER_NOW:-missing})"
+DRV click "Data saver" || { DRV dump; fail "could not disable Data saver"; }
+SAVER_OFF=0
+for _ in $(seq 1 20); do
+	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
+	[ "$SAVER_NOW" = "false" ] && { SAVER_OFF=1; break; }
+	sleep 1
+done
+[ "$SAVER_OFF" = 1 ] || fail "Data saver did not persist off (got: ${SAVER_NOW:-missing})"
+DRV click "Close" || fail "could not close the transfers modal"
+DRV assert_no_text "Ignore patterns for team/notes-one" || fail "Folder menu remained open after selecting Transfers"
+open_transfers
+DRV click "Close" || fail "Could not dismiss reopened transfers"
+
+DRV click "Settings" || fail "could not open settings for the metered override"
+DRV click_prefix "Treat this connection as metered" || { DRV dump; fail "could not open the metered connection chooser"; }
+DRV click "Metered" || { DRV dump; fail "could not choose Metered"; }
+METERED_ON=0
+for _ in $(seq 1 30); do
+	METERED_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .metered 2>/dev/null)"
+	[ "$METERED_NOW" = "true" ] && { METERED_ON=1; break; }
+	sleep 1
+done
+[ "$METERED_ON" = 1 ] || fail "the engine never saw the forced metered connection"
+DRV click "Folders" || fail "could not return to folders for the metered transfer test"
+open_transfers
+DRV click "Data saver" || { DRV dump; fail "could not enable Data saver for the metered test"; }
+SAVER_ON=0
+for _ in $(seq 1 20); do
+	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
+	[ "$SAVER_NOW" = "true" ] && { SAVER_ON=1; break; }
+	sleep 1
+done
+[ "$SAVER_ON" = 1 ] || fail "Data saver did not persist on for the metered test"
+DRV click "Close" || fail "could not close the metered transfer settings"
+
+dd if=/dev/urandom of="$WORK/beta-one/metered-video.bin" bs=1M count=12 status=none || fail "could not seed the metered video fixture"
+dd if=/dev/zero of="$WORK/beta-one/metered-note.txt" bs=4K count=1 status=none || fail "could not seed the metered note fixture"
+curlconf "$BETA_HOME" "$BETA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -f -X POST >/dev/null || fail "could not scan the metered fixtures"
+NOTE_SYNCED=0
+for _ in $(seq 1 60); do
+	[ -f "$WORK/data-one/metered-note.txt" ] && cmp -s "$WORK/beta-one/metered-note.txt" "$WORK/data-one/metered-note.txt" && { NOTE_SYNCED=1; break; }
+	sleep 1
+done
+[ "$NOTE_SYNCED" = 1 ] || fail "the small metered note never synced"
+DEFERRED_OK=0
+for _ in $(seq 1 30); do
+	TRANSFER_JSON="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one&perpage=500' -f 2>/dev/null)"
+	VIDEO_STATE="$(printf '%s' "$TRANSFER_JSON" | jq -r '.files[]? | select(.name == "metered-video.bin") | .state' 2>/dev/null | head -1)"
+	PEER_STATE="$(printf '%s' "$TRANSFER_JSON" | jq -r --arg id "$BETA_ID" '.peers[]? | select(.deviceID == $id) | .state' 2>/dev/null | head -1)"
+	[ "$VIDEO_STATE" = "deferred" ] && [ "$PEER_STATE" = "pending" ] && { DEFERRED_OK=1; break; }
+	sleep 1
+done
+[ "$DEFERRED_OK" = 1 ] || fail "metered video was not deferred in REST or the peer was still confirmed (video: ${VIDEO_STATE:-missing}, peer: ${PEER_STATE:-missing})"
+[ ! -f "$WORK/data-one/metered-video.bin" ] || fail "the full metered video appeared while Data saver was on"
+open_transfers
+DRV wait_text "metered-video.bin" 15 || { DRV dump; fail "deferred video never rendered in the transfers modal"; }
+DRV wait_text "deferred" 10 || { DRV dump; fail "deferred video state was not visible in the transfers modal"; }
+DRV click "Close" || fail "could not close deferred transfer visibility"
+
+DRV click "Settings" || fail "could not reopen settings for the unmetered override"
+DRV click_prefix "Treat this connection as metered" || { DRV dump; fail "could not reopen the metered connection chooser"; }
+DRV click "Not metered" || { DRV dump; fail "could not choose Not metered"; }
+VIDEO_SYNCED=0
+for _ in $(seq 1 120); do
+	[ -f "$WORK/data-one/metered-video.bin" ] && cmp -s "$WORK/beta-one/metered-video.bin" "$WORK/data-one/metered-video.bin" && { VIDEO_SYNCED=1; break; }
+	sleep 1
+done
+[ "$VIDEO_SYNCED" = 1 ] || fail "the deferred video never synced after switching to Not metered"
+DRV click_prefix "Treat this connection as metered" || { DRV dump; fail "could not reopen the metered chooser for reset"; }
+DRV click "Automatic" || { DRV dump; fail "could not reset the connection cost to Automatic"; }
+DRV click "Folders" || fail "could not return to folders after the metered test"
+DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "resumed delivery never reached peer confirmation"; }
+open_transfers
+DRV click "Data saver" || { DRV dump; fail "could not reset Data saver"; }
+SAVER_OFF=0
+for _ in $(seq 1 20); do
+	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
+	[ "$SAVER_NOW" = "false" ] && { SAVER_OFF=1; break; }
+	sleep 1
+done
+[ "$SAVER_OFF" = 1 ] || fail "Data saver did not reset before the priority fixture"
+DRV click "Close" || fail "could not close transfers after resetting Data saver"
+
+ORIGINAL_OPTIONS="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/options)" || fail "could not read original alpha options"
+json_patch "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/options '{"maxRecvKbps":32,"limitBandwidthInLan":true}' >/dev/null || fail "could not apply the receive cap fixture"
+curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/folder?folder=team%2Fnotes-one' -f -X PATCH -H 'Content-Type: application/json' -d '{"order":"alphabetic"}' >/dev/null || fail "could not set deterministic queue order"
+json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$ALPHA_ID" '{"paused":true}' >/dev/null || fail "could not pause beta for queue seeding"
+dd if=/dev/urandom of="$WORK/beta-one/a-active.bin" bs=1M count=40 status=none || fail "could not seed the active file"
+dd if=/dev/urandom of="$WORK/beta-one/b-queue-02.bin" bs=1M count=40 status=none || fail "could not seed queued file 02"
+for queue_index in 03 04 05 06 07 08; do
+	dd if=/dev/urandom of="$WORK/beta-one/b-queue-$queue_index.bin" bs=512K count=1 status=none || fail "could not seed queued file $queue_index"
+done
+curlconf "$BETA_HOME" "$BETA_GUI_PORT" '/rest/db/scan?folder=team%2Fnotes-one' -X POST >/dev/null || fail "could not index the queue fixture"
+for file in "$WORK"/beta-one/a-active.bin "$WORK"/beta-one/b-queue-*.bin; do
+	wait_json "indexed ${file##*/}" "$BETA_HOME" "$BETA_GUI_PORT" "/rest/db/file?folder=team%2Fnotes-one&file=${file##*/}" ".local.size == $(stat -c %s "$file")" || fail "queue file not indexed before reconnect"
+done
+EVENTS_BASELINE="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/events?since=0&timeout=0' -f)" || fail "could not read the event baseline"
+EVENT_SINCE="$(printf '%s' "$EVENTS_BASELINE" | jq -er 'if type == "array" and length > 0 then (map(.id) | max) else error("events response was empty or not an array") end')" || fail "event baseline was not valid events JSON"
+json_patch "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/devices/$ALPHA_ID" '{"paused":false}' >/dev/null || fail "could not unpause beta after queue seeding"
+QUEUE_READY=0
+for _ in $(seq 1 45); do
+	QUEUE_JSON="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one&perpage=500' -f 2>/dev/null)"
+	QUEUED_COUNT="$(printf '%s' "$QUEUE_JSON" | jq -r '[.files[]? | select(.state == "queued")] | length' 2>/dev/null)"
+	ACTIVE_NAME="$(printf '%s' "$QUEUE_JSON" | jq -r '[.files[]? | select(.state == "progress") | .name] | first // ""' 2>/dev/null)"
+	[ "${QUEUED_COUNT:-0}" -gt 1 ] 2>/dev/null && [ -n "$ACTIVE_NAME" ] && { QUEUE_READY=1; break; }
+	sleep 1
+done
+[ "$QUEUE_READY" = 1 ] || fail "limited-link fixture never produced an active file with queued items behind it"
+TARGET_FILE="$(printf '%s' "$QUEUE_JSON" | jq -r '[.files[]? | select(.state == "queued") | .name] | last // ""')"
+[ -n "$TARGET_FILE" ] || fail "could not choose the last real queued item"
+open_transfers
+DRV wait_text "$TARGET_FILE" 15 || { DRV dump; fail "queued target never rendered in the transfers modal"; }
+DRV click "Get this next $TARGET_FILE" || { DRV dump; fail "could not click Get this next for $TARGET_FILE"; }
+PRIORITY_OK=0
+for _ in $(seq 1 25); do
+	NOW_JSON="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one&perpage=500' -f 2>/dev/null)"
+	TARGET_STATE="$(printf '%s' "$NOW_JSON" | jq -r --arg file "$TARGET_FILE" '.files[]? | select(.name == $file) | .state' 2>/dev/null | head -1)"
+	FIRST_WAITING="$(printf '%s' "$NOW_JSON" | jq -r '[.files[]? | select(.state == "queued" or .state == "waiting") | .name] | first // ""' 2>/dev/null)"
+	ACTIVE_NOW="$(printf '%s' "$NOW_JSON" | jq -r '[.files[]? | select(.state == "progress") | .name] | first // ""' 2>/dev/null)"
+	if [ "$TARGET_STATE" = "progress" ] || [ "$FIRST_WAITING" = "$TARGET_FILE" ]; then
+		PRIORITY_OK=1
+		break
+	fi
+	sleep 1
+done
+[ "$PRIORITY_OK" = 1 ] || fail "Get this next never moved $TARGET_FILE to the front or started it"
+if [ -n "$ACTIVE_NAME" ] && [ "$ACTIVE_NOW" != "$ACTIVE_NAME" ]; then
+	cmp -s "$WORK/beta-one/$ACTIVE_NAME" "$WORK/data-one/$ACTIVE_NAME" || fail "the active file was interrupted and neither stayed active nor finished intact"
+fi
+curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/options -f -X PUT -H 'Content-Type: application/json' -d "$ORIGINAL_OPTIONS" >/dev/null || fail "could not restore the original alpha options"
+for _ in $(seq 1 120); do
+	ALL_MATCH=1
+	for file in "$WORK"/beta-one/a-active.bin "$WORK"/beta-one/b-queue-*.bin; do
+		base="$(basename "$file")"
+		[ -f "$WORK/data-one/$base" ] && cmp -s "$file" "$WORK/data-one/$base" || { ALL_MATCH=0; break; }
+	done
+	[ "$ALL_MATCH" = 1 ] && break
+	sleep 1
+done
+for file in "$WORK"/beta-one/a-active.bin "$WORK"/beta-one/b-queue-*.bin; do
+	base="$(basename "$file")"
+	cmp -s "$file" "$WORK/data-one/$base" || fail "hash/byte mismatch after priority sync for $base"
+done
+curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" "/rest/events?since=$EVENT_SINCE&timeout=0" -f 2>/dev/null | jq -e 'map(select(.type == "ItemStarted" or .type == "ItemFinished") | select(.data.folder == "team/notes-one")) as $events |
+	any($events[]; .type == "ItemFinished" and .data.item == "a-active.bin") and
+	all($events[] | select(.type == "ItemFinished"); (.data.error // "") == "") and
+	([$events[] | select(.type == "ItemStarted" and .data.item == "a-active.bin")] | length == 1)' >/dev/null 2>&1 || fail "event stream did not show one clean a-active.bin start and failure-free fixture finishes"
+
+DRV click "Close" || fail "could not close transfers before the activity check"
+DRV click "Activity" || fail "could not open the activity screen"
+DRV wait_text "Copied a-active.bin" 30 || { DRV dump; fail "activity feed did not record the copied file"; }
+DRV click "Devices" || fail "could not open devices for QR cancel"
+DRV wait_text "Show my QR code" 15 || { DRV dump; fail "devices did not show Show my QR code"; }
+DRV click "Show my QR code" || fail "could not open the QR modal"
+DRV wait_text "Advanced invite details" 15 || { DRV dump; fail "QR modal never appeared"; }
+DRV click "Cancel" || fail "could not cancel the QR modal"
+DRV assert_no_text "Advanced invite details" || fail "QR modal did not close on Cancel"
+DRV wait_text "Copy invite link" 10 || fail "did not return to the invite controls"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "transfers offline priority qr and activity"
+fi
+
+if want_lane "pending offer isolation"; then
+say "lane: pending offer isolation"
+ensure_team_share_fixture
+start_ui_stack
+launch_window
+DRV click "Devices" || fail "could not open the devices tab for pending offers"
+OFFER_BASE="$HOME"
+ORIGINAL_DEFAULT_PATH="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/defaults/folder | jq -r '.path // empty')" \
+	|| fail "could not read the default folder settings"
+json_patch "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/defaults/folder \
+	"$(jq -nc --arg path "$OFFER_BASE" '{path:$path}')" \
+	>/dev/null || fail "could not bind the pending-offer base"
+mkdir -p "$OFFER_BASE/Shared notes" "$WORK/safe-peer"
+printf 'private\n' > "$OFFER_BASE/Shared notes/private.md"
+json_post "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders \
+	"$(jq -nc --arg path "$OFFER_BASE/Shared notes (2)" \
+		'{id:"reserved",label:"Reserved",path:$path,paused:true,devices:[]}')" \
+	>/dev/null || fail "could not reserve the paused share"
+[ ! -e "$OFFER_BASE/Shared notes (2)" ] || fail "reserved directory wasn't missing"
+printf 'only shared bytes\n' > "$WORK/safe-peer/note.md"
+json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders \
+	"$(jq -nc --arg path "$WORK/safe-peer" --arg dev "$ALPHA_ID" \
+		'{id:"safe-offer",label:"Shared notes",path:$path,devices:[{deviceID:$dev}]}')" \
+	>/dev/null || fail "could not offer the safe shared-notes folder"
+DRV wait_text "Accept folder safe-offer" 30 || { DRV dump; fail "safe offer accept action missing"; }
+DRV click "Accept folder safe-offer" || fail "could not accept the safe offer"
+wait_json "distinct local directory" "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders \
+	'any(.[]; .id == "safe-offer" and (.path | endswith("/Shared notes (3)")))' \
+	|| fail "safe offer did not choose a distinct local directory"
+for _ in $(seq 1 30); do
+	cmp -s "$WORK/safe-peer/note.md" "$OFFER_BASE/Shared notes (3)/note.md" && break
+	sleep 1
+done
+cmp -s "$WORK/safe-peer/note.md" "$OFFER_BASE/Shared notes (3)/note.md" || fail "offer bytes did not arrive separately"
+[ ! -e "$WORK/safe-peer/private.md" ] || fail "unrelated private file reached the sender"
+[ ! -e "$OFFER_BASE/Shared notes (2)" ] || fail "accept recreated a paused share"
+[ "$(cat "$OFFER_BASE/Shared notes/private.md")" = "private" ] || fail "preexisting directory bytes changed"
+json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e --arg path "$OFFER_BASE/Shared notes" 'all(.[]; .path != $path)' >/dev/null || fail "preexisting directory was shared"
+for offer in $'caf\xc3\xa9-guard' $'cafe\xcc\x81-guard'; do
+	mkdir -p "$WORK/$offer"
+	json_post "$BETA_HOME" "$BETA_GUI_PORT" /rest/config/folders \
+		"$(jq -nc --arg id "$offer" --arg path "$WORK/$offer" --arg dev "$ALPHA_ID" \
+			'{id:$id,label:$id,path:$path,devices:[{deviceID:$dev}]}')" \
+		>/dev/null || fail "could not offer normalized-collision folder"
+done
+DRV wait_text "Folder IDs differ only by Unicode normalization" 30 || { DRV dump; fail "normalization warning missing"; }
+DRV assert_no_text 'Accept folder caf' || fail "ambiguous offer still had an accept action"
+DRV assert_no_text 'Dismiss folder caf' || fail "ambiguous offer still had a dismiss action"
+for offer in $'caf\xc3\xa9-guard' $'cafe\xcc\x81-guard'; do
+	encoded_offer="$(jq -rn --arg value "$offer" '$value | @uri')"
+	curlconf "$BETA_HOME" "$BETA_GUI_PORT" "/rest/config/folders/$encoded_offer" -f -X DELETE \
+		>/dev/null || fail "could not withdraw normalized-collision folder"
+	offer_json="$(jq -nc --arg value "$offer" '$value')"
+	wait_json "withdrawn collision offer" "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/roosync/v1/snapshot \
+		"(.pendingFolders // {}) | has($offer_json) | not" 30 \
+		|| fail "normalized-collision offer remained pending"
+done
+json_patch "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/defaults/folder \
+	"$(jq -nc --arg path "$ORIGINAL_DEFAULT_PATH" '{path:$path}')" \
+	>/dev/null || fail "could not restore the default folder settings"
+kill "$WIN_PID" 2>/dev/null
+wait "$WIN_PID" 2>/dev/null || true
+green "pending offer isolation"
+fi
 
 if want_lane "presence rename and folder status"; then
 say "lane: presence rename and folder status"
@@ -1278,24 +1713,39 @@ done
 [ "$PAUSED" = "False" ] || fail "folder-three never reported unpaused in the engine config"
 DRV wait_text "Pause folder-three" 15 || { DRV dump; fail "pause button never came back after resuming"; }
 
-printf 'keep me\n' > "$WORK/data-three/note.sync-conflict-20261210-120000-ABCDEFG.md"
-printf 'delete me\n' > "$WORK/data-three/drop.sync-conflict-20261210-120001-ABCDEFG.md"
+CONFLICT_ALPHA_ID="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/system/status | jq -r .myID)"
+CONFLICT_ALPHA_SHORT="$(printf '%s' "$CONFLICT_ALPHA_ID" | tr -d '-' | cut -c1-7 | tr '[:lower:]' '[:upper:]')"
+printf 'mine original bytes\n' > "$WORK/data-three/original.txt"
+printf 'incoming copy bytes\n' > "$WORK/data-three/original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt"
+printf 'stale original bytes\n' > "$WORK/data-three/copy.txt"
+printf 'replacement copy bytes\n' > "$WORK/data-three/copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt"
+printf 'both original bytes\n' > "$WORK/data-three/both.txt"
+printf 'both conflict bytes\n' > "$WORK/data-three/both.sync-conflict-20261210-120002-ZZZZZZZ.txt"
+printf 'preexisting collision bytes\n' > "$WORK/data-three/both (conflict copy).txt"
 DRV click "More actions for folder folder-three" || { DRV dump; fail "no overflow menu for folder-three"; }
 sleep 1
 DRV click "Rescan folder-three" || fail "could not click Rescan folder-three"
 DRV wait_text "Conflicts for folder-three" 40 || { DRV dump; fail "conflict count button never appeared after the rescan"; }
 DRV click "Conflicts for folder-three" || fail "could not open the conflicts modal"
 DRV wait_text "Conflicts in folder-three" 10 || { DRV dump; fail "conflicts modal never opened"; }
-DRV click "Keep copy note.sync-conflict-20261210-120000-ABCDEFG.md" || { DRV dump; fail "no keep-copy action for the note conflict"; }
+DRV wait_text "Original preview" 10 || { DRV dump; fail "conflict modal did not show the original preview"; }
+DRV wait_text "Conflict copy preview" 10 || { DRV dump; fail "conflict modal did not show the conflict copy preview"; }
+DRV click "Keep mine original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt" || { DRV dump; fail "no Keep mine action for the original conflict"; }
 sleep 2
-DRV click "Delete drop.sync-conflict-20261210-120001-ABCDEFG.md" || { DRV dump; fail "no delete action for the drop conflict"; }
+DRV click "Keep theirs copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt" || { DRV dump; fail "no Keep theirs action for the copy conflict"; }
+sleep 2
+DRV click "Keep both both.sync-conflict-20261210-120002-ZZZZZZZ.txt" || { DRV dump; fail "no physical Keep both action for the unknown-modifier conflict"; }
 sleep 2
 DRV click "Close" || fail "could not close the conflicts modal"
 sleep 1
-[ -f "$WORK/data-three/note (conflict copy).md" ] || fail "keep copy never produced note (conflict copy).md"
-grep -q "keep me" "$WORK/data-three/note (conflict copy).md" || fail "conflict copy content mismatch"
-[ ! -e "$WORK/data-three/note.sync-conflict-20261210-120000-ABCDEFG.md" ] || fail "note conflict file still on disk after keep copy"
-[ ! -e "$WORK/data-three/drop.sync-conflict-20261210-120001-ABCDEFG.md" ] || fail "drop conflict file still on disk after delete"
+grep -q "mine original bytes" "$WORK/data-three/original.txt" || fail "Keep mine replaced the original bytes"
+[ ! -e "$WORK/data-three/original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt" ] || fail "original conflict copy remained after Keep mine"
+grep -q "replacement copy bytes" "$WORK/data-three/copy.txt" || fail "Keep theirs did not place the conflict copy bytes at the original path"
+[ ! -e "$WORK/data-three/copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt" ] || fail "copy conflict file remained after Keep theirs"
+grep -q "both original bytes" "$WORK/data-three/both.txt" || fail "Keep both changed the original bytes"
+grep -q "preexisting collision bytes" "$WORK/data-three/both (conflict copy).txt" || fail "Keep both overwrote the pre-existing collision copy"
+grep -q "both conflict bytes" "$WORK/data-three/both (conflict copy 2).txt" || fail "Keep both did not use a collision-safe copy name"
+[ ! -e "$WORK/data-three/both.sync-conflict-20261210-120002-ZZZZZZZ.txt" ] || fail "unknown conflict file remained after Keep both"
 
 if ! DRV click "Ignore patterns for folder-three" 2>/dev/null; then
 	DRV click "More actions for folder folder-three" || { DRV dump; fail "overflow menu for folder-three missing the second time"; }
@@ -1303,8 +1753,20 @@ if ! DRV click "Ignore patterns for folder-three" 2>/dev/null; then
 	DRV click "Ignore patterns for folder-three" || { DRV dump; fail "could not open the ignore patterns modal"; }
 fi
 DRV wait_text "Presets:" 10 || { DRV dump; fail "ignore patterns modal never opened"; }
-DRV click "Obsidian workspace files" || fail "could not click the Obsidian preset"
+DRV click "Obsidian" || fail "could not preview the Obsidian preset"
+DRV wait_text "Will add: .obsidian/workspace*.json" 8 || { DRV dump; fail "Obsidian preset preview text never appeared"; }
+DRV click "Cancel" || fail "could not cancel the ignore preset preview"
 sleep 1
+IGNORES_BEFORE="$(curl -sS --max-time 5 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/db/ignores?folder=folder-three" 2>/dev/null)"
+printf '%s' "$IGNORES_BEFORE" | grep -qF '.obsidian/workspace*.json' && fail "cancelled ignore preset was saved anyway"
+if ! DRV click "Ignore patterns for folder-three" 2>/dev/null; then
+	DRV click "More actions for folder folder-three" || { DRV dump; fail "overflow menu for folder-three missing before ignore save"; }
+	sleep 1
+	DRV click "Ignore patterns for folder-three" || { DRV dump; fail "could not reopen the ignore patterns modal"; }
+fi
+DRV wait_text "Presets:" 10 || { DRV dump; fail "ignore patterns modal never reopened"; }
+DRV click "Obsidian" || fail "could not preview the Obsidian preset again"
+DRV click "Apply preset" || fail "could not apply the previewed Obsidian preset"
 DRV click "Save ignore patterns" || fail "could not save the ignore patterns"
 sleep 3
 IGNORES="$(curl -sS --max-time 5 -H "X-API-Key: $ALPHA_KEY" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/db/ignores?folder=folder-three" 2>/dev/null)"
@@ -1638,7 +2100,7 @@ fi
 echo "testing binary: $BIN_OUT ($(stat -c %y "$BIN_OUT" | cut -d. -f1))"
 cp "$BIN_OUT" "$OUTER_TMP/roosync"
 ENGINE_CACHE="$ROOT_OUTER/.build/desktop-engine-cache"
-ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
+ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-close-on-network-change.patch" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Core/syncthing-transfers.patch" "$ROOT_OUTER/Core/Transfers/lib/api/roosync_transfers.go" "$ROOT_OUTER/Core/Transfers/lib/api/roosync_offers.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync_pressure.go" "$ROOT_OUTER/Core/Transfers/lib/connections/roosync.go" "$ROOT_OUTER/Scripts/prepare-transfers.sh" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
 mkdir -p "$ENGINE_CACHE"
 if [ ! -x "$ENGINE_CACHE/syncthing" ] || [ "$(cat "$ENGINE_CACHE/inputs.sha" 2>/dev/null)" != "$ENGINE_INPUTS" ]; then
 	FRESH="$ENGINE_CACHE/.build-$RANDOM-$RANDOM"

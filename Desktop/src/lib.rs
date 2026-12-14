@@ -10,6 +10,7 @@ pub mod settings;
 pub mod status;
 pub mod syncconfig;
 pub mod tailscale;
+pub mod transfers;
 
 pub fn mutate_and_apply(mutate: impl FnOnce(&mut settings::PersistedSettings)) -> Result<settings::PersistedSettings, String> {
     let updated = settings::mutate_settings(mutate)?;

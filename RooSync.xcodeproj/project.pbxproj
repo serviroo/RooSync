@@ -7,28 +7,55 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		B31FFCCC2985EE06B1561241 /* DeviceEnrollment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */; };
 		06E196220B0F03E250FB8F50 /* PairingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 636E8E9BB650842343693719 /* PairingViews.swift */; };
+		1702B75A499F552D35B1843D /* FirstRunViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89D71E411931150331A15E2A /* FirstRunViews.swift */; };
 		2228C939D03ADE5E28EACAE1 /* Shortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = C163A1FBB913DB26CADE4C14 /* Shortcuts.swift */; };
 		2AD769B9006977CE804AFB1B /* RooSyncApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AB6F817E92ABDE26D95EA70 /* RooSyncApp.swift */; };
 		30514577DBE767CFB49BE682 /* RooSyncUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 376D4966FFC3D5E3D840C238 /* RooSyncUITests.swift */; };
+		36403426FEEA75568B1062E4 /* RooSyncWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 036930EF4F7AF804CB00403B /* RooSyncWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		46819BA24149560261AECE74 /* ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A628414AE73B25D79E7A4463 /* ShareInbox.swift */; };
+		50AD635F1C5F50710A66CB91 /* SharedSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 882EB6D763294BBCDA16467B /* SharedSnapshot.swift */; };
+		515759038443F826FCFFBCDB /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD588DC99F588511838BCA67 /* ShareViewController.swift */; };
+		5C9BD5400FE055CEF9DF223A /* TransferModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BDB4B33AAB4B68399829DEF /* TransferModels.swift */; };
+		6533C1ADB6E5F0263B673795 /* ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A628414AE73B25D79E7A4463 /* ShareInbox.swift */; };
 		7196D1D1499A43E50DDC1677 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8F390A8EC634007CEBAACEA6 /* AppIntents.framework */; };
 		96A962B3479C7FF1F4C1D10C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E2D7F935BD7485068974DDFE /* Assets.xcassets */; };
 		A6BD3488D944F65052BFE195 /* PairingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFCF3E4B68376C79B20B44B0 /* PairingStore.swift */; };
+		AC684A56F0B5EBEC953C511D /* RooSyncShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 2F2BDB816EBB980FDC0D324C /* RooSyncShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B31FFCCC2985EE06B1561241 /* DeviceEnrollment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */; };
+		B545E2B63036CBFACFED4BE8 /* SharedSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 882EB6D763294BBCDA16467B /* SharedSnapshot.swift */; };
 		B6285DA40DAEF7089DA685CD /* RooSyncCore.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = EC18F378DA9A9C0475FBA9BD /* RooSyncCore.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B6CB87F7F28981CF6168443C /* RooSyncCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = EC18F378DA9A9C0475FBA9BD /* RooSyncCore.xcframework */; };
 		C1CFC0221E454E19252396AC /* SyncStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 197CC8BD9C6108D640778AD9 /* SyncStore.swift */; };
+		D7F062583F887C99669E87F6 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 022EF44448BAE025C8934F1B /* PrivacyInfo.xcprivacy */; };
+		E0E773A7D11D485FD1692E27 /* ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A628414AE73B25D79E7A4463 /* ShareInbox.swift */; };
+		E2DCC49C82B7DAA8C12CAE49 /* SharedSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 882EB6D763294BBCDA16467B /* SharedSnapshot.swift */; };
 		E6B4E0C2EDBF023C06F16B03 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1BC27169961CBAD1E76B4A0 /* ContentView.swift */; };
 		F676D4ED76026F979ABA67A1 /* SyncthingAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66D51981D6686D8878A65F25 /* SyncthingAPI.swift */; };
+		F7C9F509FEB1E199730376A7 /* RooSyncStatusWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 310C9FEFF61810E04B72829C /* RooSyncStatusWidget.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		71F48A06E90A84511E02ADFA /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = FCF324D3B11E8356DCEC20B8 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 49C5B607730CF2578EE0B034;
+			remoteInfo = RooSyncShareExtension;
+		};
 		7A4440F6FCF26699A4D797E7 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = FCF324D3B11E8356DCEC20B8 /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 9979CDA567D2BEA1FCA2869D;
 			remoteInfo = RooSync;
+		};
+		88BC0E9707BACC7E7EEBDD79 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = FCF324D3B11E8356DCEC20B8 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C4258AC6813E1D1DD87DF45D;
+			remoteInfo = RooSyncWidgetExtension;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -44,19 +71,44 @@
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		4312B04F494B454FCE209634 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AC684A56F0B5EBEC953C511D /* RooSyncShareExtension.appex in Embed Foundation Extensions */,
+				36403426FEEA75568B1062E4 /* RooSyncWidgetExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		022EF44448BAE025C8934F1B /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		036930EF4F7AF804CB00403B /* RooSyncWidgetExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = RooSyncWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		1363711C33725190E2BD54A5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		197CC8BD9C6108D640778AD9 /* SyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStore.swift; sourceTree = "<group>"; };
 		27ED246C3EE591EE23583ECF /* RooSyncUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = RooSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		28D90F5DD73EDD5F22347EB1 /* RooSync.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = RooSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2F2BDB816EBB980FDC0D324C /* RooSyncShareExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = RooSyncShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		310C9FEFF61810E04B72829C /* RooSyncStatusWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RooSyncStatusWidget.swift; sourceTree = "<group>"; };
 		376D4966FFC3D5E3D840C238 /* RooSyncUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RooSyncUITests.swift; sourceTree = "<group>"; };
-		68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceEnrollment.swift; sourceTree = "<group>"; };
 		636E8E9BB650842343693719 /* PairingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingViews.swift; sourceTree = "<group>"; };
 		66D51981D6686D8878A65F25 /* SyncthingAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncthingAPI.swift; sourceTree = "<group>"; };
+		68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceEnrollment.swift; sourceTree = "<group>"; };
+		743738CEE33982928FC30614 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		7BDB4B33AAB4B68399829DEF /* TransferModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferModels.swift; sourceTree = "<group>"; };
+		7EDDB35E7460922078637AF1 /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
+		85ABE54F7ECC308B474A8D85 /* WidgetExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WidgetExtension.entitlements; sourceTree = "<group>"; };
+		882EB6D763294BBCDA16467B /* SharedSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedSnapshot.swift; sourceTree = "<group>"; };
+		89D71E411931150331A15E2A /* FirstRunViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstRunViews.swift; sourceTree = "<group>"; };
 		8F390A8EC634007CEBAACEA6 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
 		9AB6F817E92ABDE26D95EA70 /* RooSyncApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RooSyncApp.swift; sourceTree = "<group>"; };
+		A628414AE73B25D79E7A4463 /* ShareInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInbox.swift; sourceTree = "<group>"; };
 		AA068B466EBBAADFAE752E33 /* RooSync.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = RooSync.entitlements; sourceTree = "<group>"; };
+		AD588DC99F588511838BCA67 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		AFCF3E4B68376C79B20B44B0 /* PairingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingStore.swift; sourceTree = "<group>"; };
 		C163A1FBB913DB26CADE4C14 /* Shortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shortcuts.swift; sourceTree = "<group>"; };
 		E2D7F935BD7485068974DDFE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -82,9 +134,40 @@
 			isa = PBXGroup;
 			children = (
 				28D90F5DD73EDD5F22347EB1 /* RooSync.app */,
+				2F2BDB816EBB980FDC0D324C /* RooSyncShareExtension.appex */,
 				27ED246C3EE591EE23583ECF /* RooSyncUITests.xctest */,
+				036930EF4F7AF804CB00403B /* RooSyncWidgetExtension.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		26749B8A53C4DF323460B1C3 /* RooSyncShared */ = {
+			isa = PBXGroup;
+			children = (
+				882EB6D763294BBCDA16467B /* SharedSnapshot.swift */,
+				A628414AE73B25D79E7A4463 /* ShareInbox.swift */,
+			);
+			path = RooSyncShared;
+			sourceTree = "<group>";
+		};
+		27C352189782AB00C212FA6C /* ShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				1363711C33725190E2BD54A5 /* Info.plist */,
+				7EDDB35E7460922078637AF1 /* ShareExtension.entitlements */,
+				AD588DC99F588511838BCA67 /* ShareViewController.swift */,
+			);
+			path = ShareExtension;
+			sourceTree = "<group>";
+		};
+		2AEEF27CB89FD3642968DC19 /* WidgetExtension */ = {
+			isa = PBXGroup;
+			children = (
+				743738CEE33982928FC30614 /* Info.plist */,
+				310C9FEFF61810E04B72829C /* RooSyncStatusWidget.swift */,
+				85ABE54F7ECC308B474A8D85 /* WidgetExtension.entitlements */,
+			);
+			path = WidgetExtension;
 			sourceTree = "<group>";
 		};
 		5FAB2C403667BA5970C0F1F9 /* RooSync */ = {
@@ -92,15 +175,18 @@
 			children = (
 				E2D7F935BD7485068974DDFE /* Assets.xcassets */,
 				F1BC27169961CBAD1E76B4A0 /* ContentView.swift */,
+				68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */,
+				89D71E411931150331A15E2A /* FirstRunViews.swift */,
 				EA3CA2EAA4CA1D2E071A33A5 /* Info.plist */,
 				AFCF3E4B68376C79B20B44B0 /* PairingStore.swift */,
-				68F6D99DC23568006AF8A17E /* DeviceEnrollment.swift */,
 				636E8E9BB650842343693719 /* PairingViews.swift */,
+				022EF44448BAE025C8934F1B /* PrivacyInfo.xcprivacy */,
 				AA068B466EBBAADFAE752E33 /* RooSync.entitlements */,
 				9AB6F817E92ABDE26D95EA70 /* RooSyncApp.swift */,
 				C163A1FBB913DB26CADE4C14 /* Shortcuts.swift */,
 				197CC8BD9C6108D640778AD9 /* SyncStore.swift */,
 				66D51981D6686D8878A65F25 /* SyncthingAPI.swift */,
+				7BDB4B33AAB4B68399829DEF /* TransferModels.swift */,
 			);
 			path = RooSync;
 			sourceTree = "<group>";
@@ -109,7 +195,10 @@
 			isa = PBXGroup;
 			children = (
 				5FAB2C403667BA5970C0F1F9 /* RooSync */,
+				26749B8A53C4DF323460B1C3 /* RooSyncShared */,
 				8AE10F0F492FA3FC17467C75 /* RooSyncUITests */,
+				27C352189782AB00C212FA6C /* ShareExtension */,
+				2AEEF27CB89FD3642968DC19 /* WidgetExtension */,
 				D23522A92B2C873D8EDA2585 /* Frameworks */,
 				0C0EC3D33FAA315089F273FA /* Products */,
 			);
@@ -153,6 +242,23 @@
 			productReference = 27ED246C3EE591EE23583ECF /* RooSyncUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		49C5B607730CF2578EE0B034 /* RooSyncShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B00B548EC98A2ABAC137CC35 /* Build configuration list for PBXNativeTarget "RooSyncShareExtension" */;
+			buildPhases = (
+				EFDB7C21CEEC4732A67736E8 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RooSyncShareExtension;
+			packageProductDependencies = (
+			);
+			productName = RooSyncShareExtension;
+			productReference = 2F2BDB816EBB980FDC0D324C /* RooSyncShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		9979CDA567D2BEA1FCA2869D /* RooSync */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = BA0370A83D16EF8FE5DB47E4 /* Build configuration list for PBXNativeTarget "RooSync" */;
@@ -160,11 +266,15 @@
 				C9D164EBFEBF8730EB5949DF /* Sources */,
 				4B367B62AD1A3FFA359193E9 /* Resources */,
 				F45F037C818451DDCA0A5FF9 /* Frameworks */,
+				4312B04F494B454FCE209634 /* Embed Foundation Extensions */,
 				18A66D94DC445C37F93E16C9 /* Embed Frameworks */,
+				0C8CD99D53D99EC6CA00264C /* Embed archive licenses */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				AEA6D526E9513533DAB37352 /* PBXTargetDependency */,
+				802F68E110C6D5BDEE3AD964 /* PBXTargetDependency */,
 			);
 			name = RooSync;
 			packageProductDependencies = (
@@ -173,6 +283,23 @@
 			productReference = 28D90F5DD73EDD5F22347EB1 /* RooSync.app */;
 			productType = "com.apple.product-type.application";
 		};
+		C4258AC6813E1D1DD87DF45D /* RooSyncWidgetExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B38807641D1600AC78072B5A /* Build configuration list for PBXNativeTarget "RooSyncWidgetExtension" */;
+			buildPhases = (
+				55D9AFA147081F4A6A3D3812 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RooSyncWidgetExtension;
+			packageProductDependencies = (
+			);
+			productName = RooSyncWidgetExtension;
+			productReference = 036930EF4F7AF804CB00403B /* RooSyncWidgetExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -180,13 +307,19 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1600;
+				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					1CA99B83A1E6EC7F7F5EAB6E = {
 						ProvisioningStyle = Automatic;
 						TestTargetID = 9979CDA567D2BEA1FCA2869D;
 					};
+					49C5B607730CF2578EE0B034 = {
+						ProvisioningStyle = Automatic;
+					};
 					9979CDA567D2BEA1FCA2869D = {
+						ProvisioningStyle = Automatic;
+					};
+					C4258AC6813E1D1DD87DF45D = {
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -206,7 +339,9 @@
 			projectRoot = "";
 			targets = (
 				9979CDA567D2BEA1FCA2869D /* RooSync */,
+				49C5B607730CF2578EE0B034 /* RooSyncShareExtension */,
 				1CA99B83A1E6EC7F7F5EAB6E /* RooSyncUITests */,
+				C4258AC6813E1D1DD87DF45D /* RooSyncWidgetExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -217,12 +352,45 @@
 			buildActionMask = 2147483647;
 			files = (
 				96A962B3479C7FF1F4C1D10C /* Assets.xcassets in Resources */,
+				D7F062583F887C99669E87F6 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		0C8CD99D53D99EC6CA00264C /* Embed archive licenses */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed archive licenses";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 1;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/Scripts/embed-ios-licenses.sh\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
+		55D9AFA147081F4A6A3D3812 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F7C9F509FEB1E199730376A7 /* RooSyncStatusWidget.swift in Sources */,
+				6533C1ADB6E5F0263B673795 /* ShareInbox.swift in Sources */,
+				50AD635F1C5F50710A66CB91 /* SharedSnapshot.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		5EF44CFF687020655589450D /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -236,27 +404,91 @@
 			buildActionMask = 2147483647;
 			files = (
 				E6B4E0C2EDBF023C06F16B03 /* ContentView.swift in Sources */,
-				A6BD3488D944F65052BFE195 /* PairingStore.swift in Sources */,
 				B31FFCCC2985EE06B1561241 /* DeviceEnrollment.swift in Sources */,
+				1702B75A499F552D35B1843D /* FirstRunViews.swift in Sources */,
+				A6BD3488D944F65052BFE195 /* PairingStore.swift in Sources */,
 				06E196220B0F03E250FB8F50 /* PairingViews.swift in Sources */,
 				2AD769B9006977CE804AFB1B /* RooSyncApp.swift in Sources */,
+				E0E773A7D11D485FD1692E27 /* ShareInbox.swift in Sources */,
+				E2DCC49C82B7DAA8C12CAE49 /* SharedSnapshot.swift in Sources */,
 				2228C939D03ADE5E28EACAE1 /* Shortcuts.swift in Sources */,
 				C1CFC0221E454E19252396AC /* SyncStore.swift in Sources */,
 				F676D4ED76026F979ABA67A1 /* SyncthingAPI.swift in Sources */,
+				5C9BD5400FE055CEF9DF223A /* TransferModels.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EFDB7C21CEEC4732A67736E8 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				46819BA24149560261AECE74 /* ShareInbox.swift in Sources */,
+				515759038443F826FCFFBCDB /* ShareViewController.swift in Sources */,
+				B545E2B63036CBFACFED4BE8 /* SharedSnapshot.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		802F68E110C6D5BDEE3AD964 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C4258AC6813E1D1DD87DF45D /* RooSyncWidgetExtension */;
+			targetProxy = 88BC0E9707BACC7E7EEBDD79 /* PBXContainerItemProxy */;
+		};
 		9AEBED12B1B47745F30504E4 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 9979CDA567D2BEA1FCA2869D /* RooSync */;
 			targetProxy = 7A4440F6FCF26699A4D797E7 /* PBXContainerItemProxy */;
 		};
+		AEA6D526E9513533DAB37352 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 49C5B607730CF2578EE0B034 /* RooSyncShareExtension */;
+			targetProxy = 71F48A06E90A84511E02ADFA /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		138ADC213B27AF038C48D66C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = WidgetExtension/WidgetExtension.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WidgetExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.rooindustries.roosync.widget;
+				PRODUCT_NAME = RooSyncWidgetExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		1F0CAB68A7317BFDEDA63217 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = WidgetExtension/WidgetExtension.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WidgetExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.rooindustries.roosync.widget;
+				PRODUCT_NAME = RooSyncWidgetExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		2E3AA6868A881ABFB4944475 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -320,6 +552,26 @@
 				TEST_TARGET_NAME = RooSync;
 			};
 			name = Release;
+		};
+		751820A14AD83E5B02CC72F3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.rooindustries.roosync.share;
+				PRODUCT_NAME = RooSyncShareExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
 		};
 		857C94B3C479FDE2D72FA92B /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -474,6 +726,26 @@
 			};
 			name = Release;
 		};
+		DDDC6E4F9FC4F30FD16695AC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.rooindustries.roosync.share;
+				PRODUCT_NAME = RooSyncShareExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -482,6 +754,24 @@
 			buildConfigurations = (
 				8A40556664399E8EFC7E08DA /* Debug */,
 				857C94B3C479FDE2D72FA92B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B00B548EC98A2ABAC137CC35 /* Build configuration list for PBXNativeTarget "RooSyncShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				751820A14AD83E5B02CC72F3 /* Debug */,
+				DDDC6E4F9FC4F30FD16695AC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		B38807641D1600AC78072B5A /* Build configuration list for PBXNativeTarget "RooSyncWidgetExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				138ADC213B27AF038C48D66C /* Debug */,
+				1F0CAB68A7317BFDEDA63217 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

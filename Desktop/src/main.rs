@@ -112,6 +112,20 @@ fn print_status() -> Result<(), String> {
     println!("Peers: {} connected{}", connected_count, if connected_names.is_empty() { String::new() } else { format!(" ({})", connected_names.join(", ")) });
     for folder in &snapshot.folders {
         let label = if folder.label.is_empty() { &folder.id } else { &folder.label };
+        if let Ok(transfers) = roosync::transfers::fetch(&client, &folder.id) {
+            let row_connected: Vec<(String, bool)> = snapshot.devices.iter().map(|device| {
+                let connected = conns.get(&device.device_id).and_then(|c| c.get("connected")).and_then(|v| v.as_bool()).unwrap_or(false);
+                (device.device_id.clone(), connected)
+            }).collect();
+            for peer in &transfers.peers {
+                if let Some(device) = snapshot.devices.iter().find(|d| d.device_id == peer.device_id) {
+                    let name = if device.name.is_empty() { peer.device_id.clone() } else { device.name.clone() };
+                    let connected = row_connected.iter().any(|(id, connected)| id == &peer.device_id && *connected);
+                    let sequence_matches = folder.status.as_ref().map(|s| s.sequence == transfers.sequence).unwrap_or(false);
+                    println!("  {}", roosync::transfers::fresh_peer_label(peer, &name, label, false, folder.paused, sequence_matches, connected));
+                }
+            }
+        }
         match &folder.status {
             Some(status) => {
                 let fs = roosync::status::FolderStatus {

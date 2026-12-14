@@ -24,27 +24,25 @@ export PATH="$(go env GOPATH)/bin:$PATH"
 go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION"
 gomobile init
 
-PATCH_FILE="$ROOT/Core/syncthing-close-on-network-change.patch"
-if git -C "$SOURCE_DIR" apply --reverse --check "$PATCH_FILE" >/dev/null 2>&1; then
-	:
-elif git -C "$SOURCE_DIR" apply --check "$PATCH_FILE" >/dev/null 2>&1; then
-	git -C "$SOURCE_DIR" apply "$PATCH_FILE"
-else
-	printf 'the embedded Syncthing source drifted from the pinned close-on-network-change patch\n' >&2
-	exit 1
-fi
+WORK="$(mktemp -d /tmp/roosync-core-build-XXXXXX)"
+trap 'rm -rf -- "$WORK"' EXIT
+mkdir -p "$WORK/src"
+"$ROOT/Scripts/prepare-transfers.sh" "$SOURCE_DIR" "$SYNCTHING_COMMIT" "$WORK/src" mobile
+BUILD_SOURCE="$WORK/src"
 
-mkdir -p "$SOURCE_DIR/lib/roosyncmobile" "$SOURCE_DIR/lib/roospairing"
-cp "$ROOT/Core/Go/bridge.go" "$SOURCE_DIR/lib/roosyncmobile/bridge.go"
-cp "$ROOT/Core/Go/pairing.go" "$SOURCE_DIR/lib/roosyncmobile/pairing.go"
-cp "$ROOT/Core/Pairing/invite.go" "$SOURCE_DIR/lib/roospairing/invite.go"
 (
-	cd "$SOURCE_DIR"
-	rm -f "$SOURCE_DIR/lib/api/auto/gui.files.go"
+	cd "$BUILD_SOURCE"
+	rm -f "$BUILD_SOURCE/lib/api/auto/gui.files.go"
 	go test -tags noupgrade,noassets ./lib/roosyncmobile ./lib/roospairing
+	go test -tags noupgrade,noassets ./lib/config -run '^TestRooDeviceNamePublicationOrders$'
+	go test -tags noupgrade,noassets ./lib/model -run '^TestRooPressureCompletionOrders$'
+	go test -tags noupgrade,noassets ./lib/api -run '^TestRooConcurrentOfferOrders$'
 	go mod edit -require="golang.org/x/mobile@$GOMOBILE_VERSION"
 	go mod download golang.org/x/mobile
 	gomobile bind -trimpath -tags noupgrade,noassets -ldflags="-s -w" -target=ios,iossimulator -iosversion=18.0 \
 		-bundleid=com.rooindustries.roosync.core \
 		-o "$FRAMEWORK" github.com/syncthing/syncthing/lib/roosyncmobile
 )
+for slice in "$FRAMEWORK"/*/RooSyncCore.framework; do
+	cp "$ROOT/Core/Go/PrivacyInfo.xcprivacy" "$slice/PrivacyInfo.xcprivacy"
+done

@@ -1,0 +1,333 @@
+diff --git a/lib/api/api.go b/lib/api/api.go
+index 5fa3e43..02ef6ce 100644
+--- a/lib/api/api.go
++++ b/lib/api/api.go
+@@ -311,0 +312,2 @@ func (s *service) Serve(ctx context.Context) error {
++	s.registerRooSyncTransfers(restMux)
++
+@@ -1570,0 +1573,4 @@ func (s *service) postDBPrio(w http.ResponseWriter, r *http.Request) {
++	if folder == "" || !rooValidMutationPath(file) {
++		http.Error(w, "invalid folder or file", http.StatusBadRequest)
++		return
++	}
+diff --git a/lib/config/folderconfiguration.go b/lib/config/folderconfiguration.go
+index a08a7ea..379bd66 100644
+--- a/lib/config/folderconfiguration.go
++++ b/lib/config/folderconfiguration.go
+@@ -68 +68,2 @@ type FolderConfiguration struct {
+-	Order                   PullOrder                   `json:"order" xml:"order"`
++	Order                   PullOrder                   `json:"order" xml:"order" restart:"false"`
++	RooDataSaver            bool                        `json:"rooDataSaver" xml:"rooDataSaver,omitempty" restart:"false"`
+diff --git a/lib/config/wrapper.go b/lib/config/wrapper.go
+--- a/lib/config/wrapper.go
++++ b/lib/config/wrapper.go
+@@ -16,0 +17 @@
++	"slices"
+@@ -268 +269 @@
+-			if !saveTimerRunning {
++			if err == nil && !saveTimerRunning {
+@@ -322,0 +324,8 @@
++	if w.path != "" && !slices.EqualFunc(from.Devices, to.Devices, func(a, b DeviceConfiguration) bool {
++		return a.DeviceID == b.DeviceID && a.Name == b.Name
++	}) {
++		if err := w.writeLocked(&to); err != nil {
++			return noopWaiter{}, err
++		}
++	}
++
+@@ -507,0 +517,8 @@
++	if err := w.writeLocked(&w.cfg); err != nil {
++		return err
++	}
++	w.evLogger.Log(events.ConfigSaved, w.cfg)
++	return nil
++}
++
++func (w *wrapper) writeLocked(cfg *Configuration) error {
+@@ -514 +531 @@
+-	if err := w.cfg.WriteXML(osutil.LineEndingsWriter(fd)); err != nil {
++	if err := cfg.WriteXML(osutil.LineEndingsWriter(fd)); err != nil {
+@@ -525 +541,0 @@
+-	w.evLogger.Log(events.ConfigSaved, w.cfg)
+diff --git a/lib/connections/service.go b/lib/connections/service.go
+index cd0dd70..63d3728 100644
+--- a/lib/connections/service.go
++++ b/lib/connections/service.go
+@@ -28,0 +29 @@ import (
++	"sync/atomic"
+@@ -180,0 +182,3 @@ type service struct {
++	rooRetryRequests  chan struct{}
++	rooRetryLatest    atomic.Bool
++	rooImmediateDial  map[protocol.DeviceID]struct{}
+@@ -209,2 +213,4 @@ func NewService(cfg config.Wrapper, myID protocol.DeviceID, mdl Model, tlsCfg *t
+-		dialNow:        make(chan struct{}, 1),
+-		dialNowDevices: make(map[protocol.DeviceID]struct{}),
++		dialNow:          make(chan struct{}, 1),
++		dialNowDevices:   make(map[protocol.DeviceID]struct{}),
++		rooRetryRequests: make(chan struct{}, 1),
++		rooImmediateDial: make(map[protocol.DeviceID]struct{}),
+@@ -228,0 +235 @@ func NewService(cfg config.Wrapper, myID protocol.DeviceID, mdl Model, tlsCfg *t
++	service.Add(svcutil.AsService(service.rooRetryLoop, fmt.Sprintf("%s/rooRetry", service)))
+@@ -478 +485 @@ func (s *service) connect(ctx context.Context) error {
+-			sleep = initialRampup
++			sleep = min(initialRampup, nextDialAt.sleepDurationAndCleanup(now))
+@@ -502 +509,9 @@ func (s *service) connect(ctx context.Context) error {
+-				nextDialAt.redialDevice(device, now)
++				nextDialAt.redialDevice(device, time.Now())
++				if len(nextDialAt[device].nextDial) == 0 && s.numConnectionsForDevice(device) == 0 {
++					nextDialAt.rooRetryDevice(device)
++				}
++			}
++			for device := range s.rooImmediateDial {
++				if s.numConnectionsForDevice(device) == 0 {
++					nextDialAt.rooRetryDevice(device)
++				}
+@@ -503,0 +519 @@ func (s *service) connect(ctx context.Context) error {
++			clear(s.rooImmediateDial)
+@@ -637,0 +654 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
++	delay := nextDialAt[deviceID].rooRetryDelay
+@@ -646 +663 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
+-		if !initial && nextDialAt.get(deviceID, addr).After(now) {
++		if (!initial || delay > 0) && nextDialAt.get(deviceID, addr).After(now) {
+@@ -698 +715,5 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
+-		nextDialAt.set(deviceID, addr, now.Add(dialer.RedialFrequency()))
++		frequency := dialer.RedialFrequency()
++		if delay > 0 && currentConns == 0 {
++			frequency = min(frequency, delay)
++		}
++		nextDialAt.set(deviceID, addr, now.Add(frequency))
+@@ -708,0 +730,9 @@ func (s *service) resolveDialTargets(ctx context.Context, now time.Time, cfg con
++	if delay > 0 && len(dialTargets) > 0 {
++		dev := nextDialAt[deviceID]
++		dev.rooRetryDelay = min(delay*2, rooRetryMaxBackoff)
++		if s.numConnectionsForDevice(deviceID) > 0 {
++			dev.rooRetryDelay = 0
++		}
++		nextDialAt[deviceID] = dev
++	}
++
+@@ -914,4 +944,2 @@ func (s *service) checkAndSignalConnectLoopOnUpdatedDevices(from, to config.Conf
+-		if oldDev, ok := oldDevices[dev.DeviceID]; !ok || oldDev.Paused {
+-			s.dialNowDevices[dev.DeviceID] = struct{}{}
+-			dial = true
+-		} else if !slices.Equal(oldDev.Addresses, dev.Addresses) {
++		if oldDev, ok := oldDevices[dev.DeviceID]; !ok || oldDev.Paused || !slices.Equal(oldDev.Addresses, dev.Addresses) || !slices.Equal(oldDev.AllowedNetworks, dev.AllowedNetworks) {
++			s.rooImmediateDial[dev.DeviceID] = struct{}{}
+@@ -1205,0 +1234 @@ type nextDialDevice struct {
++	rooRetryDelay         time.Duration
+diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
+index 9902dc5..2577310 100644
+--- a/lib/model/folder_sendrecv.go
++++ b/lib/model/folder_sendrecv.go
+@@ -324,0 +325,4 @@ func (f *sendReceiveFolder) processNeeded(ctx context.Context, dbUpdateChan chan
++	order := f.Order
++	if current, ok := f.model.cfg.Folder(f.folderID); ok {
++		order = current.Order
++	}
+@@ -326 +330 @@ loop:
+-	for file, err := range itererr.Zip(f.model.sdb.AllNeededGlobalFiles(f.folderID, protocol.LocalDeviceID, f.Order, 0, 0)) {
++	for file, err := range itererr.Zip(f.model.sdb.AllNeededGlobalFiles(f.folderID, protocol.LocalDeviceID, order, 0, 0)) {
+@@ -397 +401 @@ loop:
+-			} else {
++			} else if !f.model.rooDataSaverDefers(f.folderID, file.Size) {
+@@ -465,0 +470,5 @@ nextFile:
++		if f.model.rooDataSaverDefers(f.folderID, fi.Size) {
++			f.queue.Done(fileName)
++			continue
++		}
++
+@@ -1422,0 +1432,5 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
++			if f.model.rooDataSaverDefers(f.folderID, state.file.Size) {
++				state.fail(errRooDataSaverDeferred)
++				break
++			}
++
+@@ -1573,0 +1588 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
++	adaptive := newRooAdaptivePressure()
+@@ -1601,0 +1617,6 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
++		if err := adaptive.take(ctx); err != nil {
++			requestLimiter.Give(bytes)
++			state.fail(err)
++			out <- state.sharedPullerState
++			continue
++		}
+@@ -1603,0 +1625 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
++			defer adaptive.give()
+@@ -1605 +1627 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
+-			f.pullBlock(ctx, state, out)
++			f.pullBlock(ctx, state, out, adaptive)
+@@ -1611 +1633 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
+-func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState, out chan<- *sharedPullerState) {
++func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState, out chan<- *sharedPullerState, adaptive *rooAdaptivePressure) {
+@@ -1672,0 +1695,6 @@ loop:
++		if f.model.rooDataSaverDefers(f.folderID, state.file.Size) {
++			state.fail(errRooDataSaverDeferred)
++			activity.done(selected)
++			break
++		}
++		requestStarted := time.Now()
+@@ -1673,0 +1702 @@ loop:
++		adaptive.observe(requestStarted, lastError)
+@@ -1770 +1799 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
+-			if err != nil {
++			if err != nil && !errors.Is(err, errRooDataSaverDeferred) {
+@@ -1772 +1801 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
+-			} else {
++			} else if err == nil {
+@@ -1791,7 +1820,9 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
+-			f.evLogger.Log(events.ItemFinished, map[string]any{
+-				"folder": f.folderID,
+-				"item":   state.file.Name,
+-				"error":  events.Error(err),
+-				"type":   "file",
+-				"action": "update",
+-			})
++			if !errors.Is(err, errRooDataSaverDeferred) {
++				f.evLogger.Log(events.ItemFinished, map[string]any{
++					"folder": f.folderID,
++					"item":   state.file.Name,
++					"error":  events.Error(err),
++					"type":   "file",
++					"action": "update",
++				})
++			}
+@@ -1801,0 +1833,4 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
++func (f *sendReceiveFolder) ReorderQueue(order config.PullOrder) {
++	f.queue.Reorder(order)
++}
++
+diff --git a/lib/model/model.go b/lib/model/model.go
+index 4c77949..2dcea03 100644
+--- a/lib/model/model.go
++++ b/lib/model/model.go
+@@ -178,0 +179,2 @@ type model struct {
++	rooNetworkMetered              bool
++	rooAnnouncements               map[protocol.DeviceID]map[string]*clusterConfigDeviceInfo
+@@ -254,0 +257,2 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
++		rooNetworkMetered:              true,
++		rooAnnouncements:               make(map[protocol.DeviceID]map[string]*clusterConfigDeviceInfo),
+@@ -923 +927,7 @@ func (m *model) folderCompletion(device protocol.DeviceID, folder string) (Folde
+-	state := m.remoteFolderStates[device][folder]
++	states, received := m.remoteFolderStates[device]
++	state, listed := states[folder]
++	if received && !listed && device != protocol.LocalDeviceID {
++		if cfg, ok := m.folderCfgs[folder]; ok && cfg.SharedWith(device) {
++			state = remoteFolderNotSharing
++		}
++	}
+@@ -1042 +1052,8 @@ func (m *model) NeedFolderFiles(folder string, page, perpage int) ([]protocol.Fi
+-		it, errFn := m.sdb.AllNeededGlobalFiles(folder, protocol.LocalDeviceID, config.PullOrderAlphabetic, 0, 0)
++		order := cfg.Order
++		if current, ok := m.cfg.Folder(folder); ok {
++			order = current.Order
++		}
++		if order == config.PullOrderRandom {
++			order = config.PullOrderAlphabetic
++		}
++		it, errFn := m.sdb.AllNeededGlobalFiles(folder, protocol.LocalDeviceID, order, 0, 0)
+@@ -1297,0 +1315 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
++	m.rooAnnouncements[deviceID] = ccDeviceInfos
+@@ -1906,0 +1925 @@ func (m *model) Closed(conn protocol.Connection, err error) {
++		delete(m.rooAnnouncements, deviceID)
+@@ -2047,0 +2067,6 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
++		if m.RooDataSaverActive(req.Folder) {
++			target, ok, readErr := m.sdb.GetGlobalFile(req.Folder, req.Name)
++			if readErr != nil || !ok || target.Size > RooDataSaverLargeFileSize {
++				return nil, protocol.ErrNoSuchFile
++			}
++		}
+@@ -2050 +2075,2 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+-		if info, err := folderFs.Lstat(tempFn); err != nil || !info.IsRegular() {
++		info, statErr := folderFs.Lstat(tempFn)
++		if statErr != nil || !info.IsRegular() {
+@@ -2053 +2079 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+-			l.Debugf("%v REQ(in) failed stating temp file (%v): %s: %q / %q o=%d s=%d", m, err, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size)
++			l.Debugf("%v REQ(in) failed stating temp file (%v): %s: %q / %q o=%d s=%d", m, statErr, deviceID.Short(), req.Folder, req.Name, req.Offset, req.Size)
+@@ -2056,3 +2082,5 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+-		_, err := readOffsetIntoBuf(folderFs, tempFn, req.Offset, res.data)
+-		if err == nil && scanner.Validate(res.data, req.Hash) {
+-			return res, nil
++		if !m.rooDataSaverDefers(req.Folder, info.Size()) {
++			_, err := readOffsetIntoBuf(folderFs, tempFn, req.Offset, res.data)
++			if err == nil && scanner.Validate(res.data, req.Hash) {
++				return res, nil
++			}
+@@ -2064 +2092 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
+-	if info, err := folderFs.Lstat(req.Name); err != nil || !info.IsRegular() {
++	if info, err := folderFs.Lstat(req.Name); err != nil || !info.IsRegular() || (m.RooDataSaverActive(req.Folder) && info.Size() > RooDataSaverLargeFileSize) {
+@@ -2340 +2368 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
+-		m.cfg.Modify(func(cfg *config.Configuration) {
++		_, err := m.cfg.Modify(func(cfg *config.Configuration) {
+@@ -2349,0 +2378,3 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
++		if err != nil {
++			slog.Warn("Failed to save the announced device name", slogutil.Error(err))
++		}
+@@ -3028,0 +3060,18 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
++		if fromCfg.Order != toCfg.Order || fromCfg.RooDataSaver != toCfg.RooDataSaver {
++			m.mut.Lock()
++			m.folderCfgs[folderID] = toCfg
++			runner, runnerOK := m.folderRunners.Get(folderID)
++			m.mut.Unlock()
++			if runnerOK {
++				if fromCfg.Order != toCfg.Order {
++					if reordering, ok := runner.(interface{ ReorderQueue(config.PullOrder) }); ok {
++						reordering.ReorderQueue(toCfg.Order)
++					}
++				}
++				if fromCfg.RooDataSaver && !toCfg.RooDataSaver {
++					runner.SchedulePull()
++					clusterConfigDevices.add(toCfg.DeviceIDs())
++				}
++			}
++		}
++
+diff --git a/lib/model/queue.go b/lib/model/queue.go
+index a00c792..d2555fb 100644
+--- a/lib/model/queue.go
++++ b/lib/model/queue.go
+@@ -9,0 +10,4 @@ import (
++	"cmp"
++	"math/rand"
++	"slices"
++	"strings"
+@@ -11,0 +16,2 @@ import (
++
++	"github.com/syncthing/syncthing/lib/config"
+@@ -69,0 +76,31 @@ func (q *jobQueue) BringToFront(filename string) {
++func (q *jobQueue) Reorder(order config.PullOrder) {
++	q.mut.Lock()
++	defer q.mut.Unlock()
++	switch order {
++	case config.PullOrderRandom:
++		rand.Shuffle(len(q.queued), func(i, j int) {
++			q.queued[i], q.queued[j] = q.queued[j], q.queued[i]
++		})
++	case config.PullOrderAlphabetic:
++		slices.SortStableFunc(q.queued, func(a, b jobQueueEntry) int {
++			return strings.Compare(a.name, b.name)
++		})
++	case config.PullOrderSmallestFirst:
++		slices.SortStableFunc(q.queued, func(a, b jobQueueEntry) int {
++			return cmp.Compare(a.size, b.size)
++		})
++	case config.PullOrderLargestFirst:
++		slices.SortStableFunc(q.queued, func(a, b jobQueueEntry) int {
++			return cmp.Compare(b.size, a.size)
++		})
++	case config.PullOrderOldestFirst:
++		slices.SortStableFunc(q.queued, func(a, b jobQueueEntry) int {
++			return cmp.Compare(a.modified, b.modified)
++		})
++	case config.PullOrderNewestFirst:
++		slices.SortStableFunc(q.queued, func(a, b jobQueueEntry) int {
++			return cmp.Compare(b.modified, a.modified)
++		})
++	}
++}
++
+diff --git a/lib/model/folder_sendrecv_test.go b/lib/model/folder_sendrecv_test.go
+--- a/lib/model/folder_sendrecv_test.go
++++ b/lib/model/folder_sendrecv_test.go
+@@ -1001 +1001 @@
+-			f.pullBlock(t.Context(), state, out)
++			f.pullBlock(t.Context(), state, out, newRooAdaptivePressure())

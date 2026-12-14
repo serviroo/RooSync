@@ -111,6 +111,7 @@ struct DeviceFolderPicker: View {
                         if staged[row.folder.id] != nil && needsPassword(type: row.folder.type) {
                             SecureField("Folder password", text: passwordBinding(for: row.folder.id))
                                 .textContentType(.password)
+                                .submitLabel(.done)
                                 .accessibilityIdentifier("pick-password-\(row.folder.id)")
                                 .disabled(isSharing)
                         }
@@ -137,6 +138,7 @@ struct DeviceFolderPicker: View {
                         if needsPassword(type: pickedType(for: url)) {
                             SecureField("Folder password", text: passwordBinding(for: "ext:" + url.path))
                                 .textContentType(.password)
+                                .submitLabel(.done)
                                 .accessibilityIdentifier("pick-password-ext-\(url.lastPathComponent)")
                                 .disabled(isSharing)
                         }
@@ -176,6 +178,7 @@ struct DeviceFolderPicker: View {
                 .disabled(isSharing)
             }
         }
+        .scrollDismissesKeyboard(.immediately)
         .task {
             if defaultsType == nil {
                 defaultsType = try? await store.folderDefaultType()
@@ -399,9 +402,11 @@ struct ConnectDevicesSection: View {
                 } label: {
                     VStack(alignment: .leading) {
                         Text("Connect \(store.connectableNames[device.id] ?? "\(device.id.prefix(7))…")")
-                        Text(store.connectableNames[device.id] == nil ? device.endpoint : "\(device.id.prefix(7)) · \(device.endpoint)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                        if store.connectableNames[device.id] != nil {
+                            Text("\(device.id.prefix(7))…")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .accessibilityIdentifier("connect-discovered-\(device.id)")

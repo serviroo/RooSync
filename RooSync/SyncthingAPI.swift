@@ -61,6 +61,9 @@ struct FolderStatus: Decodable, Equatable, Sendable {
     let needBytes: Int64
     let pullErrors: Int
     let needFiles: Int
+    let needDirectories: Int
+    let needSymlinks: Int
+    let needDeletes: Int
     let stateChanged: Date?
     let sequence: Int64
 
@@ -72,6 +75,9 @@ struct FolderStatus: Decodable, Equatable, Sendable {
         needBytes = try values.decodeIfPresent(Int64.self, forKey: .needBytes) ?? 0
         pullErrors = try values.decodeIfPresent(Int.self, forKey: .pullErrors) ?? 0
         needFiles = try values.decodeIfPresent(Int.self, forKey: .needFiles) ?? 0
+        needDirectories = try values.decodeIfPresent(Int.self, forKey: .needDirectories) ?? 0
+        needSymlinks = try values.decodeIfPresent(Int.self, forKey: .needSymlinks) ?? 0
+        needDeletes = try values.decodeIfPresent(Int.self, forKey: .needDeletes) ?? 0
         sequence = try values.decodeIfPresent(Int64.self, forKey: .sequence) ?? 0
         if let raw = try values.decodeIfPresent(String.self, forKey: .stateChanged) {
             stateChanged = parseSyncthingDate(raw)
@@ -81,7 +87,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case state, globalBytes, inSyncBytes, needBytes, pullErrors, needFiles, stateChanged, sequence
+        case state, globalBytes, inSyncBytes, needBytes, pullErrors, needFiles, needDirectories, needSymlinks, needDeletes, stateChanged, sequence
     }
 
     var fractionComplete: Double {
@@ -94,7 +100,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
         if state == "stopped" || state == "unavailable" { return "Stopped" }
         if state == "paused" { return "Paused" }
         if needBytes > 0 || isSyncing { return "Syncing" }
-        return state == "idle" ? "Up to date" : state.capitalized
+        return state == "idle" ? "Idle" : state.capitalized
     }
 
     var isSyncing: Bool {
@@ -118,6 +124,10 @@ struct PendingFolder: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
     let deviceID: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id.utf8.elementsEqual(rhs.id.utf8) && lhs.deviceID == rhs.deviceID && lhs.name == rhs.name
+    }
 
     var rowID: String { id + "\u{1F}" + deviceID }
     var displayName: String { nonBlank(name, or: id) }
@@ -201,6 +211,22 @@ struct ConnectionsSnapshot: Equatable, Sendable {
 struct SyncthingEvent: Decodable, Sendable {
     let id: Int
     let type: String
+    let data: [String: JSONEventValue]?
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(Int.self, forKey: .id)
+        type = try values.decode(String.self, forKey: .type)
+        if let raw = try values.decodeIfPresent(JSONEventValue.self, forKey: .data), case .object(let object) = raw {
+            data = object
+        } else {
+            data = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, data
+    }
 }
 
 func parseSyncthingDate(_ raw: String) -> Date? {
@@ -365,6 +391,38 @@ final class SyncthingAPI: Sendable {
         try await decoded("/rest/db/status", query: [URLQueryItem(name: "folder", value: id)])
     }
 
+    func transfers(_ folderID: String, page: Int = 1) async throws -> FolderTransfers {
+        try await decoded("/rest/roosync/v1/transfers", query: [
+            URLQueryItem(name: "folder", value: folderID),
+            URLQueryItem(name: "page", value: String(page)),
+            URLQueryItem(name: "perpage", value: "100")
+        ])
+    }
+
+    func prioritize(_ file: String, folderID: String) async throws {
+        try await send("/rest/db/prio", query: [
+            URLQueryItem(name: "folder", value: folderID),
+            URLQueryItem(name: "file", value: file),
+            URLQueryItem(name: "perpage", value: "100")
+        ], method: "POST")
+    }
+
+    func setOrder(_ order: String, folderID: String) async throws {
+        try await send("/rest/roosync/v1/folder", query: [URLQueryItem(name: "folder", value: folderID)], method: "PATCH", json: ["order": order])
+    }
+
+    func setDataSaver(_ enabled: Bool, folderID: String) async throws {
+        try await send("/rest/roosync/v1/folder", query: [URLQueryItem(name: "folder", value: folderID)], method: "PATCH", json: ["rooDataSaver": enabled])
+    }
+
+    func reportNetwork(metered: Bool, usable: Bool, changed: Bool) async throws {
+        try await send("/rest/roosync/v1/network", method: "POST", json: [
+            "metered": metered,
+            "usable": usable,
+            "changed": changed
+        ])
+    }
+
     func addDevice(id: String, name: String, address: String? = nil, allowedNetworks: [String]? = nil) async throws {
         var value = try await json("/rest/config/defaults/device") as? [String: Any] ?? [:]
         value["deviceID"] = id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -400,13 +458,21 @@ final class SyncthingAPI: Sendable {
         try await send(try deviceConfigPath(deviceID), method: "PATCH", json: ["allowedNetworks": networks])
     }
 
-    func addFolder(id: String, name: String, path: String, sharedWith: [String] = []) async throws {
+    func addFolder(id: String, name: String, path: String) async throws {
         var value = try await json("/rest/config/defaults/folder") as? [String: Any] ?? [:]
         value["id"] = id
         value["label"] = name
         value["path"] = path
-        value["devices"] = sharedWith.map { ["deviceID": $0] }
+        value["devices"] = [[String: String]]()
         try await send("/rest/config/folders", method: "POST", json: value)
+    }
+
+    func acceptNewOffer(_ folder: PendingFolder, base: String) async throws {
+        try await send(
+            "/rest/roosync/v1/accept-new",
+            method: "POST",
+            json: ["folderID": folder.id, "deviceID": folder.deviceID, "label": folder.name, "base": base]
+        )
     }
 
     func folderDefaultType() async throws -> String {
@@ -496,7 +562,7 @@ final class SyncthingAPI: Sendable {
         var query = [
             URLQueryItem(name: "since", value: String(since)),
             URLQueryItem(name: "timeout", value: String(timeout)),
-            URLQueryItem(name: "events", value: "StateChanged,FolderSummary,DeviceConnected,DeviceDisconnected,ConfigSaved,PendingDevicesChanged,PendingFoldersChanged")
+            URLQueryItem(name: "events", value: "StateChanged,FolderSummary,DeviceConnected,DeviceDisconnected,ConfigSaved,PendingDevicesChanged,PendingFoldersChanged,ItemFinished,FolderErrors,FolderCompletion,LocalIndexUpdated,RemoteIndexUpdated")
         ]
         if let limit {
             query.append(URLQueryItem(name: "limit", value: String(limit)))

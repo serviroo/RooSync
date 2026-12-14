@@ -31,6 +31,8 @@ pub struct PersistedSettings {
     pub original_networks: HashMap<String, Vec<String>>,
     #[serde(rename = "networkBeforeLanOnly", default, skip_serializing_if = "Option::is_none")]
     pub network_before_lan_only: Option<NetworkBeforeLanOnly>,
+    #[serde(rename = "connectionMetered", default, skip_serializing_if = "Option::is_none")]
+    pub connection_metered: Option<bool>,
 }
 
 fn default_start() -> i64 {
@@ -51,6 +53,7 @@ impl Default for PersistedSettings {
             lan_only: false,
             original_networks: HashMap::new(),
             network_before_lan_only: None,
+            connection_metered: None,
         }
     }
 }

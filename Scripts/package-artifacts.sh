@@ -28,10 +28,7 @@ PACKAGE_DIR="$ROOT/.build/package-$ARTIFACT_ID"
 mkdir -p "$OUTPUT_DIR" "$PACKAGE_DIR/Payload" "$PACKAGE_DIR/source/RooSync"
 cp -R "$APP_PATH" "$PACKAGE_DIR/Payload/"
 APP_BUNDLE="$PACKAGE_DIR/Payload/RooSync.app"
-cp "$ROOT/LICENSE" "$APP_BUNDLE/"
-cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/"
-mkdir -p "$APP_BUNDLE/third_party_licenses"
-cp -R "$LICENSES_DIR/." "$APP_BUNDLE/third_party_licenses/"
+"$ROOT/Scripts/embed-ios-licenses.sh" "$APP_BUNDLE"
 ditto -c -k --sequesterRsrc --keepParent \
 	"$APP_BUNDLE" \
 	"$OUTPUT_DIR/RooSync-device-app-$ARTIFACT_ID.zip"

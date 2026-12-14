@@ -19,10 +19,13 @@ targets:
     platform: iOS
     sources:
       - path: RooSync
+      - path: RooSyncShared
     info:
       path: RooSync/Info.plist
       properties:
         CFBundleDisplayName: RooSync
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "3"
         CFBundleURLTypes:
           - CFBundleURLName: com.rooindustries.roosync.pairing
             CFBundleURLSchemes:
@@ -57,13 +60,67 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: RooSync/RooSync.entitlements
         OTHER_LDFLAGS: "$(inherited) -lresolv"
+    postBuildScripts:
+      - name: Embed archive licenses
+        script: '"$SRCROOT/Scripts/embed-ios-licenses.sh" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"'
+        runOnlyWhenInstalling: true
+        basedOnDependencyAnalysis: false
+    scheme:
+      testTargets:
+        - RooSyncUITests
     dependencies:
       - framework: Frameworks/RooSyncCore.xcframework
         embed: true
       - sdk: AppIntents.framework
-    scheme:
-      testTargets:
-        - RooSyncUITests
+      - target: RooSyncShareExtension
+      - target: RooSyncWidgetExtension
+  RooSyncShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+      - path: RooSyncShared
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Add to RooSync
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "3"
+        NSExtension:
+          NSExtensionAttributes:
+            NSExtensionActivationRule: SUBQUERY(extensionItems, $extensionItem, SUBQUERY($extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data").@count == 1).@count == 1
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: ShareViewController
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rooindustries.roosync.share
+        PRODUCT_NAME: RooSyncShareExtension
+        CODE_SIGN_ENTITLEMENTS: ShareExtension/ShareExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+  RooSyncWidgetExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: WidgetExtension
+      - path: RooSyncShared
+    info:
+      path: WidgetExtension/Info.plist
+      properties:
+        CFBundleDisplayName: RooSync Status
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "3"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rooindustries.roosync.widget
+        PRODUCT_NAME: RooSyncWidgetExtension
+        CODE_SIGN_ENTITLEMENTS: WidgetExtension/WidgetExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
   RooSyncUITests:
     type: bundle.ui-testing
     platform: iOS

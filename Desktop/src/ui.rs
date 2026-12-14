@@ -246,6 +246,43 @@ struct FolderCardRow {
     summary: String,
     detail: String,
     conflict_count: usize,
+    transfer: Option<roosync::transfers::TransferSnapshot>,
+    peer_lines: Vec<PeerLine>,
+    transfer_stale: bool,
+    shared_remote_ids: Vec<String>,
+    folder_type: String,
+}
+
+#[derive(Clone)]
+struct PeerLine {
+    peer: roosync::transfers::Peer,
+    name: String,
+    connected: bool,
+}
+
+fn transfer_stale_now(row: &FolderCardRow, now: i64) -> bool {
+    row.transfer_stale || row.transfer.as_ref().map(|snapshot| snapshot.stale(now)).unwrap_or(true)
+}
+
+fn fresh_peer_lines(row: &FolderCardRow, now: i64) -> Vec<String> {
+    let Some(snapshot) = &row.transfer else { return Vec::new() };
+    row.peer_lines
+        .iter()
+        .map(|line| {
+            roosync::transfers::fresh_peer_label(&line.peer, &line.name, &row.label, transfer_stale_now(row, now), row.paused, snapshot.transfer.sequence == row.status.sequence, line.connected)
+        })
+        .collect()
+}
+
+fn folder_freshly_confirmed(row: &FolderCardRow, now: i64) -> bool {
+    if row.paused || transfer_stale_now(row, now) {
+        return false;
+    }
+    let Some(snapshot) = &row.transfer else { return false };
+    if snapshot.transfer.sequence != row.status.sequence || row.peer_lines.is_empty() {
+        return false;
+    }
+    row.peer_lines.iter().all(|line| line.connected && line.peer.state == "confirmed")
 }
 
 #[derive(Clone, Default)]
@@ -275,6 +312,17 @@ struct UiState {
     conn_out_total: i64,
     pending_devices: Vec<(String, String)>,
     pending_folders: Vec<(String, String, String, String)>,
+    activities: Vec<ActivityItem>,
+    cache_stale: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct ActivityItem {
+    id: String,
+    when: String,
+    title: String,
+    detail: String,
+    action: Option<String>,
 }
 
 enum Command {
@@ -284,6 +332,7 @@ enum Command {
     SignInTailscale,
     InstallTailscale,
     GenerateInvite,
+    GenerateQr,
     ReviewInvite(roosync::invite::Invite),
     ResolvePeer(String),
     Connect(roosync::invite::Invite),
@@ -312,10 +361,16 @@ enum Command {
     SaveIgnores { id: String, text: String },
     LoadLogs,
     LoadConflicts { id: String, label: String, path: String },
-    ResolveConflict { folder_id: String, folder_path: String, conflict_path: String, keep: bool },
+    ResolveConflict { folder_id: String, folder_path: String, conflict: roosync::status::ConflictFile, choice: roosync::status::ConflictChoice },
+    SetOrder { id: String, order: String },
+    SetSaver { id: String, enabled: bool },
+    Prioritize { id: String, file: String },
+    SetConnectionMetered(Option<bool>),
+    PickFileForFolder { id: String },
+    ActivityEvents(Vec<ActivityItem>),
     AcceptDevice { id: String, name: String },
     DismissDevice(String),
-    AcceptFolder { id: String, label: String, offered_by: String },
+    AcceptFolder { id: String, label: String, offered_by: String, expected_path: Option<String> },
     DismissFolder { id: String, device: String },
     ScanResults(HashMap<String, Vec<roosync::status::ConflictFile>>),
 }
@@ -330,15 +385,112 @@ enum Event {
     FirewallStatus(bool),
     ConflictCounts(HashMap<String, Vec<roosync::status::ConflictFile>>),
     ConflictsLoaded { folder_id: String, label: String, files: Vec<roosync::status::ConflictFile> },
+    ConflictResolved { folder_id: String, path: String },
     IgnoresLoaded { id: String, label: String, text: String },
     LogsLoaded(Vec<String>),
+    QrReady { url: String, invite: roosync::invite::Invite },
 }
 
 struct WorkerCaches {
     ts: Option<Result<roosync::tailscale::TailscaleStatus, String>>,
     scan_seqs: HashMap<String, i64>,
     conflict_counts: HashMap<String, usize>,
+    conflict_paths: HashMap<String, std::collections::HashSet<String>>,
     totals: Option<(i64, i64, std::time::Instant)>,
+    transfers: std::collections::HashMap<String, roosync::transfers::TransferSnapshot>,
+    activities: Vec<ActivityItem>,
+    activity_ids: std::collections::HashSet<String>,
+}
+
+
+fn apply_display_cache(mut state: UiState, caches: &mut WorkerCaches) -> UiState {
+    state.activities = caches.activities.clone();
+    let Some(identity) = roosync::syncconfig::local_device_id_from_config() else { return state };
+    let identity = roosync::pair::canonical_of(&identity);
+    let profile = roosync::syncconfig::syncthing_config_path().unwrap_or_default();
+    let Some(cache) = roosync::transfers::load_display_cache(&profile, &identity) else { return state };
+    state.cache_stale = true;
+    state.folders = cache
+        .folders
+        .iter()
+        .map(|folder| {
+            let transfer = cache.transfers.get(&folder.id).cloned().map(|mut snapshot| {
+                if snapshot.stale_reason.is_none() {
+                    snapshot.stale_reason = Some("Reconnecting; showing the last known state".into());
+                }
+                caches.transfers.insert(folder.id.clone(), snapshot.clone());
+                snapshot
+            });
+            let status = roosync::status::FolderStatus::default();
+            let peer_lines = transfer
+                .as_ref()
+                .map(|snapshot| {
+                    snapshot
+                        .transfer
+                        .peers
+                        .iter()
+                        .map(|peer| {
+                            let canonical = roosync::pair::canonical_of(&peer.device_id);
+                            let name = cache.peer_names.get(&canonical).cloned().unwrap_or_else(|| canonical.chars().take(7).collect());
+                            PeerLine { peer: peer.clone(), name, connected: false }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            FolderCardRow {
+                id: folder.id.clone(),
+                label: folder.label.clone(),
+                path: folder.path.clone(),
+                resolved_path: folder.resolved_path.clone(),
+                paused: folder.paused,
+                summary: "Unknown".into(),
+                detail: "Reconnecting; showing the last known state".into(),
+                peer_lines,
+                transfer,
+                transfer_stale: true,
+                shared_remote_ids: Vec::new(),
+                folder_type: folder.folder_type.clone(),
+                status,
+                conflict_count: caches.conflict_counts.get(&folder.id).copied().unwrap_or(0),
+            }
+        })
+        .collect();
+    state
+}
+
+fn save_display_cache(state: &UiState, caches: &WorkerCaches) {
+    let profile = roosync::syncconfig::syncthing_config_path().unwrap_or_default();
+    let identity = roosync::pair::canonical_of(&state.my_id);
+    if profile.is_empty() || identity.is_empty() {
+        return;
+    }
+    let cache = roosync::transfers::DisplayCache {
+        identity,
+        profile: profile.clone(),
+        folders: state
+            .folders
+            .iter()
+            .map(|folder| roosync::transfers::CachedFolder {
+                id: folder.id.clone(),
+                label: folder.label.clone(),
+                path: folder.path.clone(),
+                resolved_path: folder.resolved_path.clone(),
+                paused: folder.paused,
+                folder_type: folder.folder_type.clone(),
+            })
+            .collect(),
+        transfers: caches.transfers.clone(),
+        peer_names: state
+            .folders
+            .iter()
+            .flat_map(|folder| {
+                folder.peer_lines.iter().map(|line| {
+                    (roosync::pair::canonical_of(&line.peer.device_id), line.name.clone())
+                }).collect::<Vec<_>>()
+            })
+            .collect(),
+    };
+    roosync::transfers::save_display_cache(&profile, &cache);
 }
 
 fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
@@ -353,7 +505,7 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
         Err(e) => {
             state.setup = "down".into();
             state.status_line = e;
-            return state;
+            return apply_display_cache(state, caches);
         }
     };
     let snapshot = match roosync::pair::fetch_snapshot(&client) {
@@ -367,7 +519,7 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             roosync::syncconfig::invalidate_config_cache();
             state.setup = "down".into();
             state.status_line = e;
-            return state;
+            return apply_display_cache(state, caches);
         }
     };
     if full || caches.ts.is_none() {
@@ -527,6 +679,16 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             detail,
             status,
             conflict_count: caches.conflict_counts.get(&folder.id).copied().unwrap_or(0),
+            transfer: None,
+            peer_lines: Vec::new(),
+            transfer_stale: false,
+            shared_remote_ids: folder
+                .devices
+                .iter()
+                .map(|d| roosync::pair::canonical_of(&d.device_id))
+                .filter(|id| !id.is_empty() && *id != roosync::pair::canonical_of(&snapshot.my_id))
+                .collect(),
+            folder_type: folder.folder_type.clone(),
         });
     }
     let mut pending_devices: Vec<(String, String)> = snapshot
@@ -537,16 +699,74 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
     pending_devices.sort();
     state.pending_devices = pending_devices;
     let mut pending_folders: Vec<(String, String, String, String)> = Vec::new();
-    for (fid, pf) in &snapshot.pending_folders {
-        for (dev, offer) in &pf.offered_by {
-            let canonical = roosync::pair::canonical_of(dev);
-            let name = device_name.get(&canonical).cloned().unwrap_or_default();
-            let display = if name.is_empty() { dev.clone() } else { name };
-            pending_folders.push((fid.clone(), offer.label.clone(), display, dev.clone()));
+    if let Err(message) = snapshot.check_offer_ids() {
+        state.status_line = message.into();
+    } else {
+        for (fid, pf) in &snapshot.pending_folders {
+            for (dev, offer) in &pf.offered_by {
+                let canonical = roosync::pair::canonical_of(dev);
+                let name = device_name.get(&canonical).cloned().unwrap_or_default();
+                let display = if name.is_empty() { dev.clone() } else { name };
+                pending_folders.push((fid.clone(), offer.label.clone(), display, dev.clone()));
+            }
         }
     }
     pending_folders.sort();
     state.pending_folders = pending_folders;
+    let now = roosync::status::now_seconds();
+    let connected_canonical: std::collections::HashSet<String> = connected
+        .iter()
+        .filter(|(_, online)| **online)
+        .map(|(id, _)| roosync::pair::canonical_of(id))
+        .collect();
+    for row in &mut state.folders {
+        let snapshot = match roosync::transfers::fetch(&client, &row.id) {
+            Ok(transfer) => {
+                let stale_reason = if transfer.sequence != row.status.sequence {
+                    Some("Changed while reading".to_string())
+                } else {
+                    None
+                };
+                let snapshot = roosync::transfers::TransferSnapshot {
+                    transfer,
+                    fetched_at: now,
+                    stale_reason,
+                };
+                caches.transfers.insert(row.id.clone(), snapshot.clone());
+                Some(snapshot)
+            }
+            Err(error) => caches.transfers.get(&row.id).cloned().map(|mut snapshot| {
+                snapshot.stale_reason = Some(error);
+                caches.transfers.insert(row.id.clone(), snapshot.clone());
+                snapshot
+            }),
+        };
+        row.transfer_stale = snapshot.as_ref().map(|snap| snap.stale(now)).unwrap_or(false);
+        row.peer_lines = snapshot
+            .as_ref()
+            .map(|snap| {
+                snap.transfer
+                    .peers
+                    .iter()
+                    .map(|peer| {
+                        let canonical = roosync::pair::canonical_of(&peer.device_id);
+                        let name = device_name.get(&canonical).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| canonical.chars().take(7).collect());
+                        PeerLine {
+                            peer: peer.clone(),
+                            name,
+                            connected: connected_canonical.contains(&canonical),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        row.transfer = snapshot;
+    }
+    let live_folder_ids: std::collections::HashSet<String> = state.folders.iter().map(|row| row.id.clone()).collect();
+    caches.transfers.retain(|id, _| live_folder_ids.contains(id));
+    caches.conflict_counts.retain(|id, _| live_folder_ids.contains(id));
+    state.activities = caches.activities.clone();
+    save_display_cache(&state, caches);
     state
 }
 
@@ -591,11 +811,82 @@ fn emit_action_state(caches: &mut WorkerCaches, tx: &mpsc::Sender<Event>, ctx: &
     ctx.request_repaint();
 }
 
-const EVENT_FILTER: &str = "StateChanged,FolderSummary,DeviceConnected,DeviceDisconnected,ConfigSaved,PendingDevicesChanged,PendingFoldersChanged";
+const EVENT_FILTER: &str = "StateChanged,FolderSummary,DeviceConnected,DeviceDisconnected,ConfigSaved,PendingDevicesChanged,PendingFoldersChanged,ItemFinished,FolderErrors,RemoteIndexUpdated,FolderCompletion,LocalIndexUpdated";
 
 fn parse_event_ids(data: &[u8]) -> Vec<i64> {
     let Ok(events) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else { return Vec::new() };
     events.iter().filter_map(|e| e.get("id").and_then(|x| x.as_i64())).collect()
+}
+
+fn event_activities(data: &[u8]) -> Vec<ActivityItem> {
+    let Ok(events) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else { return Vec::new() };
+    let mut out = Vec::new();
+    for event in events {
+        let id = event.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let kind = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let when = event.get("time").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let empty = serde_json::json!({});
+        let data = event.get("data").filter(|v| v.is_object()).unwrap_or(&empty);
+        let text = |key: &str| data.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let number = |key: &str| data.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+        let folder = text("folder");
+        let (title, detail, action) = match kind {
+            "ItemFinished" => {
+                let item = text("item");
+                let error = text("error");
+                let item_name = if item.is_empty() { "a file".to_string() } else { item.clone() };
+                if !error.is_empty() {
+                    (format!("Could not sync {}", item_name), error, Some(format!("Open folder:{}", folder)))
+                } else if text("action") == "delete" {
+                    (format!("Removed {}", item_name), format!("Finished in {}.", folder), Some(format!("Open folder:{}", folder)))
+                } else if text("type") == "file" {
+                    (format!("Copied {}", item_name), format!("Finished in {}.", folder), Some(format!("Open folder:{}", folder)))
+                } else {
+                    (format!("Updated {}", item_name), format!("Finished in {}.", folder), Some(format!("Open folder:{}", folder)))
+                }
+            }
+            "FolderErrors" => ("Folder needs attention".to_string(), format!("Review errors in {}.", folder), Some(format!("Open folder:{}", folder))),
+            "FolderCompletion" => {
+                let items = number("needItems");
+                let deletes = number("needDeletes");
+                if items <= 0 && deletes <= 0 {
+                    continue;
+                }
+                let device = text("device");
+                let mut parts = Vec::new();
+                if items > 0 {
+                    parts.push(format!("{} item{}", items, if items == 1 { "" } else { "s" }));
+                }
+                if deletes > 0 {
+                    parts.push(format!("{} deletion{}", deletes, if deletes == 1 { "" } else { "s" }));
+                }
+                (format!("{} is receiving", if device.is_empty() { "A device" } else { &device }), format!("{} pending in {}.", parts.join(" and "), folder), Some(format!("Open folder:{}", folder)))
+            }
+            "LocalIndexUpdated" => {
+                let files = number("files").max(number("items"));
+                if files <= 0 {
+                    continue;
+                }
+                (format!("This computer indexed {} change{}", files, if files == 1 { "" } else { "s" }), format!("Changes in {} were indexed.", folder), None)
+            }
+            "RemoteIndexUpdated" => {
+                let files = number("files").max(number("items"));
+                if files <= 0 {
+                    continue;
+                }
+                (format!("A device sent {} change{}", files, if files == 1 { "" } else { "s" }), format!("Incoming changes for {}.", folder), Some(format!("Open folder:{}", folder)))
+            }
+            _ => continue,
+        };
+        out.push(ActivityItem {
+            id: format!("event-{}", id),
+            when,
+            title,
+            detail,
+            action,
+        });
+    }
+    out
 }
 
 fn watch_events(self_tx: mpsc::Sender<Command>) {
@@ -622,12 +913,17 @@ fn watch_events(self_tx: mpsc::Sender<Command>) {
                     let ids = parse_event_ids(&data);
                     if let Some(last) = ids.iter().max() {
                         since = *last;
+                        let mut activity_items = event_activities(&data);
                         std::thread::sleep(std::time::Duration::from_millis(300));
                         let drain_path = format!("/rest/events?since={}&timeout=0&events={}", since, EVENT_FILTER);
                         if let Ok(extra) = client.do_request_timeout("GET", &drain_path, None, std::time::Duration::from_secs(5)) {
+                            activity_items.extend(event_activities(&extra));
                             if let Some(newer) = parse_event_ids(&extra).into_iter().max() {
                                 since = newer;
                             }
+                        }
+                        if !activity_items.is_empty() {
+                            let _ = self_tx.send(Command::ActivityEvents(activity_items));
                         }
                         let _ = self_tx.send(Command::QuickRefresh);
                     }
@@ -719,7 +1015,11 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
         ts: None,
         scan_seqs: HashMap::new(),
         conflict_counts: HashMap::new(),
+        conflict_paths: HashMap::new(),
         totals: None,
+        transfers: HashMap::new(),
+        activities: Vec::new(),
+        activity_ids: std::collections::HashSet::new(),
     };
     let send = |tx: &mpsc::Sender<Event>, event: Event| {
         let _ = tx.send(event);
@@ -728,14 +1028,43 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
     while let Ok(command) = rx.recv() {
         match command {
             Command::Refresh => {
+                if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
+                    roosync::transfers::report_current_network(&client, false);
+                }
                 emit_state(&mut caches, &tx, &ctx, &self_tx, true, false);
             }
             Command::QuickRefresh => {
+                if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
+                    roosync::transfers::report_current_network(&client, false);
+                }
                 emit_state(&mut caches, &tx, &ctx, &self_tx, false, true);
             }
             Command::ScanResults(map) => {
                 for (id, files) in &map {
                     caches.conflict_counts.insert(id.clone(), files.len());
+                    let had_baseline = caches.conflict_paths.contains_key(id);
+                    let known = caches.conflict_paths.entry(id.clone()).or_default();
+                    let current: std::collections::HashSet<String> = files.iter().map(|file| file.path.clone()).collect();
+                    for file in files {
+                        if had_baseline && !known.contains(&file.path) {
+                            let activity_id = format!("conflict:{}:{}", id, file.path);
+                            if caches.activity_ids.insert(activity_id.clone()) {
+                                caches.activities.insert(0, ActivityItem {
+                                    id: activity_id,
+                                    when: chrono::Local::now().to_rfc3339(),
+                                    title: format!("Conflict in {}", file.original_path.rsplit('/').next().unwrap_or(&file.name)),
+                                    detail: format!("Review both versions in {}.", id),
+                                    action: Some(format!("Review conflicts:{}", id)),
+                                });
+                            }
+                        }
+                    }
+                    *known = current;
+                }
+                if caches.activities.len() > 30 {
+                    for old in caches.activities.split_off(30) {
+                        caches.activity_ids.remove(&old.id);
+                    }
                 }
                 send(&tx, Event::ConflictCounts(map));
                 emit_state(&mut caches, &tx, &ctx, &self_tx, false, true);
@@ -751,6 +1080,11 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 }
             }
             Command::SwitchProfile => {
+                caches.transfers.clear();
+                caches.activities.clear();
+                caches.activity_ids.clear();
+                caches.conflict_counts.clear();
+                caches.conflict_paths.clear();
                 let tx2 = tx.clone();
                 let ctx2 = ctx.clone();
                 let self2 = self_tx.clone();
@@ -848,6 +1182,13 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             }
             Command::GenerateInvite => match roosync::pair::generate_invite() {
                 Ok(invite) => send(&tx, Event::InviteCopied(invite.url())),
+                Err(e) => send(&tx, Event::Message(e)),
+            },
+            Command::GenerateQr => match roosync::pair::generate_invite() {
+                Ok(invite) => {
+                    let url = invite.url();
+                    send(&tx, Event::QrReady { url, invite });
+                }
                 Err(e) => send(&tx, Event::Message(e)),
             },
             Command::ReviewInvite(invite) => match open_review_checks(&invite) {
@@ -1142,20 +1483,106 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 let tx2 = tx.clone();
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
-                    let files = roosync::status::scan_conflicts(&path);
+                    let files = roosync::status::scan_conflicts(&path)
+                        .into_iter()
+                        .filter_map(|file| roosync::status::review_conflict(&path, &file.path).ok())
+                        .collect();
                     let _ = tx2.send(Event::ConflictsLoaded { folder_id: id, label, files });
                     ctx2.request_repaint();
                 });
             }
-            Command::ResolveConflict { folder_id, folder_path, conflict_path, keep } => {
-                let outcome = roosync::status::resolve_conflict(&folder_path, &conflict_path, keep);
+            Command::ResolveConflict { folder_id, folder_path, conflict, choice } => {
+                let outcome = roosync::status::resolve_conflict(&folder_path, &conflict, choice);
                 if let Err(e) = outcome {
                     send(&tx, Event::Message(e));
-                } else if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
-                    let _ = client.do_request("POST", &format!("/rest/db/scan?folder={}", roosync::status::url_escape(&folder_id)), None);
+                } else {
+                    send(&tx, Event::ConflictResolved { folder_id: folder_id.clone(), path: conflict.path.clone() });
+                    if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
+                        let _ = client.do_request("POST", &format!("/rest/db/scan?folder={}", roosync::status::url_escape(&folder_id)), None);
+                    }
                 }
                 caches.scan_seqs.insert(folder_id, -1);
                 emit_state(&mut caches, &tx, &ctx, &self_tx, false, false);
+            }
+            Command::SetOrder { id, order } => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_cached_syncthing()?;
+                    let body = serde_json::json!({ "order": order });
+                    client.do_request("PATCH", &format!("/rest/roosync/v1/folder?folder={}", roosync::status::url_escape(&id)), Some(body.to_string().as_bytes()))?;
+                    Ok(())
+                })();
+                emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
+            }
+            Command::SetSaver { id, enabled } => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_cached_syncthing()?;
+                    let body = serde_json::json!({ "rooDataSaver": enabled });
+                    client.do_request("PATCH", &format!("/rest/roosync/v1/folder?folder={}", roosync::status::url_escape(&id)), Some(body.to_string().as_bytes()))?;
+                    Ok(())
+                })();
+                emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
+            }
+            Command::Prioritize { id, file } => {
+                let outcome = (|| -> Result<(), String> {
+                    let client = roosync::syncconfig::open_cached_syncthing()?;
+                    client.do_request("POST", &format!("/rest/db/prio?folder={}&file={}", roosync::status::url_escape(&id), roosync::status::url_escape(&file)), None)?;
+                    Ok(())
+                })();
+                emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
+            }
+            Command::SetConnectionMetered(value) => {
+                let result = roosync::settings::mutate_settings(|settings| settings.connection_metered = value);
+                if result.is_ok() {
+                    if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
+                        roosync::transfers::report_current_network(&client, true);
+                    }
+                }
+                emit_action_state(&mut caches, &tx, &ctx, &self_tx, result.err().map(|e| e.to_string()));
+            }
+            Command::PickFileForFolder { id } => {
+                let tx2 = tx.clone();
+                let ctx2 = ctx.clone();
+                let self2 = self_tx.clone();
+                std::thread::spawn(move || {
+                    let outcome = pick_file_dialog()
+                        .ok_or_else(|| "No file was chosen.".to_string())
+                        .and_then(|file| {
+                            let client = roosync::syncconfig::open_cached_syncthing()?;
+                            let snapshot = roosync::pair::fetch_snapshot(&client).map_err(|e| e.to_string())?;
+                            let folder = snapshot.folders.iter().find(|folder| folder.id == id).ok_or_else(|| "The folder is no longer configured.".to_string())?;
+                            if folder.paused || !matches!(folder.folder_type.as_str(), "sendreceive" | "sendonly") {
+                                return Err("This folder cannot receive files right now.".to_string());
+                            }
+                            let target = if folder.resolved_path.is_empty() { folder.path.clone() } else { folder.resolved_path.clone() };
+                            add_file_to_folder(&target, std::path::Path::new(&file))
+                        });
+                    if let Err(error) = outcome {
+                        if error != "No file was chosen." {
+                            let _ = tx2.send(Event::Message(error));
+                            ctx2.request_repaint();
+                        }
+                    } else if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
+                        let _ = client.do_request("POST", &format!("/rest/db/scan?folder={}", roosync::status::url_escape(&id)), None);
+                        let _ = self2.send(Command::QuickRefresh);
+                    }
+                });
+            }
+            Command::ActivityEvents(items) => {
+                let mut changed = false;
+                for item in items {
+                    if caches.activity_ids.insert(item.id.clone()) {
+                        caches.activities.insert(0, item);
+                        changed = true;
+                    }
+                }
+                if caches.activities.len() > 30 {
+                    for old in caches.activities.split_off(30) {
+                        caches.activity_ids.remove(&old.id);
+                    }
+                }
+                if changed {
+                    emit_state(&mut caches, &tx, &ctx, &self_tx, false, true);
+                }
             }
             Command::AcceptDevice { id, name } => {
                 let outcome = (|| -> Result<(), String> {
@@ -1181,80 +1608,32 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
-            Command::AcceptFolder { id, label, offered_by } => {
+            Command::AcceptFolder { id, label, offered_by, expected_path } => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let my_id = match roosync::pair::fetch_snapshot(&client) {
-                        Ok(snap) => snap.my_id,
-                        Err(e) => return Err(e.to_string()),
-                    };
-                    let base = client
-                        .do_request("GET", "/rest/config/options", None)
-                        .ok()
-                        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-                        .and_then(|v| v.get("defaultFolderPath").and_then(|x| x.as_str()).map(String::from))
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or_else(|| std::env::var_os("HOME").map(|h| h.to_string_lossy().to_string()).unwrap_or_default());
-                    if base.is_empty() {
-                        return Err("no default folder location is known".into());
+                    let snapshot = roosync::pair::fetch_snapshot(&client).map_err(|e| e.to_string())?;
+                    if snapshot.require_offer(&id, &offered_by)?.label != label {
+                        return Err("This folder offer changed. Review the pending shares again.".into());
                     }
+                    let my_id = &snapshot.my_id;
                     let canonical = roosync::pair::canonical_of(&offered_by);
-                    let untrusted = if canonical.is_empty() {
-                        false
-                    } else {
-                        roosync::pair::get_device_config(&client, &canonical).map(|d| d.untrusted).unwrap_or(false)
-                    };
-                    if let Ok(existing) = roosync::pair::list_folders(&client) {
-                        if let Some(folder) = existing.iter().find(|f| f.id == id) {
-                            let body = serde_json::json!({
-                                "deviceID": canonical,
-                                "folderID": folder.id,
-                                "expectedPath": folder.path,
-                                "expectedUntrusted": untrusted,
-                            });
-                            client.do_request("POST", "/rest/roosync/v1/share", Some(body.to_string().as_bytes()))?;
-                            return Ok(());
-                        }
+                    if canonical.is_empty() { return Err("The offering device ID is invalid.".into()); }
+                    let untrusted = snapshot.devices.iter()
+                        .find(|device| device.device_id == offered_by && device.device_id != *my_id)
+                        .ok_or("The offering device is not paired.")?
+                        .untrusted;
+                    if let Some(path) = expected_path {
+                        let body = serde_json::json!({
+                            "deviceID": canonical,
+                            "folderID": id,
+                            "expectedPath": path,
+                            "expectedUntrusted": untrusted,
+                        });
+                        client.do_request("POST", "/rest/roosync/v1/share", Some(body.to_string().as_bytes()))?;
+                        return Ok(());
                     }
-                    let raw_dirname = if label.is_empty() { id.clone() } else { label.clone() };
-                    let mut dirname: String = raw_dirname
-                        .chars()
-                        .map(|c| if c == '/' || c == '\\' || c.is_control() { '-' } else { c })
-                        .collect();
-                    dirname = dirname.trim_matches('.').to_string();
-                    if dirname.is_empty() || dirname == "." || dirname == ".." {
-                        dirname = id
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-                            .collect::<String>()
-                            .trim_matches(|c| c == '.' || c == '-' || c == ' ')
-                            .to_string();
-                    }
-                    if dirname.is_empty() {
-                        dirname = "syncthing-folder".to_string();
-                    }
-                    let base_path = std::path::Path::new(&base);
-                    let path = base_path.join(&dirname).to_string_lossy().to_string();
-                    let resolved = std::path::Path::new(&path);
-                    if !resolved.starts_with(base_path) {
-                        return Err("the folder location escapes the default folder path".into());
-                    }
-                    std::fs::create_dir_all(resolved).map_err(|e| format!("could not create the folder: {}", e))?;
-                    let mut devices = vec![serde_json::json!({ "deviceID": my_id })];
-                    if !canonical.is_empty() {
-                        devices.push(serde_json::json!({ "deviceID": canonical }));
-                    }
-                    let body = serde_json::json!({
-                        "id": id,
-                        "label": label,
-                        "path": path,
-                        "type": "sendreceive",
-                        "devices": devices,
-                        "rescanIntervalS": 3600,
-                        "fsWatcherEnabled": true,
-                        "fsWatcherDelayS": 10,
-                    });
-                    client.do_request("POST", "/rest/config/folders", Some(body.to_string().as_bytes()))?;
+                    let body = serde_json::json!({"folderID": id, "deviceID": canonical, "label": label});
+                    client.do_request("POST", "/rest/roosync/v1/accept-new", Some(body.to_string().as_bytes()))?;
                     Ok(())
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
@@ -1262,6 +1641,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             Command::DismissFolder { id, device } => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
+                    roosync::pair::fetch_snapshot(&client).map_err(|e| e.to_string())?.require_offer(&id, &device)?;
                     client.do_request("DELETE", &format!("/rest/cluster/pending/folders?folder={}&device={}", roosync::status::url_escape(&id), roosync::status::url_escape(&device)), None)?;
                     Ok(())
                 })();
@@ -1269,6 +1649,72 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             }
         }
     }
+}
+
+
+fn pick_file_dialog() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Choose a file to add")
+        .pick_file()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn add_file_to_folder(folder_path: &str, source: &std::path::Path) -> Result<(), String> {
+    let root = std::path::Path::new(folder_path);
+    let root_meta = std::fs::symlink_metadata(root).map_err(|e| format!("could not inspect the folder: {}", e))?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err("the sync folder is not a real directory".into());
+    }
+    let source_meta = std::fs::symlink_metadata(source).map_err(|e| format!("could not inspect the file: {}", e))?;
+    if source_meta.file_type().is_symlink() || !source_meta.file_type().is_file() {
+        return Err("only a plain regular file can be added".into());
+    }
+    let name = source.file_name().and_then(|n| n.to_str()).ok_or("the file name is invalid")?;
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) || lower == ".stfolder" || lower == ".stignore" || lower == ".stversions" || name.starts_with(".syncthing.") || name.starts_with("~syncthing~") || name.contains(".sync-conflict-") || name.chars().any(char::is_control) {
+        return Err("that file name cannot be added to a sync folder".into());
+    }
+    let destination = root.join(name);
+    if destination.exists() {
+        return Err("a file with that name already exists in the folder".into());
+    }
+    let temporary = root.join(format!(".syncthing.{}.tmp", uuid_like()));
+    {
+        let mut input = std::fs::File::open(source).map_err(|e| format!("could not open the file: {}", e))?;
+        let mut output = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|e| format!("could not stage the file: {}", e))?;
+        let copy_result = (|| -> Result<(), String> {
+            std::io::copy(&mut input, &mut output).map_err(|e| format!("could not copy the file: {}", e))?;
+            output.sync_all().map_err(|e| format!("could not finish staging the file: {}", e))
+        })();
+        if let Err(error) = copy_result {
+            drop(output);
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+    }
+    match std::fs::hard_link(&temporary, &destination) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temporary);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temporary);
+            if destination.exists() {
+                Err("a file with that name already exists in the folder".into())
+            } else {
+                Err(format!("could not add the file: {}", e))
+            }
+        }
+    }
+}
+
+fn uuid_like() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{:x}-{:x}", now, std::process::id())
 }
 
 fn patch_options(body: &serde_json::Value) -> Result<(), String> {
@@ -1286,9 +1732,12 @@ enum Modal {
     Hours { start: String, end: String },
     Speed { upload: bool, custom: String },
     Browse { canonical: String, display: String },
-    Ignores { id: String, label: String, text: String },
+    Ignores { id: String, label: String, text: String, preview: Vec<String> },
     Logs,
     Conflicts { folder_id: String, label: String },
+    Transfers { folder_id: String, label: String },
+    Qr { url: String, invite: roosync::invite::Invite, advanced: bool },
+    FirstRunShare { path: String },
 }
 
 struct ShareRow {
@@ -1302,6 +1751,7 @@ struct ShareRow {
 enum Screen {
     Devices,
     Folders,
+    Activity,
     Settings,
 }
 
@@ -1324,6 +1774,9 @@ struct RoosyncApp {
     copied_at: Option<std::time::Instant>,
     copied_id_at: Option<std::time::Instant>,
     pending_copy: Option<String>,
+    pending_first_share_path: Option<String>,
+    first_run_pick: bool,
+    focus_paste_invite: bool,
     notice: Option<(String, std::time::Instant)>,
     last_dark: Option<bool>,
 }
@@ -1358,6 +1811,9 @@ impl RoosyncApp {
             copied_at: None,
             copied_id_at: None,
             pending_copy: None,
+            pending_first_share_path: None,
+            first_run_pick: false,
+            focus_paste_invite: false,
             notice: None,
             last_dark: None,
         };
@@ -1405,6 +1861,7 @@ impl RoosyncApp {
                     self.waiting_since = None;
                 }
                 Event::FolderRows { canonical, display, rows } => {
+                    let first_path = self.pending_first_share_path.clone();
                     self.share_rows = rows
                         .into_iter()
                         .map(|(r, needs)| ShareRow {
@@ -1414,7 +1871,15 @@ impl RoosyncApp {
                             password: String::new(),
                         })
                         .collect();
+                    if let Some(path) = first_path {
+                        self.add_share_path(&path);
+                        self.pending_first_share_path = None;
+                    }
                     self.modal = Modal::ChooseFolders { canonical, display };
+                    self.waiting_since = None;
+                }
+                Event::QrReady { url, invite } => {
+                    self.modal = Modal::Qr { url, invite, advanced: false };
                     self.waiting_since = None;
                 }
                 Event::Message(message) => {
@@ -1423,11 +1888,17 @@ impl RoosyncApp {
                 }
                 Event::PickedFolder(path) => {
                     if !path.is_empty() {
-                        if matches!(self.modal, Modal::ChooseFolders { .. }) {
+                        if self.first_run_pick {
+                            self.first_run_pick = false;
+                            self.pending_first_share_path = Some(path.clone());
+                            self.modal = Modal::FirstRunShare { path };
+                        } else if matches!(self.modal, Modal::ChooseFolders { .. }) {
                             self.add_share_path(&path);
                         } else {
                             self.browse_buffer = path;
                         }
+                    } else {
+                        self.first_run_pick = false;
                     }
                     self.waiting_since = None;
                 }
@@ -1436,7 +1907,9 @@ impl RoosyncApp {
                 }
                 Event::ConflictCounts(map) => {
                     for (id, files) in map {
-                        self.conflict_files.insert(id, files);
+                        if let Some(row) = self.state.folders.iter_mut().find(|row| row.id == id) {
+                            row.conflict_count = files.len();
+                        }
                     }
                 }
                 Event::ConflictsLoaded { folder_id, label, files } => {
@@ -1444,8 +1917,16 @@ impl RoosyncApp {
                     self.modal = Modal::Conflicts { folder_id, label };
                     self.waiting_since = None;
                 }
+                Event::ConflictResolved { folder_id, path } => {
+                    if let Some(files) = self.conflict_files.get_mut(&folder_id) {
+                        files.retain(|file| file.path != path);
+                    }
+                    if let Some(row) = self.state.folders.iter_mut().find(|row| row.id == folder_id) {
+                        row.conflict_count = row.conflict_count.saturating_sub(1);
+                    }
+                }
                 Event::IgnoresLoaded { id, label, text } => {
-                    self.modal = Modal::Ignores { id, label, text };
+                    self.modal = Modal::Ignores { id, label, text, preview: Vec::new() };
                     self.waiting_since = None;
                 }
                 Event::LogsLoaded(lines) => {
@@ -1519,6 +2000,7 @@ impl eframe::App for RoosyncApp {
                         match self.screen {
                             Screen::Devices => self.devices_screen(ui),
                             Screen::Folders => self.folders_screen(ui),
+                            Screen::Activity => self.activity_screen(ui),
                             Screen::Settings => self.settings_screen(ui),
                         }
                         ui.add_space(20.0);
@@ -1748,9 +2230,10 @@ fn switch_widget(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
     response
 }
 
-fn dots_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+fn dots_button(ui: &mut egui::Ui, id: egui::Id, label: &str) -> egui::Response {
     let desired = egui::vec2(28.0, 24.0);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let (_, rect) = ui.allocate_space(desired);
+    let response = ui.interact(rect, id, egui::Sense::click());
     let label_owned = label.to_string();
     response.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label_owned.clone()));
     if ui.is_rect_visible(rect) {
@@ -1790,7 +2273,7 @@ impl RoosyncApp {
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    for (screen, label) in [(Screen::Devices, "Devices"), (Screen::Folders, "Folders"), (Screen::Settings, "Settings")] {
+                    for (screen, label) in [(Screen::Devices, "Devices"), (Screen::Folders, "Folders"), (Screen::Activity, "Activity"), (Screen::Settings, "Settings")] {
                         let selected = self.screen == screen;
                         let text = egui::RichText::new(label).size(14.0).color(if selected {
                             egui::Color32::WHITE
@@ -1880,6 +2363,11 @@ impl RoosyncApp {
             );
             ui.add_space(8.0);
         }
+        let first_run = setup == "ready"
+            && self.state.rows.is_empty()
+            && self.state.folders.is_empty()
+            && self.state.pending_devices.is_empty()
+            && self.state.pending_folders.is_empty();
         if setup == "ready" && (!self.state.pending_devices.is_empty() || !self.state.pending_folders.is_empty()) {
             section_header(ui, "Pending shares");
             let pending_devices = self.state.pending_devices.clone();
@@ -1929,7 +2417,8 @@ impl RoosyncApp {
                             let accept = primary_button(ui, "Accept");
                             access_label(ui.ctx(), accept.id, &format!("Accept folder {}", fid));
                             if accept.clicked() {
-                                actions.push(Command::AcceptFolder { id: fid.clone(), label: label.clone(), offered_by: device.clone() });
+                                let expected_path = self.state.folders.iter().find(|f| f.id == *fid).map(|f| f.path.clone());
+                                actions.push(Command::AcceptFolder { id: fid.clone(), label: label.clone(), offered_by: device.clone(), expected_path });
                             }
                             let dismiss = secondary_button(ui, "Dismiss");
                             access_label(ui.ctx(), dismiss.id, &format!("Dismiss folder {}", fid));
@@ -1944,6 +2433,35 @@ impl RoosyncApp {
                         card_separator(ui);
                     }
                 }
+            });
+            ui.add_space(16.0);
+        }
+        if first_run {
+            card(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Where are your files?").size(17.0).family(semibold_family()));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Start with a folder here or connect another device first.").size(12.5).color(caption_color(dark)));
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    let other = secondary_button(ui, "On another device");
+                    access_label(ui.ctx(), other.id, "On another device");
+                    if other.clicked() {
+                        self.focus_paste_invite = true;
+                    }
+                    let here = primary_button(ui, "On this computer");
+                    access_label(ui.ctx(), here.id, "On this computer");
+                    if here.clicked() {
+                        self.first_run_pick = true;
+                        actions.push(Command::PickFolder);
+                    }
+                    let qr = secondary_button(ui, "Show my QR code");
+                    access_label(ui.ctx(), qr.id, "Show my QR code");
+                    if qr.clicked() {
+                        actions.push(Command::GenerateQr);
+                    }
+                });
+                ui.add_space(8.0);
             });
             ui.add_space(16.0);
         }
@@ -1968,7 +2486,7 @@ impl RoosyncApp {
                             ui.label(egui::RichText::new(presence_caption).size(12.5).color(caption_color(dark)));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let dots = dots_button(ui, &format!("More actions for {}", row.name));
+                            let dots = dots_button(ui, egui::Id::new(("device-actions", &row.id)), &format!("More actions for {}", row.name));
                             let popup_id = ui.make_persistent_id(format!("overflow-{}", row.id));
                             if dots.clicked() {
                                 ui.memory_mut(|mem| mem.toggle_popup(popup_id));
@@ -1982,6 +2500,7 @@ impl RoosyncApp {
                                 }
                             });
                             if rename_clicked {
+                                ui.memory_mut(|mem| mem.close_popup());
                                 self.rename_buffer = row.name.clone();
                                 self.modal = Modal::Rename { canonical: row.id.clone(), original: row.name.clone() };
                             }
@@ -2013,19 +2532,13 @@ impl RoosyncApp {
                 section_header(ui, "Nearby on Tailscale");
                 let count = peers.len();
                 card(ui, |ui| {
-                    for (index, (name, online, address)) in peers.iter().enumerate() {
+                    for (index, (name, online, _address)) in peers.iter().enumerate() {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.set_min_height(36.0);
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(name).size(14.0).family(semibold_family()));
-                                let caption = if !online {
-                                    "Offline".to_string()
-                                } else if address.is_empty() {
-                                    "On your tailnet".to_string()
-                                } else {
-                                    address.clone()
-                                };
+                                let caption = if *online { "On your tailnet" } else { "Offline" };
                                 ui.label(egui::RichText::new(caption).size(12.5).color(caption_color(dark)));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2053,6 +2566,13 @@ impl RoosyncApp {
                     ui.set_min_height(36.0);
                     ui.label(egui::RichText::new("Share this computer").size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !first_run {
+                            let qr_button = secondary_button(ui, "Show my QR code");
+                            access_label(ui.ctx(), qr_button.id, "Show my QR code");
+                            if qr_button.clicked() {
+                                actions.push(Command::GenerateQr);
+                            }
+                        }
                         let copied = self.copied_at.map(|t| t.elapsed() < std::time::Duration::from_secs(2)).unwrap_or(false);
                         let label = if copied { "Copied" } else { "Copy invite link" };
                         let copy_button = secondary_button(ui, label);
@@ -2078,6 +2598,11 @@ impl RoosyncApp {
                         );
                         access_label(ui.ctx(), paste_response.id, "Paste invite link");
                         access_text_value(ui, paste_response.id, &mut self.paste_buffer);
+                        if self.focus_paste_invite {
+                            paste_response.request_focus();
+                            paste_response.scroll_to_me(Some(egui::Align::Center));
+                            self.focus_paste_invite = false;
+                        }
                         if review_button.clicked() && !self.paste_buffer.trim().is_empty() {
                             match roosync::invite::parse_invite(self.paste_buffer.trim()) {
                                 Ok(invite) => {
@@ -2093,14 +2618,68 @@ impl RoosyncApp {
                 });
                 ui.add_space(4.0);
             });
-            if self.state.rows.is_empty() && self.state.peers.is_empty() {
+        }
+        for command in actions {
+            self.send(command);
+        }
+    }
+
+    fn activity_screen(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let mut actions: Vec<Command> = Vec::new();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Activity").size(13.0).family(semibold_family()).color(caption_color(dark)));
+        });
+        ui.add_space(4.0);
+        if self.state.activities.is_empty() {
+            card(ui, |ui| {
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("No devices yet. Share an invite with another device, or paste its invite link.")
-                        .size(12.5)
-                        .color(caption_color(dark)),
-                );
-            }
+                ui.label(egui::RichText::new("No sync activity yet.").size(14.0).color(caption_color(dark)));
+                ui.add_space(8.0);
+            });
+        } else {
+            let activities = self.state.activities.clone();
+            card(ui, |ui| {
+                for (index, activity) in activities.iter().enumerate() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(&activity.title).size(13.5).family(semibold_family()));
+                            ui.label(egui::RichText::new(&activity.detail).size(12.0).color(caption_color(dark)));
+                            if !activity.when.is_empty() {
+                                ui.label(egui::RichText::new(&activity.when).size(11.5).color(caption_color(dark)));
+                            }
+                        });
+                        if let Some(action) = &activity.action {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(folder_id) = action.strip_prefix("Open folder:") {
+                                    if let Some(row) = self.state.folders.iter().find(|row| row.id == folder_id) {
+                                        let button = secondary_button(ui, "Open folder");
+                                        access_label(ui.ctx(), button.id, &format!("Open {}", row.label));
+                                        if button.clicked() {
+                                            let target = if row.resolved_path.is_empty() { row.path.clone() } else { row.resolved_path.clone() };
+                                            actions.push(Command::OpenFolder(target));
+                                        }
+                                    }
+                                } else if let Some(folder_id) = action.strip_prefix("Review conflicts:") {
+                                    if let Some(row) = self.state.folders.iter().find(|row| row.id == folder_id) {
+                                        let button = secondary_button(ui, "Review conflicts");
+                                        access_label(ui.ctx(), button.id, &format!("Review conflicts in {}", row.label));
+                                        if button.clicked() {
+                                            let target = if row.resolved_path.is_empty() { row.path.clone() } else { row.resolved_path.clone() };
+                                            actions.push(Command::LoadConflicts { id: row.id.clone(), label: row.label.clone(), path: target });
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if index + 1 < activities.len() {
+                        card_separator(ui);
+                    }
+                }
+            });
         }
         for command in actions {
             self.send(command);
@@ -2132,6 +2711,7 @@ impl RoosyncApp {
             let count = rows.len();
             let mut conflict_open: Option<(String, String, String)> = None;
             let mut ignores_open: Option<(String, String)> = None;
+            let mut transfers_open: Option<(String, String)> = None;
             card(ui, |ui| {
                 for (index, row) in rows.iter().enumerate() {
                     ui.add_space(4.0);
@@ -2143,7 +2723,7 @@ impl RoosyncApp {
                             destructive_color(dark)
                         } else if syncing {
                             accent(dark)
-                        } else if row.summary == "Up to date" || row.summary.starts_with("Synced") {
+                        } else if !self.state.cache_stale && folder_freshly_confirmed(row, roosync::status::now_seconds()) {
                             dot_green(dark)
                         } else {
                             dot_grey()
@@ -2172,9 +2752,12 @@ impl RoosyncApp {
                             } else if !row.detail.is_empty() {
                                 ui.label(egui::RichText::new(&row.detail).size(12.5).color(caption_color(dark)));
                             }
+                            for line in fresh_peer_lines(row, roosync::status::now_seconds()).iter().take(3) {
+                                ui.label(egui::RichText::new(line).size(12.5).color(caption_color(dark)));
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let dots = dots_button(ui, &format!("More actions for folder {}", row.label));
+                            let dots = dots_button(ui, egui::Id::new(("folder-actions", &row.id)), &format!("More actions for folder {}", row.label));
                             let popup_id = ui.make_persistent_id(format!("folder-overflow-{}", row.id));
                             if dots.clicked() {
                                 ui.memory_mut(|mem| mem.toggle_popup(popup_id));
@@ -2182,16 +2765,32 @@ impl RoosyncApp {
                             let mut rescan_clicked = false;
                             let mut ignores_clicked = false;
                             let mut open_clicked = false;
+                            let mut transfers_clicked = false;
+                            let mut add_file_clicked = false;
                             egui::popup::popup_below_widget(ui, popup_id, &dots, egui::popup::PopupCloseBehavior::CloseOnClick, |ui| {
-                                let rescan_item = ui.button("Rescan now");
-                                access_label(ui.ctx(), rescan_item.id, &format!("Rescan {}", row.label));
-                                if rescan_item.clicked() {
-                                    rescan_clicked = true;
+                                if !self.state.cache_stale {
+                                    let rescan_item = ui.button("Rescan now");
+                                    access_label(ui.ctx(), rescan_item.id, &format!("Rescan {}", row.label));
+                                    if rescan_item.clicked() {
+                                        rescan_clicked = true;
+                                    }
+                                    let ignores_item = ui.button("Ignore patterns");
+                                    access_label(ui.ctx(), ignores_item.id, &format!("Ignore patterns for {}", row.label));
+                                    if ignores_item.clicked() {
+                                        ignores_clicked = true;
+                                    }
                                 }
-                                let ignores_item = ui.button("Ignore patterns");
-                                access_label(ui.ctx(), ignores_item.id, &format!("Ignore patterns for {}", row.label));
-                                if ignores_item.clicked() {
-                                    ignores_clicked = true;
+                                let transfers_item = ui.button("Transfers");
+                                access_label(ui.ctx(), transfers_item.id, "Transfers");
+                                if transfers_item.clicked() {
+                                    transfers_clicked = true;
+                                }
+                                if !self.state.cache_stale && !row.paused && matches!(row.folder_type.as_str(), "sendreceive" | "sendonly") {
+                                    let add_item = ui.button("Add a file");
+                                    access_label(ui.ctx(), add_item.id, &format!("Add a file to {}", row.label));
+                                    if add_item.clicked() {
+                                        add_file_clicked = true;
+                                    }
                                 }
                                 let open_item = ui.button("Open folder");
                                 access_label(ui.ctx(), open_item.id, &format!("Open {}", row.label));
@@ -2199,21 +2798,32 @@ impl RoosyncApp {
                                     open_clicked = true;
                                 }
                             });
+                            if rescan_clicked || ignores_clicked || transfers_clicked || add_file_clicked || open_clicked {
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
                             if rescan_clicked {
                                 actions.push(Command::RescanFolder(row.id.clone()));
                             }
                             if ignores_clicked {
                                 ignores_open = Some((row.id.clone(), row.label.clone()));
                             }
+                            if transfers_clicked {
+                                transfers_open = Some((row.id.clone(), row.label.clone()));
+                            }
+                            if add_file_clicked {
+                                actions.push(Command::PickFileForFolder { id: row.id.clone() });
+                            }
                             if open_clicked {
                                 let target = if row.resolved_path.is_empty() { row.path.clone() } else { row.resolved_path.clone() };
                                 actions.push(Command::OpenFolder(target));
                             }
-                            let pause_label = if row.paused { "Resume" } else { "Pause" };
-                            let pause_button = secondary_button(ui, pause_label);
-                            access_label(ui.ctx(), pause_button.id, &format!("{} {}", pause_label, row.label));
-                            if pause_button.clicked() {
-                                actions.push(Command::PauseFolder { id: row.id.clone(), paused: !row.paused });
+                            if !self.state.cache_stale {
+                                let pause_label = if row.paused { "Resume" } else { "Pause" };
+                                let pause_button = secondary_button(ui, pause_label);
+                                access_label(ui.ctx(), pause_button.id, &format!("{} {}", pause_label, row.label));
+                                if pause_button.clicked() {
+                                    actions.push(Command::PauseFolder { id: row.id.clone(), paused: !row.paused });
+                                }
                             }
                             let conflicts = self.conflict_files.get(&row.id).map(|f| f.len()).unwrap_or(row.conflict_count);
                             if conflicts > 0 {
@@ -2239,6 +2849,9 @@ impl RoosyncApp {
             }
             if let Some((id, label)) = ignores_open {
                 actions.push(Command::LoadIgnores { id, label });
+            }
+            if let Some((folder_id, label)) = transfers_open {
+                self.modal = Modal::Transfers { folder_id, label };
             }
         }
         for command in actions {
@@ -2408,6 +3021,35 @@ impl RoosyncApp {
                     let response = switch_widget(ui, on, "Toggle only sync on this network");
                     if response.clicked() {
                         actions.push(Command::ToggleLan(!on));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            card_separator(ui);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Treat this connection as metered").size(14.0));
+                    ui.label(egui::RichText::new("Automatic is conservative when the system does not report cost.").size(12.5).color(caption_color(dark)));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let current = match self.state.settings.connection_metered {
+                        Some(true) => "Metered",
+                        Some(false) => "Not metered",
+                        None => "Automatic",
+                    };
+                    let mut choice: Option<Option<bool>> = None;
+                    chooser(ui, "connection-metered", current, &format!("Treat this connection as metered, currently {}", current), |ui| {
+                        for (label, value) in [("Automatic", None), ("Metered", Some(true)), ("Not metered", Some(false))] {
+                            if ui.selectable_label(self.state.settings.connection_metered == value, label).clicked() {
+                                choice = Some(value);
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                        }
+                    });
+                    if let Some(value) = choice {
+                        actions.push(Command::SetConnectionMetered(value));
                     }
                 });
             });
@@ -2817,10 +3459,10 @@ impl RoosyncApp {
                     });
                 });
             }
-            Modal::Ignores { id, label, text } => {
+            Modal::Ignores { id, label, text, preview } => {
                 let folder_id = id.clone();
                 egui::Modal::new(egui::Id::new("modal-ignores")).show(ctx, |ui| {
-                    ui.set_max_width(480.0);
+                    ui.set_max_width(500.0);
                     ui.set_min_width(420.0);
                     ui.label(egui::RichText::new(format!("Ignore patterns for {}", label)).size(17.0).family(semibold_family()));
                     ui.add_space(4.0);
@@ -2831,25 +3473,37 @@ impl RoosyncApp {
                     access_label(ui.ctx(), edit_response.id, "Ignore patterns");
                     access_text_value(ui, edit_response.id, text);
                     ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Presets:").size(12.5).color(caption_color(dark)));
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("Presets:").size(12.5).color(caption_color(dark)));
-                        for (preset, pattern) in [
-                            ("Obsidian workspace files", ".obsidian/workspace*.json"),
-                            ("Trash folder", ".trash"),
-                            ("macOS metadata", ".DS_Store"),
-                            ("Node modules", "node_modules"),
+                        for (preset, patterns) in [
+                            ("Obsidian", vec![".obsidian/workspace*.json", ".obsidian/cache", ".trash"]),
+                            ("Documents", vec![".DS_Store", "desktop.ini", "Thumbs.db"]),
+                            ("Photos", vec!["*.aae", ".DS_Store"]),
+                            ("Development", vec!["node_modules", ".git", "build", "dist", "DerivedData"]),
                         ] {
                             let chip = secondary_button(ui, preset);
                             access_label(ui.ctx(), chip.id, preset);
                             if chip.clicked() {
-                                let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-                                if !lines.iter().any(|l| l == pattern) {
-                                    lines.push(pattern.to_string());
-                                }
-                                *text = lines.join("\n");
+                                *preview = patterns.iter().map(|p| p.to_string()).collect();
                             }
                         }
                     });
+                    if !preview.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(format!("Will add: {}", preview.join(", "))).size(12.5).color(caption_color(dark)));
+                        let apply = secondary_button(ui, "Apply preset");
+                        access_label(ui.ctx(), apply.id, "Apply preset");
+                        if apply.clicked() {
+                            let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+                            for pattern in preview.iter() {
+                                if !lines.iter().any(|line| line == pattern) {
+                                    lines.push(pattern.clone());
+                                }
+                            }
+                            *text = lines.join("\n");
+                            preview.clear();
+                        }
+                    }
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         if ui.button(egui::RichText::new("Cancel").size(14.0)).clicked() {
@@ -2913,37 +3567,78 @@ impl RoosyncApp {
             Modal::Conflicts { folder_id, label } => {
                 let fid = folder_id.clone();
                 let files = self.conflict_files.get(&fid).cloned().unwrap_or_default();
+                let folder_row = self.state.folders.iter().find(|row| row.id == fid).cloned();
                 egui::Modal::new(egui::Id::new("modal-conflicts")).show(ctx, |ui| {
-                    ui.set_max_width(520.0);
-                    ui.set_min_width(440.0);
+                    ui.set_max_width(620.0);
+                    ui.set_min_width(460.0);
                     ui.label(egui::RichText::new(format!("Conflicts in {}", label)).size(17.0).family(semibold_family()));
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Two devices changed the same file at once. Keep a copy next to the original or delete it.").size(12.5).color(caption_color(dark)));
+                    ui.label(egui::RichText::new("Two devices changed the same file at once. Review both real versions, then choose which file keeps the original path.").size(12.5).color(caption_color(dark)));
                     ui.add_space(12.0);
                     if files.is_empty() {
                         ui.label(egui::RichText::new("No conflicts left in this folder.").size(14.0).color(caption_color(dark)));
                     } else {
-                        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                            for file in &files {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new(&file.name).size(13.5));
-                                        ui.label(egui::RichText::new(home_relative(&file.path)).size(11.5).color(caption_color(dark)).monospace());
+                        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                            for (index, file) in files.iter().enumerate() {
+                                let remote_ids = folder_row.as_ref().map(|row| row.shared_remote_ids.clone()).unwrap_or_default();
+                                let copy_is_mine = roosync::status::conflict_copy_is_mine(&file.modifier_id, &self.state.my_id, &remote_ids, folder_row.as_ref().map(|row| row.folder_type.as_str()) == Some("sendreceive"), file.original_exists);
+                                let original_label = match copy_is_mine {
+                                    Some(true) => "Keep theirs",
+                                    Some(false) => "Keep mine",
+                                    None => "Keep original",
+                                };
+                                let copy_label = match copy_is_mine {
+                                    Some(true) => "Keep mine",
+                                    Some(false) => "Keep theirs",
+                                    None => "Keep conflict copy",
+                                };
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(&file.name).size(13.5).family(semibold_family()));
+                                    ui.label(egui::RichText::new(home_relative(&file.path)).size(11.5).color(caption_color(dark)).monospace());
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(egui::RichText::new(format!("Original: {}", roosync::status::format_bytes(file.original_size))).size(12.0).color(caption_color(dark)));
+                                        ui.label(egui::RichText::new(format!("Conflict copy: {}", roosync::status::format_bytes(file.conflict_size))).size(12.0).color(caption_color(dark)));
                                     });
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let keep = secondary_button(ui, "Keep copy");
-                                        access_label(ui.ctx(), keep.id, &format!("Keep copy {}", file.name));
-                                        if keep.clicked() {
-                                            outcome = Some(format!("conflict-keep:{}", file.path));
-                                        }
-                                        let delete = secondary_button(ui, "Delete");
-                                        access_label(ui.ctx(), delete.id, &format!("Delete {}", file.name));
-                                        if delete.clicked() {
-                                            outcome = Some(format!("conflict-delete:{}", file.path));
-                                        }
-                                    });
+                                    if let Some(preview) = &file.original_preview {
+                                        ui.label(egui::RichText::new(format!("Original preview: {}", preview)).size(12.0).color(caption_color(dark)));
+                                    }
+                                    if let Some(preview) = &file.conflict_preview {
+                                        ui.label(egui::RichText::new(format!("Conflict copy preview: {}", preview)).size(12.0).color(caption_color(dark)));
+                                    }
+                                    let provenance = match copy_is_mine {
+                                        Some(true) => "The other device kept the original name. Your edit is in the conflict copy.",
+                                        Some(false) => "Your edit kept the original name. The other edit is in the conflict copy.",
+                                        None => "Compare both files before choosing which one to keep.",
+                                    };
+                                    ui.label(egui::RichText::new(provenance).size(12.0).color(caption_color(dark)));
+                                    ui.add_space(6.0);
+                                    if self.state.cache_stale {
+                                        ui.label(egui::RichText::new("Reconnect before resolving this conflict.").size(12.0).color(caption_color(dark)));
+                                    } else {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let original = secondary_button(ui, original_label);
+                                            access_label(ui.ctx(), original.id, &format!("{} {}", original_label, file.name));
+                                            if original.clicked() {
+                                                outcome = Some(format!("conflict-original:{}", index));
+                                            }
+                                            let copy = secondary_button(ui, copy_label);
+                                            access_label(ui.ctx(), copy.id, &format!("{} {}", copy_label, file.name));
+                                            if copy.clicked() {
+                                                outcome = Some(format!("conflict-copy:{}", index));
+                                            }
+                                            let both = secondary_button(ui, "Keep both");
+                                            access_label(ui.ctx(), both.id, &format!("Keep both {}", file.name));
+                                            if both.clicked() {
+                                                outcome = Some(format!("conflict-both:{}", index));
+                                            }
+                                        });
+                                    }
                                 });
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
+                                if index + 1 < files.len() {
+                                    card_separator(ui);
+                                }
                             }
                         });
                     }
@@ -2953,6 +3648,189 @@ impl RoosyncApp {
                             outcome = Some("cancel".to_string());
                         }
                     });
+                });
+            }
+            Modal::Transfers { folder_id, label } => {
+                let row = self.state.folders.iter().find(|row| row.id == *folder_id).cloned();
+                egui::Modal::new(egui::Id::new("modal-transfers")).show(ctx, |ui| {
+                    ui.set_max_width(620.0);
+                    ui.set_min_width(460.0);
+                    ui.label(egui::RichText::new(format!("Transfers in {}", label)).size(17.0).family(semibold_family()));
+                    ui.add_space(8.0);
+                    if let Some(row) = row {
+                        let now = roosync::status::now_seconds();
+                        let stale = transfer_stale_now(&row, now);
+                        if let Some(snapshot) = row.transfer.clone() {
+                            if stale {
+                                ui.label(egui::RichText::new(snapshot.stale_reason.clone().unwrap_or_else(|| "Transfer state is stale.".into())).size(12.5).color(caption_color(dark)));
+                                ui.add_space(6.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Pull order").size(14.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let order_now = snapshot.transfer.order.clone();
+                                    let orders = [
+                                        ("random", "Random"),
+                                        ("alphabetic", "Alphabetic"),
+                                        ("smallestFirst", "Small files first"),
+                                        ("largestFirst", "Largest first"),
+                                        ("oldestFirst", "Oldest first"),
+                                        ("newestFirst", "Newest first"),
+                                    ];
+                                    let current = orders.iter().find(|(value, _)| *value == order_now).map(|(_, name)| *name).unwrap_or(order_now.as_str());
+                                    egui::ComboBox::from_id_salt(format!("transfer-order-{}", row.id))
+                                        .selected_text(current)
+                                        .show_ui(ui, |ui| {
+                                            for (value, name) in orders {
+                                                if ui.add_enabled(!stale, egui::SelectableLabel::new(order_now == value, name)).clicked() {
+                                                    ui.memory_mut(|mem| mem.close_popup());
+                                                    outcome = Some(format!("transfer-order:{}", value));
+                                                }
+                                            }
+                                        });
+                                    let small = secondary_button(ui, "Small files first");
+                                    access_label(ui.ctx(), small.id, "Small files first");
+                                    if small.clicked() && !stale {
+                                        outcome = Some("transfer-order:smallestFirst".to_string());
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Data saver").size(14.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let response = switch_widget(ui, snapshot.transfer.data_saver, "Data saver");
+                                    if response.clicked() && !stale {
+                                        outcome = Some(format!("transfer-saver:{}", !snapshot.transfer.data_saver));
+                                    }
+                                });
+                            });
+                            if snapshot.transfer.metered {
+                                ui.label(egui::RichText::new("This network is metered. Files over 10 MB wait when Data saver is on.").size(12.0).color(caption_color(dark)));
+                            }
+                            ui.add_space(10.0);
+                            let peer_lines = fresh_peer_lines(&row, now);
+                            if !peer_lines.is_empty() {
+                                section_header(ui, "Devices");
+                                for line in &peer_lines {
+                                    ui.label(egui::RichText::new(line).size(12.5));
+                                }
+                                ui.add_space(8.0);
+                            }
+                            section_header(ui, "Files");
+                            if snapshot.transfer.files.is_empty() {
+                                ui.label(egui::RichText::new("No incoming files are waiting.").size(12.5).color(caption_color(dark)));
+                            } else {
+                                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                    for (index, file) in snapshot.transfer.files.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(egui::RichText::new(&file.name).size(12.5));
+                                                ui.label(egui::RichText::new(format!("{} · {}", file.state, roosync::status::format_bytes(file.size))).size(11.5).color(caption_color(dark)));
+                                            });
+                                            if file.state == "queued" && !stale {
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let button = secondary_button(ui, "Get this next");
+                                                    access_label(ui.ctx(), button.id, &format!("Get this next {}", file.name));
+                                                    if button.clicked() {
+                                                        outcome = Some(format!("transfer-priority:{}", index));
+                                                    }
+                                                });
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                                if snapshot.transfer.more {
+                                    ui.label(egui::RichText::new("More files are waiting beyond this list.").size(11.5).color(caption_color(dark)));
+                                }
+                            }
+                        } else {
+                            ui.label(egui::RichText::new("Transfer state is not available yet.").size(13.0).color(caption_color(dark)));
+                        }
+                    }
+                    ui.add_space(12.0);
+                    if ui.button(egui::RichText::new("Close").size(14.0)).clicked() {
+                        outcome = Some("cancel".to_string());
+                    }
+                });
+            }
+            Modal::Qr { url, invite, advanced } => {
+                egui::Modal::new(egui::Id::new("modal-qr")).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.set_min_width(340.0);
+                    ui.label(egui::RichText::new("Show my QR code").size(17.0).family(semibold_family()));
+                    ui.add_space(10.0);
+                    if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+                        let width = code.width();
+                        let scale = (240.0 / (width + 8) as f32).floor().max(2.0);
+                        let total = (width + 8) as f32 * scale;
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(total, total), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 4.0, egui::Color32::WHITE);
+                        let colors = code.to_colors();
+                        for y in 0..width {
+                            for x in 0..width {
+                                if colors[y * width + x] == qrcode::Color::Dark {
+                                    let min = egui::pos2(rect.left() + (x + 4) as f32 * scale, rect.top() + (y + 4) as f32 * scale);
+                                    ui.painter().rect_filled(egui::Rect::from_min_size(min, egui::vec2(scale, scale)), 0.0, egui::Color32::BLACK);
+                                }
+                            }
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let copy = secondary_button(ui, "Copy invite");
+                        access_label(ui.ctx(), copy.id, "Copy invite");
+                        if copy.clicked() {
+                            outcome = Some("copy-qr".to_string());
+                        }
+                        if ui.button(egui::RichText::new("Cancel").size(14.0)).clicked() {
+                            outcome = Some("cancel".to_string());
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let advanced_button = ui.button(if *advanced { "Hide advanced" } else { "Advanced" });
+                    access_label(ui.ctx(), advanced_button.id, "Advanced invite details");
+                    if advanced_button.clicked() {
+                        *advanced = !*advanced;
+                    }
+                    if *advanced {
+                        ui.label(egui::RichText::new(format!("Device ID\n{}", invite.id)).size(11.5).monospace());
+                        ui.label(egui::RichText::new(format!("Endpoint\n{}", invite.endpoint())).size(11.5).monospace().color(caption_color(dark)));
+                        ui.label(egui::RichText::new(url.as_str()).size(10.5).monospace().color(caption_color(dark)));
+                    }
+                });
+            }
+            Modal::FirstRunShare { path } => {
+                egui::Modal::new(egui::Id::new("modal-first-share")).show(ctx, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.set_min_width(400.0);
+                    ui.label(egui::RichText::new("Share this folder").size(17.0).family(semibold_family()));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(home_relative(path)).size(12.5).monospace().color(caption_color(dark)));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("After you explicitly share, edits and deletions move both ways with the recipient.").size(12.5).color(caption_color(dark)));
+                    ui.add_space(12.0);
+                    if self.state.rows.is_empty() {
+                        ui.label(egui::RichText::new("No device is connected yet. Connect one first; this folder choice stays here.").size(13.0));
+                        ui.add_space(8.0);
+                        if ui.button(egui::RichText::new("Connect a device first").size(14.0)).clicked() {
+                            outcome = Some("first-connect".to_string());
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("Choose recipient").size(13.0).family(semibold_family()));
+                        for row in &self.state.rows {
+                            let button = secondary_button(ui, &row.name);
+                            access_label(ui.ctx(), button.id, &format!("Choose {}", row.name));
+                            if button.clicked() {
+                                outcome = Some(format!("first-recipient:{}", row.id));
+                            }
+                        }
+                    }
+                    ui.add_space(12.0);
+                    if ui.button(egui::RichText::new("Cancel").size(14.0)).clicked() {
+                        outcome = Some("first-cancel".to_string());
+                    }
                 });
             }
             Modal::None => {}
@@ -3002,8 +3880,12 @@ impl RoosyncApp {
                 self.pending_copy = Some(lines.join("\n"));
                 return;
             }
-            for (prefix, keep) in [("conflict-keep:", true), ("conflict-delete:", false)] {
-                if let Some(path) = o.strip_prefix(prefix) {
+            for (prefix, choice) in [
+                ("conflict-original:", roosync::status::ConflictChoice::Original),
+                ("conflict-copy:", roosync::status::ConflictChoice::Copy),
+                ("conflict-both:", roosync::status::ConflictChoice::Both),
+            ] {
+                if let Some(index) = o.strip_prefix(prefix).and_then(|v| v.parse::<usize>().ok()) {
                     if let Modal::Conflicts { folder_id, .. } = &self.modal {
                         let fid = folder_id.clone();
                         let folder_path = self
@@ -3013,22 +3895,85 @@ impl RoosyncApp {
                             .find(|f| f.id == fid)
                             .map(|f| if f.resolved_path.is_empty() { f.path.clone() } else { f.resolved_path.clone() })
                             .unwrap_or_default();
-                        if let Some(files) = self.conflict_files.get_mut(&fid) {
-                            files.retain(|f| f.path != path);
+                        if let Some(conflict) = self.conflict_files.get(&fid).and_then(|files| files.get(index)).cloned() {
+                            self.send(Command::ResolveConflict {
+                                folder_id: fid,
+                                folder_path,
+                                conflict,
+                                choice,
+                            });
                         }
-                        self.send(Command::ResolveConflict {
-                            folder_id: fid,
-                            folder_path,
-                            conflict_path: path.to_string(),
-                            keep,
-                        });
                     }
                     return;
                 }
             }
+            if let Some(order) = o.strip_prefix("transfer-order:") {
+                if let Modal::Transfers { folder_id, .. } = &self.modal {
+                    self.send(Command::SetOrder { id: folder_id.clone(), order: order.to_string() });
+                }
+                return;
+            }
+            if let Some(enabled) = o.strip_prefix("transfer-saver:") {
+                if let Modal::Transfers { folder_id, .. } = &self.modal {
+                    self.send(Command::SetSaver { id: folder_id.clone(), enabled: enabled == "true" });
+                }
+                return;
+            }
+            if let Some(index) = o.strip_prefix("transfer-priority:").and_then(|v| v.parse::<usize>().ok()) {
+                if let Modal::Transfers { folder_id, .. } = &self.modal {
+                    let file = self
+                        .state
+                        .folders
+                        .iter()
+                        .find(|row| row.id == *folder_id)
+                        .and_then(|row| row.transfer.as_ref())
+                        .and_then(|snapshot| snapshot.transfer.files.get(index))
+                        .map(|file| file.name.clone());
+                    if let Some(file) = file {
+                        self.send(Command::Prioritize { id: folder_id.clone(), file });
+                    }
+                }
+                return;
+            }
+            if o == "copy-qr" {
+                if let Modal::Qr { url, .. } = &self.modal {
+                    self.pending_copy = Some(url.clone());
+                    self.copied_at = Some(std::time::Instant::now());
+                }
+                return;
+            }
+            if let Some(canonical) = o.strip_prefix("first-recipient:") {
+                let display = self
+                    .state
+                    .rows
+                    .iter()
+                    .find(|row| row.id == canonical)
+                    .map(|row| row.name.clone())
+                    .unwrap_or_else(|| canonical.chars().take(7).collect());
+                self.modal = Modal::None;
+                self.send(Command::LoadFolderRows { canonical: canonical.to_string(), display });
+                return;
+            }
+            if o == "first-connect" {
+                self.focus_paste_invite = true;
+                self.modal = Modal::None;
+                return;
+            }
+            if o == "first-cancel" {
+                self.pending_first_share_path = None;
+                self.modal = Modal::None;
+                return;
+            }
         }
         match outcome.as_deref() {
-            Some("cancel") => self.modal = Modal::None,
+            Some("cancel") => {
+                if matches!(self.modal, Modal::FirstRunShare { .. })
+                    || (matches!(self.modal, Modal::Review { .. }) && self.pending_first_share_path.is_some())
+                {
+                    self.pending_first_share_path = None;
+                }
+                self.modal = Modal::None;
+            }
             Some("pick-add") => {
                 self.send(Command::PickFolder);
             }

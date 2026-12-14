@@ -3,6 +3,8 @@ import Observation
 import Network
 import Security
 import UIKit
+import CryptoKit
+import WidgetKit
 import RooSyncCore
 
 enum SyncHours: String, Equatable {
@@ -40,6 +42,7 @@ final class SyncStore {
     private(set) var connectableDevices: [ConnectableDevice] = []
     private(set) var connectableNames: [String: String] = [:]
     private(set) var pendingFolderWarning: String?
+    var needsFirstRun: Bool { folders.isEmpty && devices.isEmpty && pendingDevices.isEmpty && pendingFolders.isEmpty && pendingFolderWarning == nil }
     private(set) var foldersNeedingReauthorization = Set<String>()
     private(set) var errorMessage: String?
     private(set) var passiveRefreshWarning: String?
@@ -55,6 +58,10 @@ final class SyncStore {
     private(set) var uploadBytesPerSecond: Double = 0
     private(set) var downloadBytesPerSecond: Double = 0
     private(set) var cachedConflicts: [String: [ConflictFile]] = [:]
+    private(set) var transferSnapshots: [String: TransferSnapshot] = [:]
+    private(set) var activities: [ActivityEntry] = []
+    private(set) var shareInboxPendingCount = 0
+    private(set) var shareInboxFailedCount = 0
     var preferences = NetworkPreferences()
     var sceneIsActive = false
 
@@ -83,7 +90,14 @@ final class SyncStore {
     @ObservationIgnored private var lastTrafficSample: (date: Date, incoming: Int64, outgoing: Int64)?
     @ObservationIgnored private var lastEventID = 0
     @ObservationIgnored private var passiveRefreshInFlight = false
+    @ObservationIgnored private var refreshEpoch = 0
+    @ObservationIgnored private var lastNetworkState: (metered: Bool, usable: Bool)?
     @ObservationIgnored private var connectableNameLookups = Set<String>()
+    @ObservationIgnored private var transferGenerations: [String: Int] = [:]
+    @ObservationIgnored private var lastNetworkSignature = ""
+    @ObservationIgnored private var lastReportedNetworkSignature = ""
+    @ObservationIgnored private var recordedActivityIDs = Set<String>()
+    @ObservationIgnored private var lastWidgetSnapshot: RooSyncWidgetSnapshot?
 
     nonisolated static func resolvedGUIAddress() -> String {
 #if DEBUG
@@ -159,8 +173,20 @@ final class SyncStore {
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor [weak self] in
-                self?.isCellular = path.usesInterfaceType(.cellular)
-                await self?.applyPowerPolicy(isPassive: true)
+                guard let self else { return }
+                let cellular = path.usesInterfaceType(.cellular)
+                self.isCellular = cellular
+                let metered = cellular || path.isExpensive || path.isConstrained
+                let usable = path.status == .satisfied
+                if !usable {
+                    self.markAllTransfersStale("The network is unavailable")
+                }
+                self.lastNetworkState = (metered, usable)
+                let signature = "\(usable)-\(metered)-\(path.isExpensive)-\(path.isConstrained)-\(cellular)"
+                let changed = signature != self.lastNetworkSignature
+                self.lastNetworkSignature = signature
+                await self.applyPowerPolicy(isPassive: true)
+                await self.reportNetworkState(metered: metered, usable: usable, changed: changed)
             }
         }
         pathMonitor.start(queue: pathQueue)
@@ -177,6 +203,10 @@ final class SyncStore {
             }
         }
         updateKeepAwake()
+        transferSnapshots = TransferSnapshotCache.load(profile: Self.resolvedGUIAddress()).mapValues { old in
+            TransferSnapshot(transfer: old.transfer, fetchedAt: old.fetchedAt, staleReason: "RooSync restarted; refreshing", confirmedAt: old.confirmedAt)
+        }
+        updateShareInboxCounts()
     }
 
     func start() {
@@ -184,7 +214,7 @@ final class SyncStore {
         refreshTask = Task { [weak self] in
             await self?.refresh(isPassive: true)
             guard let self else { return }
-            if !Task.isCancelled, let seeded = try? await self.api.events(since: 0, limit: 1, timeout: 0), let last = seeded.last {
+            if !Task.isCancelled, let seeded = try? await self.api.events(since: 0, timeout: 0), let last = seeded.max(by: { $0.id < $1.id }) {
                 self.lastEventID = last.id
             }
             var lastRefresh = Date()
@@ -200,11 +230,15 @@ final class SyncStore {
                         self.lastEventID = max(self.lastEventID, newest)
                     }
                     if !events.isEmpty {
+                        self.recordEvents(events)
                         let sinceLastRefresh = Date().timeIntervalSince(lastRefresh)
                         if sinceLastRefresh < 1.5 {
                             try? await Task.sleep(for: .milliseconds(Int((1.5 - sinceLastRefresh) * 1000)))
-                            if let extra = try? await self.api.events(since: self.lastEventID, timeout: 0), let newest = extra.map(\.id).max() {
-                                self.lastEventID = max(self.lastEventID, newest)
+                            if let extra = try? await self.api.events(since: self.lastEventID, timeout: 0) {
+                                if let newest = extra.map(\.id).max() {
+                                    self.lastEventID = max(self.lastEventID, newest)
+                                }
+                                self.recordEvents(extra)
                             }
                         }
                         await self.refresh(isPassive: true)
@@ -234,8 +268,13 @@ final class SyncStore {
         if isPassive {
             if passiveRefreshInFlight { return }
             passiveRefreshInFlight = true
-            defer { passiveRefreshInFlight = false }
         }
+        defer {
+            if isPassive { passiveRefreshInFlight = false }
+        }
+        refreshEpoch += 1
+        let epoch = refreshEpoch
+        let wasSceneActive = sceneIsActive
         do {
             try await coreStartupTask.value
         } catch {
@@ -243,6 +282,9 @@ final class SyncStore {
             return
         }
         do {
+            if let lastNetworkState {
+                await reportNetworkState(metered: lastNetworkState.metered, usable: lastNetworkState.usable, changed: false)
+            }
             let refreshedDeviceID = deviceID.isEmpty ? try await api.status() : deviceID
             async let configurationsRequest = api.deviceConfigurations()
             async let pendingDevicesRequest = api.pendingDevices()
@@ -258,6 +300,7 @@ final class SyncStore {
                 if bookmarksUpdated || pathsReconciled {
                     refreshedFolders = try await loadConfiguredFolders()
                 }
+                await drainShareInbox(for: refreshedFolders)
                 let configurations = try await configurationsRequest
                 let refreshedDevices = configurations
                     .map {
@@ -289,6 +332,7 @@ final class SyncStore {
                     }
                     return (collected, firstWarning)
                 }
+                let transferOutcomes = await fetchTransferSnapshots(for: refreshedFolders)
                 let refreshedPendingDevices = try await pendingDevicesRequest
                 let pendingFoldersResult = await pendingFoldersResultRequest
                 let refreshedConnectable: [ConnectableDevice]
@@ -311,6 +355,22 @@ final class SyncStore {
                     : "RooSync needs folder access again. Open each affected folder and choose its location."
                 let refreshWarning = reauthorizationWarning ?? statusWarning
 
+                guard epoch == refreshEpoch else { return }
+                if isPassive && wasSceneActive && !sceneIsActive {
+                    markAllTransfersStale("RooSync moved to the background while refreshing")
+                    return
+                }
+                let refreshedFolderIDs = Set(refreshedFolders.map(\.id))
+                let removedFolderIDs = Set(transferSnapshots.keys).subtracting(refreshedFolderIDs)
+                if !removedFolderIDs.isEmpty {
+                    for folderID in removedFolderIDs {
+                        transferSnapshots.removeValue(forKey: folderID)
+                        cachedConflicts.removeValue(forKey: folderID)
+                        conflictCounts.removeValue(forKey: folderID)
+                    }
+                    persistTransferSnapshots()
+                }
+
                 if deviceID != refreshedDeviceID { deviceID = refreshedDeviceID }
                 if folders != refreshedFolders { folders = refreshedFolders }
                 foldersLoaded = true
@@ -321,13 +381,22 @@ final class SyncStore {
                     if pendingFolders != value { pendingFolders = value }
                     if pendingFolderWarning != nil { pendingFolderWarning = nil }
                 case .failure(let error):
-                    if pendingFolders != [] { pendingFolders = [] }
+                    if let apiError = error as? APIError, case .canonicalFolderIDCollision = apiError {
+                        pendingFolders = []
+                    }
                     let warning = error.localizedDescription
                     if pendingFolderWarning != warning { pendingFolderWarning = warning }
                 }
                 if connectableDevices != refreshedConnectable { connectableDevices = refreshedConnectable }
                 lookUpConnectableNames(refreshedConnectable)
                 if statuses != refreshedStatuses { statuses = refreshedStatuses }
+                if let refreshedConnected {
+                    if connectedDeviceIDs != refreshedConnected { connectedDeviceIDs = refreshedConnected }
+                } else if !connectedDeviceIDs.isEmpty {
+                    connectedDeviceIDs = []
+                }
+                publishTransferOutcomes(transferOutcomes)
+                updateSharedSnapshot()
                 if let snapshot {
                     let now = Date()
                     if let last = lastTrafficSample {
@@ -346,7 +415,6 @@ final class SyncStore {
                     }
                     if deviceConnectionTypes != types { deviceConnectionTypes = types }
                 }
-                if let refreshedConnected, connectedDeviceIDs != refreshedConnected { connectedDeviceIDs = refreshedConnected }
                 if let refreshedLastSeen {
                     let connectedNow = refreshedConnected ?? connectedDeviceIDs
                     let offlineLastSeen = refreshedLastSeen.filter { !connectedNow.contains($0.key) }
@@ -547,7 +615,7 @@ final class SyncStore {
     func addFolder(id: String, name: String) async throws {
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
-        try await addDocumentsFolder(id: id, name: name, sharedWith: [])
+        try await addDocumentsFolder(id: id, name: name)
     }
 
     func addFolder(id: String, name: String, externalURL: URL) async throws {
@@ -577,6 +645,36 @@ final class SyncStore {
             externalURL.stopAccessingSecurityScopedResource()
             UserDefaults.standard.set(previousBookmarks, forKey: "folderBookmarks")
             activeScopes[folderID] = previousScope
+            throw error
+        }
+    }
+
+    func addLocalExternalFolder(url: URL, name: String) async throws -> (id: String, path: String) {
+        await Self.sharedFolderGate.acquire()
+        defer { Self.sharedFolderGate.release() }
+        try await coreStartupTask.value
+        let label = try normalizedFolderName(name)
+        let folderID = UUID().uuidString.lowercased()
+        try await ensureFolderIDAvailable(folderID)
+        guard url.startAccessingSecurityScopedResource() else {
+            throw SyncStoreError.folderAccessDenied
+        }
+        let previousBookmarks = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
+        var bookmarks = previousBookmarks
+        do {
+            let bookmark = try await Task.detached {
+                try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            }.value
+            bookmarks[folderID] = bookmark
+            UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
+            try await api.addFolder(id: folderID, name: label, path: url.path)
+            activeScopes[folderID] = url
+            foldersNeedingReauthorization.remove(folderID)
+            await refresh()
+            return (folderID, url.path)
+        } catch {
+            url.stopAccessingSecurityScopedResource()
+            UserDefaults.standard.set(previousBookmarks, forKey: "folderBookmarks")
             throw error
         }
     }
@@ -611,9 +709,18 @@ final class SyncStore {
             return
         }
         do {
-            try await api.setPaused(!folder.paused, folderID: folder.id)
+            let pausing = !folder.paused
+            try await api.setPaused(pausing, folderID: folder.id)
             policyPausedFolders.remove(folder.id)
             savePolicyPausedFolders()
+            recordActivity(
+                id: "folder-pause-\(folder.id)-\(UUID().uuidString)",
+                date: Date(),
+                folderID: folder.id,
+                title: "\(pausing ? "Paused" : "Resumed") \(folder.displayName)",
+                detail: pausing ? "Syncing is paused for this folder." : "Syncing was resumed for this folder.",
+                action: "Open folder"
+            )
             await refresh()
         } catch {
             errorMessage = error.localizedDescription
@@ -820,7 +927,13 @@ final class SyncStore {
     }
 
 
-    func accept(_ folder: PendingFolder) async {
+    private func requirePendingOffer(_ folder: PendingFolder) async throws {
+        guard try await api.pendingFolders().contains(folder) else {
+            throw SyncStoreError.offerChanged
+        }
+    }
+
+    func accept(_ folder: PendingFolder, expectedPath: String?) async {
         await Self.sharedFolderGate.acquire()
         var gateHeld = true
         func releaseGate() {
@@ -835,7 +948,9 @@ final class SyncStore {
                 throw SyncStoreError.localDeviceCannotBeShared
             }
             let configuredFolders = try await loadConfiguredFolders()
+            try await requirePendingOffer(folder)
             if let existing = configuredFolders.first(where: { folderIDsMatchExactly($0.id, folder.id) }) {
+                guard let expectedPath, existing.path.utf8.elementsEqual(expectedPath.utf8) else { throw SyncStoreError.offerChanged }
                 let folderID = existing.id
                 let livePath = existing.path
                 let offeringDevice = folder.deviceID
@@ -850,11 +965,16 @@ final class SyncStore {
             } else if configuredFolders.contains(where: { $0.id == folder.id }) {
                 throw SyncStoreError.canonicalFolderIDCollision
             } else {
-                try await addFolder(id: folder.id, name: folder.name, sharedWith: [folder.deviceID])
+                guard expectedPath == nil else { throw SyncStoreError.offerChanged }
+                let vaults = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Vaults", isDirectory: true)
+                try await api.acceptNewOffer(folder, base: vaults.path)
                 releaseGate()
+                await refresh()
             }
         } catch {
             releaseGate()
+            await refresh()
             errorMessage = error.localizedDescription
         }
     }
@@ -870,9 +990,11 @@ final class SyncStore {
 
     func dismissPendingFolder(_ folder: PendingFolder) async {
         do {
+            try await requirePendingOffer(folder)
             try await api.dismissPendingFolder(folderID: folder.id, deviceID: folder.deviceID)
             await refresh()
         } catch {
+            await refresh()
             errorMessage = error.localizedDescription
         }
     }
@@ -930,7 +1052,7 @@ final class SyncStore {
         }
         var result: [ConflictFile] = []
         while let url = enumerator.nextObject() as? URL {
-            if enumerator.level == 1, syncthingInternalNames.contains(url.lastPathComponent) {
+            if enumerator.level == 1, syncthingInternalNames.contains(url.lastPathComponent.lowercased()) {
                 enumerator.skipDescendants()
                 continue
             }
@@ -952,10 +1074,31 @@ final class SyncStore {
         let path = folder.path
         let folderID = folder.id
         let files = await Task.detached { Self.conflictFiles(in: path) }.value
+        recordNewConflicts(files, previous: cachedConflicts[folderID] ?? [], folderID: folderID, sequence: sequence)
         cachedConflicts[folderID] = files
         conflictCounts[folderID] = files.count
         lastConflictScanSequences[folderID] = sequence
         return files
+    }
+
+    func reviewConflicts(_ conflicts: [ConflictFile]) async -> [ConflictFile] {
+        await Task.detached {
+            conflicts.map { ConflictFile(url: $0.url, includeDigests: true) }
+        }.value
+    }
+
+    private func recordNewConflicts(_ files: [ConflictFile], previous: [ConflictFile], folderID: String, sequence: Int64) {
+        let previousPaths = Set(previous.map(\.url.path))
+        for file in files where !previousPaths.contains(file.url.path) {
+            recordActivity(
+                id: "conflict-found-\(folderID)-\(sequence)-\(Data(file.url.path.utf8).base64EncodedString())",
+                date: Date(),
+                folderID: folderID,
+                title: "Conflict in \(folderDisplayName(folderID))",
+                detail: "\(file.url.lastPathComponent) needs a choice.",
+                action: "Open folder"
+            )
+        }
     }
 
     private func scheduleConflictScanIfNeeded(force: Bool) {
@@ -996,6 +1139,7 @@ final class SyncStore {
             var counts = self.conflictCounts
             var conflicts = self.cachedConflicts
             for entry in scanned {
+                self.recordNewConflicts(entry.files, previous: conflicts[entry.id] ?? [], folderID: entry.id, sequence: entry.sequence)
                 counts[entry.id] = entry.files.count
                 conflicts[entry.id] = entry.files
                 self.lastConflictScanSequences[entry.id] = entry.sequence
@@ -1021,58 +1165,502 @@ final class SyncStore {
               values.isRegularFile == true, values.isSymbolicLink != true else {
             throw SyncStoreError.invalidConflictName
         }
-        let root = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let rootURL = URL(fileURLWithPath: folder.path)
+        let rootValues = try? rootURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        guard rootValues?.isSymbolicLink != true, rootValues?.isDirectory == true else {
+            throw SyncStoreError.invalidConflictName
+        }
+        let root = rootURL.standardizedFileURL.path
         let candidate = url.resolvingSymlinksInPath().standardizedFileURL.path
         guard candidate.hasPrefix(root + "/"),
               let topLevel = candidate.dropFirst(root.count + 1).split(separator: "/").first,
-              !syncthingInternalNames.contains(String(topLevel)) else {
+              !syncthingInternalNames.contains(String(topLevel).lowercased()) else {
             throw SyncStoreError.invalidConflictName
         }
     }
 
-    func resolve(_ conflict: ConflictFile, keep: Bool, folderID: String) async throws {
+    func conflictCopyIsMine(_ conflict: ConflictFile, in folder: SyncthingFolder) -> Bool? {
+        guard folder.type == "sendreceive", conflict.originalExists, let winner = conflict.modifierID?.uppercased(), winner.count == 7 else { return nil }
+        let local = Self.canonicalDeviceID(deviceID)
+        let others = folder.devices.map { Self.canonicalDeviceID($0.deviceID) }.filter { $0 != local }
+        guard others.count == 1, local.count >= 7, others[0].count >= 7 else { return nil }
+        let mine = String(local.prefix(7)).uppercased()
+        let theirs = String(others[0].prefix(7)).uppercased()
+        guard mine != theirs else { return nil }
+        if winner == mine { return false }
+        if winner == theirs { return true }
+        return nil
+    }
+
+    func resolve(_ conflict: ConflictFile, choice: ConflictChoice, folderID: String) async throws {
         let snapshotFolders = folders
         let url = conflict.url
-        if keep {
-            let name = url.lastPathComponent
-            guard let (originalName, extensionSuffix) = Self.conflictNameParts(name) else {
-                throw SyncStoreError.invalidConflictName
+        let snapshot = conflict
+        try await Task.detached {
+            try Self.validateConflict(url, folderID: folderID, folders: snapshotFolders)
+            let current = ConflictFile(url: url, includeDigests: true)
+            guard current.conflictSignature != nil,
+                  current.conflictSignature == snapshot.conflictSignature,
+                  current.originalExists == snapshot.originalExists,
+                  (!current.originalExists || current.originalSignature != nil),
+                  current.originalSignature == snapshot.originalSignature else {
+                throw SyncStoreError.conflictChanged
             }
-            try await Task.detached {
-                try Self.validateConflict(url, folderID: folderID, folders: snapshotFolders)
-                let fileManager = FileManager.default
+            try Self.validateOriginal(current.originalURL, folderID: folderID, folders: snapshotFolders)
+            let fileManager = FileManager.default
+            switch choice {
+            case .both:
                 let parent = url.deletingLastPathComponent()
-                var candidate = parent.appendingPathComponent("\(originalName) (conflict copy)\(extensionSuffix)")
+                var candidate = parent.appendingPathComponent("\(current.originalName) (conflict copy)\(current.extensionSuffix)")
                 var suffix = 2
-                while fileManager.fileExists(atPath: candidate.path) {
-                    candidate = parent.appendingPathComponent("\(originalName) (conflict copy \(suffix))\(extensionSuffix)")
-                    suffix += 1
+                while true {
+                    var linked = false
+                    do {
+                        try fileManager.linkItem(at: url, to: candidate)
+                        linked = true
+                        try fileManager.removeItem(at: url)
+                        break
+                    } catch {
+                        if linked {
+                            try? fileManager.removeItem(at: candidate)
+                            throw error
+                        }
+                        guard fileManager.fileExists(atPath: candidate.path), suffix < 100 else { throw error }
+                        candidate = parent.appendingPathComponent("\(current.originalName) (conflict copy \(suffix))\(current.extensionSuffix)")
+                        suffix += 1
+                    }
                 }
-                try fileManager.moveItem(at: url, to: candidate)
-            }.value
-        } else {
-            try await Task.detached {
-                try Self.validateConflict(url, folderID: folderID, folders: snapshotFolders)
-                try FileManager.default.removeItem(at: url)
-            }.value
-        }
+            case .copy:
+                if current.originalExists {
+                    _ = try fileManager.replaceItemAt(current.originalURL, withItemAt: url)
+                } else {
+                    try fileManager.moveItem(at: url, to: current.originalURL)
+                }
+            case .original:
+                guard current.originalExists else { throw SyncStoreError.conflictChanged }
+                try fileManager.removeItem(at: url)
+            }
+        }.value
         cachedConflicts[folderID]?.removeAll { $0.url == url }
         conflictCounts[folderID] = cachedConflicts[folderID]?.count ?? 0
+        recordActivity(
+            id: "conflict-\(UUID().uuidString)",
+            date: Date(),
+            folderID: folderID,
+            title: "Resolved \(conflict.originalFileName)",
+            detail: "Chose \(choice == .both ? "both versions" : choice == .copy ? "the conflict copy" : "the original").",
+            action: "Open folder"
+        )
         try await api.scan(folderID)
         scheduleConflictScanIfNeeded(force: true)
     }
 
+    nonisolated private static func validateOriginal(_ url: URL, folderID: String, folders: [SyncthingFolder]) throws {
+        guard let folder = folders.first(where: { $0.id == folderID }) else {
+            throw SyncStoreError.invalidConflictName
+        }
+        let rootURL = URL(fileURLWithPath: folder.path)
+        let rootValues = try? rootURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+        guard rootValues?.isSymbolicLink != true, rootValues?.isDirectory == true else {
+            throw SyncStoreError.invalidConflictName
+        }
+        let root = rootURL.standardizedFileURL.path
+        let candidate = url.standardizedFileURL.path
+        guard candidate.hasPrefix(root + "/") else { throw SyncStoreError.invalidConflictName }
+        let relative = String(candidate.dropFirst(root.count + 1))
+        guard !relative.isEmpty, !relative.split(separator: "/").contains("..") else {
+            throw SyncStoreError.invalidConflictName
+        }
+        var ancestor = URL(fileURLWithPath: root, isDirectory: true)
+        for component in relative.split(separator: "/").dropLast() {
+            ancestor.appendPathComponent(String(component), isDirectory: true)
+            let values = try? ancestor.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            guard values?.isSymbolicLink != true, values?.isDirectory == true else {
+                throw SyncStoreError.invalidConflictName
+            }
+        }
+        if FileManager.default.fileExists(atPath: candidate) {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values?.isRegularFile == true, values?.isSymbolicLink != true else {
+                throw SyncStoreError.invalidConflictName
+            }
+        }
+    }
+
     nonisolated private static func conflictNameParts(_ name: String) -> (String, String)? {
-        guard !name.hasPrefix(".syncthing."), !name.hasPrefix("~syncthing~"),
-              let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
-        let suffix = String(name[marker.upperBound...])
-        let extensionStart = suffix.firstIndex(of: ".")
-        let metadata = extensionStart.map { String(suffix[..<$0]) } ?? suffix
-        guard metadata.range(of: #"^\d{8}-\d{6}(?:-.+)?$"#, options: .regularExpression) != nil else {
+        guard let details = parseConflictNameDetails(name) else { return nil }
+        return (details.originalName, details.extensionSuffix)
+    }
+
+    private func reportNetworkState(metered: Bool, usable: Bool, changed: Bool) async {
+        let signature = "\(metered)-\(usable)"
+        guard changed || signature != lastReportedNetworkSignature else { return }
+        await networkGate.acquire()
+        defer { networkGate.release() }
+        guard changed || signature != lastReportedNetworkSignature else { return }
+        do {
+            try await coreStartupTask.value
+            try await api.reportNetwork(metered: metered, usable: usable, changed: changed)
+            lastReportedNetworkSignature = signature
+        } catch {
+            lastReportedNetworkSignature = ""
+        }
+    }
+
+    private func fetchTransferSnapshots(for folders: [SyncthingFolder]) async -> [TransferFetchOutcome] {
+        for folder in folders {
+            transferGenerations[folder.id, default: 0] += 1
+        }
+        let generations = transferGenerations
+        return await withTaskGroup(of: TransferFetchOutcome.self) { group in
+            for folder in folders {
+                let generation = generations[folder.id] ?? 0
+                group.addTask { [api] in
+                    do {
+                        var first = try await api.transfers(folder.id, page: 1)
+                        guard first.folder.utf8.elementsEqual(folder.id.utf8) else { throw APIError.invalidResponse }
+                        var files = first.files
+                        var more = first.more
+                        var page = 2
+                        var sequenceMismatch = false
+                        while more && page <= 3 {
+                            let next = try await api.transfers(folder.id, page: page)
+                            guard next.folder.utf8.elementsEqual(folder.id.utf8) else { throw APIError.invalidResponse }
+                            if next.sequence != first.sequence {
+                                sequenceMismatch = true
+                                break
+                            }
+                            files.append(contentsOf: next.files)
+                            more = next.more
+                            page += 1
+                        }
+                        first = FolderTransfers(
+                            folder: first.folder,
+                            sequence: first.sequence,
+                            order: first.order,
+                            dataSaver: first.dataSaver,
+                            metered: first.metered,
+                            peers: first.peers,
+                            files: files,
+                            more: more
+                        )
+                        var staleReason: String? = sequenceMismatch ? "Changed while reading" : nil
+                        if staleReason == nil {
+                            do {
+                                let statusAfter = try await api.folderStatus(folder.id)
+                                if statusAfter.sequence != first.sequence {
+                                    staleReason = "Changed while reading"
+                                }
+                            } catch {
+                                staleReason = "Final folder status was unavailable"
+                            }
+                        }
+                        return TransferFetchOutcome(
+                            folderID: folder.id,
+                            generation: generation,
+                            snapshot: TransferSnapshot(transfer: first, fetchedAt: Date(), staleReason: staleReason, confirmedAt: nil),
+                            error: nil
+                        )
+                    } catch {
+                        return TransferFetchOutcome(folderID: folder.id, generation: generation, snapshot: nil, error: error.localizedDescription)
+                    }
+                }
+            }
+            var outcomes: [TransferFetchOutcome] = []
+            for await outcome in group {
+                outcomes.append(outcome)
+            }
+            return outcomes
+        }
+    }
+
+    private func publishTransferOutcomes(_ outcomes: [TransferFetchOutcome]) {
+        var changed = false
+        for outcome in outcomes {
+            guard transferGenerations[outcome.folderID] == outcome.generation else {
+                continue
+            }
+            if var snapshot = outcome.snapshot {
+                let folder = folders.first { $0.id == outcome.folderID }
+                let freshConfirmed = snapshot.staleReason == nil
+                    && folder?.paused == false
+                    && !snapshot.transfer.peers.isEmpty
+                    && snapshot.transfer.peers.allSatisfy {
+                        peer in peer.state == "confirmed" && connectedDeviceIDs.contains { connected in connected.caseInsensitiveCompare(peer.deviceID) == .orderedSame }
+                    }
+                let old = transferSnapshots[outcome.folderID]
+                if freshConfirmed {
+                    let wasConfirmed = old?.staleReason == nil && old?.transfer.peers.isEmpty == false && old?.transfer.peers.allSatisfy({ $0.state == "confirmed" }) == true
+                    if old?.confirmedAt == nil || old?.transfer.sequence != snapshot.transfer.sequence || !wasConfirmed {
+                        snapshot = TransferSnapshot(transfer: snapshot.transfer, fetchedAt: snapshot.fetchedAt, staleReason: snapshot.staleReason, confirmedAt: Date())
+                    } else {
+                        snapshot = TransferSnapshot(transfer: snapshot.transfer, fetchedAt: snapshot.fetchedAt, staleReason: snapshot.staleReason, confirmedAt: old?.confirmedAt)
+                    }
+                } else if old?.confirmedAt != nil {
+                    snapshot = TransferSnapshot(transfer: snapshot.transfer, fetchedAt: snapshot.fetchedAt, staleReason: snapshot.staleReason, confirmedAt: old?.confirmedAt)
+                }
+                if transferSnapshots[outcome.folderID] != snapshot {
+                    transferSnapshots[outcome.folderID] = snapshot
+                    changed = true
+                }
+            } else if let old = transferSnapshots[outcome.folderID] {
+                let stale = TransferSnapshot(
+                    transfer: old.transfer,
+                    fetchedAt: old.fetchedAt,
+                    staleReason: outcome.error ?? "Transfer state is unavailable",
+                    confirmedAt: old.confirmedAt
+                )
+                if transferSnapshots[outcome.folderID] != stale {
+                    transferSnapshots[outcome.folderID] = stale
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            persistTransferSnapshots()
+        }
+    }
+
+    func transferIsCurrent(_ folderID: String) -> Bool {
+        guard let folder = folders.first(where: { $0.id == folderID }),
+              let snapshot = transferSnapshots[folderID],
+              !snapshot.isStale,
+              !folder.paused,
+              statuses[folderID]?.sequence == snapshot.transfer.sequence else {
+            return false
+        }
+        return true
+    }
+
+    func peerIsFreshlyConfirmed(_ peer: TransferPeer, folderID: String) -> Bool {
+        guard transferIsCurrent(folderID), peer.state == "confirmed" else { return false }
+        return connectedDeviceIDs.contains { $0.caseInsensitiveCompare(peer.deviceID) == .orderedSame }
+    }
+
+    func confirmedDate(for folderID: String) -> Date? {
+        guard transferIsCurrent(folderID), let snapshot = transferSnapshots[folderID],
+              !snapshot.transfer.peers.isEmpty,
+              snapshot.transfer.peers.allSatisfy({ peerIsFreshlyConfirmed($0, folderID: folderID) }) else {
             return nil
         }
-        let fileExtension = extensionStart.map { String(suffix[$0...]) } ?? ""
-        return (String(name[..<marker.lowerBound]), fileExtension)
+        return snapshot.confirmedAt
+    }
+
+    private func markAllTransfersStale(_ reason: String) {
+        guard !transferSnapshots.isEmpty else { return }
+        var updated = transferSnapshots
+        for (folderID, old) in updated {
+            updated[folderID] = TransferSnapshot(transfer: old.transfer, fetchedAt: old.fetchedAt, staleReason: reason, confirmedAt: old.confirmedAt)
+        }
+        transferSnapshots = updated
+        persistTransferSnapshots()
+        updateSharedSnapshot()
+    }
+
+    private func persistTransferSnapshots() {
+        var display: [String: TransferSnapshot] = [:]
+        for (folderID, snapshot) in transferSnapshots {
+            let transfer = snapshot.transfer
+            let trimmed = FolderTransfers(
+                folder: transfer.folder,
+                sequence: transfer.sequence,
+                order: transfer.order,
+                dataSaver: transfer.dataSaver,
+                metered: transfer.metered,
+                peers: transfer.peers,
+                files: Array(transfer.files.prefix(30)),
+                more: transfer.more
+            )
+            display[folderID] = TransferSnapshot(transfer: trimmed, fetchedAt: snapshot.fetchedAt, staleReason: snapshot.staleReason, confirmedAt: snapshot.confirmedAt)
+        }
+        TransferSnapshotCache.save(display, profile: Self.resolvedGUIAddress())
+    }
+
+    private func updateSharedSnapshot() {
+        guard foldersLoaded else { return }
+        let outgoingPending = transferSnapshots.values.reduce(0) { count, snapshot in
+            count + snapshot.transfer.peers.reduce(0) { $0 + max(0, $1.needItems) + max(0, $1.needDeletes) }
+        }
+        let incomingPending = statuses.values.reduce(0) {
+            $0 + max(0, $1.needFiles) + max(0, $1.needDirectories) + max(0, $1.needSymlinks) + max(0, $1.needDeletes)
+        }
+        let confirmed = folders.compactMap { transferSnapshots[$0.id]?.confirmedAt }.max()
+        let snapshot = RooSyncWidgetSnapshot(
+            generatedAt: Date(),
+            pendingCount: incomingPending + outgoingPending + shareInboxPendingCount,
+            lastConfirmedAt: confirmed,
+            transferStateStale: transferSnapshots.values.contains(where: { $0.isStale }),
+            folders: folders.map { SharedFolderSnapshot(id: $0.id, label: $0.displayName, path: $0.path, type: $0.type, paused: $0.paused) }
+        )
+        let meaningfulChange = lastWidgetSnapshot?.pendingCount != snapshot.pendingCount
+            || lastWidgetSnapshot?.lastConfirmedAt != snapshot.lastConfirmedAt
+            || lastWidgetSnapshot?.transferStateStale != snapshot.transferStateStale
+            || lastWidgetSnapshot?.folders != snapshot.folders
+        let refreshProofDue = lastWidgetSnapshot.map { Date().timeIntervalSince($0.generatedAt) >= 15 } ?? true
+        if lastWidgetSnapshot == nil || meaningfulChange || refreshProofDue {
+            if SharedSnapshotStore.saveWidgetSnapshot(snapshot) {
+                lastWidgetSnapshot = snapshot
+                WidgetCenter.shared.reloadTimelines(ofKind: "RooSyncStatusWidget")
+            }
+        }
+    }
+
+    private func updateShareInboxCounts() {
+        shareInboxPendingCount = ShareInbox.pendingCount()
+        shareInboxFailedCount = ShareInbox.failedCount()
+        updateSharedSnapshot()
+    }
+
+    private func drainShareInbox(for folders: [SyncthingFolder]) async {
+        let inputs = folders.map { (id: $0.id, path: $0.path, type: $0.type, paused: $0.paused) }
+        let results = await Task.detached { ShareInbox.drain(folders: inputs) }.value
+        guard !results.isEmpty else {
+            updateShareInboxCounts()
+            return
+        }
+        var scanned = Set<String>()
+        for result in results {
+            switch result {
+            case .success(let success):
+                recordActivity(
+                    id: "share-inbox-\(success.operationID)",
+                    date: Date(),
+                    folderID: success.folderID,
+                    title: "Added \(success.fileName)",
+                    detail: "A file shared from another app was added to \(folderDisplayName(success.folderID)).",
+                    action: "Open folder"
+                )
+                if !scanned.contains(success.folderID) {
+                    scanned.insert(success.folderID)
+                    try? await api.scan(success.folderID)
+                }
+            case .failure(let failure):
+                recordActivity(
+                    id: "share-inbox-\(failure.operationID)",
+                    date: Date(),
+                    folderID: failure.folderID.isEmpty ? nil : failure.folderID,
+                    title: "Could not add \(failure.fileName.isEmpty ? "shared file" : failure.fileName)",
+                    detail: failure.message,
+                    action: failure.folderID.isEmpty ? nil : "Open folder"
+                )
+            }
+        }
+        updateShareInboxCounts()
+    }
+
+    func retrySharedFiles() async {
+        do {
+            _ = try ShareInbox.retryFailed()
+            updateShareInboxCounts()
+            await refresh()
+        } catch {
+            report(error)
+        }
+    }
+
+    func setTransferOrder(_ order: String, folderID: String) async {
+        do {
+            try await api.setOrder(order, folderID: folderID)
+            await refresh()
+        } catch {
+            report(error)
+        }
+    }
+
+    func setDataSaver(_ enabled: Bool, folderID: String) async {
+        do {
+            try await api.setDataSaver(enabled, folderID: folderID)
+            await refresh()
+        } catch {
+            report(error)
+        }
+    }
+
+    func prioritize(_ file: TransferFile, folderID: String) async {
+        do {
+            if transferSnapshots[folderID]?.isStale == true {
+                throw SyncStoreError.staleTransferState
+            }
+            try await api.prioritize(file.name, folderID: folderID)
+            await refresh()
+        } catch {
+            report(error)
+        }
+    }
+
+    private func folderDisplayName(_ folderID: String) -> String {
+        folders.first(where: { $0.id == folderID })?.displayName ?? folderID
+    }
+
+    private func recordEvents(_ events: [SyncthingEvent]) {
+        for event in events {
+            let data = event.data ?? [:]
+            let folderID = data["folder"]?.stringValue
+            var title: String?
+            var detail = ""
+            var action: String?
+            switch event.type {
+            case "ItemFinished":
+                let item = data["item"]?.stringValue ?? "file"
+                let error = data["error"]?.stringValue ?? ""
+                if !error.isEmpty {
+                    title = "Could not sync \(item)"
+                    detail = error
+                } else if data["action"]?.stringValue == "delete" {
+                    title = "Removed \(item) from this iPhone"
+                    detail = folderID.map { "Finished in \(folderDisplayName($0))." } ?? "Finished removing."
+                } else if data["type"]?.stringValue == "file" {
+                    title = "Copied \(item) to this iPhone"
+                    detail = folderID.map { "Finished in \(folderDisplayName($0))." } ?? "Finished copying."
+                } else {
+                    title = "Updated \(item) on this iPhone"
+                    detail = folderID.map { "Finished in \(folderDisplayName($0))." } ?? "Finished updating."
+                }
+                action = folderID == nil ? nil : "Open folder"
+            case "FolderErrors":
+                title = "Folder needs attention"
+                detail = folderID.map { "Review errors in \(folderDisplayName($0))." } ?? "Review folder errors."
+                action = folderID == nil ? nil : "Open folder"
+            case "FolderCompletion":
+                let needItems = data["needItems"]?.intValue ?? 0
+                let needDeletes = data["needDeletes"]?.intValue ?? 0
+                guard needItems > 0 || needDeletes > 0 else { continue }
+                let device = data["device"]?.stringValue ?? ""
+                let name = devices.first { $0.deviceID.caseInsensitiveCompare(device) == .orderedSame }?.displayName ?? String(device.prefix(7))
+                title = "\(name) is receiving"
+                var pieces: [String] = []
+                if needItems > 0 { pieces.append(needItems == 1 ? "1 item" : "\(needItems) items") }
+                if needDeletes > 0 { pieces.append(needDeletes == 1 ? "1 deletion" : "\(needDeletes) deletions") }
+                detail = "\(pieces.joined(separator: " and ")) pending\(folderID.map { " in \(folderDisplayName($0))" } ?? "")."
+                action = folderID == nil ? nil : "Open folder"
+            case "LocalIndexUpdated":
+                let files = data["files"]?.intValue ?? data["items"]?.intValue ?? 0
+                if files > 0 {
+                    title = "This iPhone indexed \(files == 1 ? "1 change" : "\(files) changes")"
+                    detail = folderID.map { "Changes in \(folderDisplayName($0)) were indexed." } ?? "Local changes were indexed."
+                }
+            case "RemoteIndexUpdated":
+                let files = data["files"]?.intValue ?? data["items"]?.intValue ?? 0
+                if files > 0 {
+                    title = "A device sent \(files == 1 ? "1 change" : "\(files) changes")"
+                    detail = folderID.map { "Incoming changes for \(folderDisplayName($0))." } ?? "Incoming changes were announced."
+                }
+            default:
+                break
+            }
+            guard let title else { continue }
+            recordActivity(id: "event-\(event.id)", date: Date(), folderID: folderID, title: title, detail: detail, action: action)
+        }
+    }
+
+    private func recordActivity(id: String, date: Date, folderID: String?, title: String, detail: String, action: String?) {
+        guard !recordedActivityIDs.contains(id) else { return }
+        recordedActivityIDs.insert(id)
+        activities.insert(ActivityEntry(id: id, date: date, folderID: folderID, title: title, detail: detail, action: action), at: 0)
+        if activities.count > 100 {
+            activities = Array(activities.prefix(100))
+            recordedActivityIDs = Set(activities.map(\.id))
+        }
     }
 
     func logs() async throws -> String {
@@ -1131,12 +1719,24 @@ final class SyncStore {
             if !wasActive {
                 start()
                 Task { [weak self] in
-                    await self?.refresh(isPassive: true)
+                    guard let self else { return }
+                    let path = self.pathMonitor.currentPath
+                    let cellular = path.usesInterfaceType(.cellular)
+                    await self.reportNetworkState(
+                        metered: cellular || path.isExpensive || path.isConstrained,
+                        usable: path.status == .satisfied,
+                        changed: true
+                    )
+                    await self.refresh(isPassive: true)
                 }
             }
         } else {
+            markAllTransfersStale("RooSync is in the background")
             refreshTask?.cancel()
             refreshTask = nil
+            Task {
+                await reportNetworkState(metered: true, usable: false, changed: true)
+            }
             Task.detached {
                 RoosyncmobileFreeMemory()
             }
@@ -1210,6 +1810,7 @@ final class SyncStore {
     }
 
     private func reportRefreshError(_ error: Error, isPassive: Bool) {
+        markAllTransfersStale("Refresh failed")
         if isPassive {
             passiveRefreshWarning = error.localizedDescription
         } else {
@@ -1443,24 +2044,10 @@ final class SyncStore {
         return rebasedPath
     }
 
-    private func addFolder(id: String, name: String, sharedWith: [String]) async throws {
-        try await addDocumentsFolder(id: id, name: name, sharedWith: sharedWith, incomingLabel: true)
-    }
-
-    private func addDocumentsFolder(id: String, name: String, sharedWith: [String], incomingLabel: Bool = false) async throws {
+    private func addDocumentsFolder(id: String, name: String) async throws {
         let folderID = try normalizedFolderID(id)
-        let label: String
-        var component: String
-        if incomingLabel {
-            let remoteLabel = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            label = remoteLabel.isEmpty ? folderID : remoteLabel
-            component = safeFolderComponent(label, fallbackID: folderID)
-        } else {
-            label = try normalizedFolderName(name)
-            component = label
-        }
+        let label = try normalizedFolderName(name)
         try await ensureFolderIDAvailable(folderID)
-        let initialComponent = component
         let path = try await Task.detached { () throws -> URL in
             let fileManager = FileManager.default
             let vaults = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -1470,7 +2057,7 @@ final class SyncStore {
                 .filter { CharacterSet.alphanumerics.contains($0) }
                 .map { String($0) }
                 .joined()
-            var mutableComponent = initialComponent
+            var mutableComponent = label
             var path = vaults.appendingPathComponent(mutableComponent, isDirectory: true)
             if fileManager.fileExists(atPath: path.path) {
                 mutableComponent += " (\(idSuffix.prefix(8).isEmpty ? "folder" : String(idSuffix.prefix(8))))"
@@ -1490,28 +2077,12 @@ final class SyncStore {
             return path
         }.value
         do {
-            try await api.addFolder(id: folderID, name: label, path: path.path, sharedWith: sharedWith)
+            try await api.addFolder(id: folderID, name: label, path: path.path)
             await refresh()
         } catch {
             _ = Darwin.rmdir(path.path)
             throw error
         }
-    }
-
-    private func safeFolderComponent(_ label: String, fallbackID: String) -> String {
-        let sanitized = String(label.unicodeScalars.map { scalar in
-            scalar == "/" || scalar == "\\" || CharacterSet.controlCharacters.contains(scalar)
-                ? "-"
-                : String(scalar)
-        }.joined())
-        let component = sanitized.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if !component.isEmpty && component != "." && component != ".." {
-            return component
-        }
-        let safeID = String(fallbackID.map { character in
-            character.isLetter || character.isNumber || character == "-" || character == "_" ? character : "-"
-        }).trimmingCharacters(in: CharacterSet(charactersIn: ".- "))
-        return safeID.isEmpty ? "syncthing-folder" : safeID
     }
 
     private func ensureFolderIDAvailable(_ folderID: String) async throws {
@@ -1697,9 +2268,122 @@ final class SyncStore {
     }
 }
 
+private struct TransferFetchOutcome: Sendable {
+    let folderID: String
+    let generation: Int
+    let snapshot: TransferSnapshot?
+    let error: String?
+}
+
+struct ConflictNameDetails: Equatable, Sendable {
+    let originalName: String
+    let extensionSuffix: String
+    let modifierID: String?
+}
+
+func parseConflictNameDetails(_ name: String) -> ConflictNameDetails? {
+    guard !name.hasPrefix(".syncthing."), !name.hasPrefix("~syncthing~"),
+          let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
+    let suffix = String(name[marker.upperBound...])
+    let extensionStart = suffix.firstIndex(of: ".")
+    let metadata = extensionStart.map { String(suffix[..<$0]) } ?? suffix
+    guard metadata.range(of: #"^\d{8}-\d{6}(?:-.+)?$"#, options: .regularExpression) != nil else {
+        return nil
+    }
+    let pieces = metadata.split(separator: "-", omittingEmptySubsequences: false)
+    let modifier = pieces.count > 2 ? pieces.dropFirst(2).joined(separator: "-") : nil
+    let fileExtension = extensionStart.map { String(suffix[$0...]) } ?? ""
+    let originalName = String(name[..<marker.lowerBound])
+    let internalNames: Set<String> = [".stfolder", ".stversions", ".stignore"]
+    guard !originalName.isEmpty, originalName != ".", originalName != "..",
+          !originalName.contains("/"), !originalName.contains("\\"),
+          !internalNames.contains(originalName.lowercased()),
+          !originalName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+    return ConflictNameDetails(originalName: originalName, extensionSuffix: fileExtension, modifierID: modifier)
+}
+
 struct ConflictFile: Identifiable, Equatable, Sendable {
     let url: URL
+    let originalName: String
+    let extensionSuffix: String
+    let modifierID: String?
+    let originalURL: URL
+    let originalExists: Bool
+    let conflictSize: Int64
+    let originalSize: Int64
+    let conflictModifiedAt: Date?
+    let originalModifiedAt: Date?
+    let conflictSignature: String?
+    let originalSignature: String?
+
     var id: String { url.path }
+    var originalFileName: String { originalName + extensionSuffix }
+
+    init(url: URL, includeDigests: Bool = false) {
+        self.url = url
+        let details = parseConflictNameDetails(url.lastPathComponent)
+        originalName = details?.originalName ?? url.lastPathComponent
+        extensionSuffix = details?.extensionSuffix ?? ""
+        modifierID = details?.modifierID
+        originalURL = url.deletingLastPathComponent().appendingPathComponent(originalName + extensionSuffix)
+        let conflictValues = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        conflictSize = Int64(conflictValues?.fileSize ?? 0)
+        conflictModifiedAt = conflictValues?.contentModificationDate
+        conflictSignature = includeDigests ? Self.digest(url) : nil
+        if FileManager.default.fileExists(atPath: originalURL.path) {
+            let originalValues = try? originalURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
+            originalExists = originalValues?.isRegularFile == true && originalValues?.isSymbolicLink != true
+            originalSize = Int64(originalValues?.fileSize ?? 0)
+            originalModifiedAt = originalValues?.contentModificationDate
+            originalSignature = includeDigests && originalExists ? Self.digest(originalURL) : nil
+        } else {
+            originalExists = false
+            originalSize = 0
+            originalModifiedAt = nil
+            originalSignature = nil
+        }
+    }
+
+    func previewText(original: Bool) -> String? {
+        let source = original ? originalURL : url
+        guard let values = try? source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let handle = try? FileHandle(forReadingFrom: source) else { return nil }
+        defer { try? handle.close() }
+        let data = handle.readData(ofLength: 16 * 1024)
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func digest(_ url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let data = handle.readData(ofLength: 1024 * 1024)
+            if data.isEmpty { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private enum TransferSnapshotCache {
+    private static func key(for profile: String) -> String {
+        let safe = String(profile.map { $0.isLetter || $0.isNumber ? $0 : "-" })
+        return "transferSnapshots.\(safe)"
+    }
+
+    static func load(profile: String) -> [String: TransferSnapshot] {
+        guard let data = UserDefaults.standard.data(forKey: key(for: profile)) else { return [:] }
+        return (try? JSONDecoder().decode([String: TransferSnapshot].self, from: data)) ?? [:]
+    }
+
+    static func save(_ snapshots: [String: TransferSnapshot], profile: String) {
+        guard let data = try? JSONEncoder().encode(snapshots) else { return }
+        UserDefaults.standard.set(data, forKey: key(for: profile))
+    }
 }
 
 private enum GoCoreBridge {
@@ -1775,6 +2459,9 @@ private enum SyncStoreError: LocalizedError {
     case deviceAlreadyExists
     case sharingUpdateFailed
     case invalidDeviceID
+    case staleTransferState
+    case conflictChanged
+    case offerChanged
 
     var errorDescription: String? {
         switch self {
@@ -1790,6 +2477,9 @@ private enum SyncStoreError: LocalizedError {
         case .deviceAlreadyExists: "This device is already added."
         case .sharingUpdateFailed: "The sharing change could not be applied."
         case .invalidDeviceID: "This is not a valid Syncthing device ID."
+        case .staleTransferState: "Transfer state is stale. Wait for a fresh update before changing priority."
+        case .conflictChanged: "One of these versions changed after the preview. RooSync did not replace it."
+        case .offerChanged: "This folder offer changed. Review the pending shares again."
         }
     }
 }

@@ -101,10 +101,13 @@ xcodebuild -project RooSync.xcodeproj -scheme RooSync \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-RooSync uses no paid Apple entitlements. A Personal Team still requires the
-user's Apple ID to sign and install the app; free provisioning normally expires
-after seven days, so the app must be re-signed/reinstalled from Xcode to renew
-the profile. This repository does not include a signing identity or profile.
+In Xcode, sign the RooSync app, share extension and widget extension with the
+same team. The three targets use the `group.com.rooindustries.roosync` app
+group for the share inbox and the widget's last sync snapshot. Personal Team
+provisioning normally expires after seven days, so the app must be
+re-signed/reinstalled from Xcode to renew the profile. This repository does not
+include a signing identity or profile; confirm the entitlements required by the
+final signing configuration before distribution.
 
 The core build script downloads the pinned, official Syncthing source and the
 official `golang.org/x/mobile` gomobile tool. Generated framework binaries are
@@ -136,6 +139,11 @@ validation; Shortcut execution on a signed device has not been verified.
 Treat background execution as a best-effort refresh, not a replacement for an
 always-on Syncthing peer. Keep another device online when timely delivery
 matters.
+
+RooSync deliberately uses a widget rather than a Live Activity for sync status:
+iOS suspends the embedded engine, so a live-updating activity cannot be honest
+while the process is suspended. The widget shows the last snapshot written by
+the app, including whether that snapshot is stale.
 
 ## Obsidian and folder access
 
@@ -293,9 +301,10 @@ and no new RPC service.
 
 Pairing and folder sharing run inside the managed RooSync desktop engine: the
 same Syncthing daemon version (pinned upstream 2.1.7) running the existing
-user profile, home, database and credentials, plus a small authenticated
-extension under `/rest/roosync/v1/` and a transactional fix for the two
-per-record PATCH routes. Every pairing write is validated and applied inside
+user profile, home, database and credentials, plus the shared transfer-engine
+patch and overlays under `Core/Transfers/`, a small authenticated extension
+under `/rest/roosync/v1/`, and a transactional fix for the two per-record
+PATCH routes. Every pairing write is validated and applied inside
 one serialized config transaction, so concurrent companion runs and ordinary
 per-record PATCH edits from other tools survive each other in either order.
 The engine is built with `noupgrade` and never self-upgrades onto a stock
@@ -317,18 +326,52 @@ unsafe writes.
 ### Building the desktop engine
 
 `Scripts/build-desktop-engine.sh <output-path>` builds the managed engine from
-the pinned upstream 2.1.7 commit plus the tracked patch
-(`Core/syncthing-profile-transactions.patch`) and the extension sources
-(`Core/DesktopAPI/roosync.go`, `Core/Pairing/invite.go`), with the normal GUI
-assets and `noupgrade`. It never touches the shared source cache, existing
+the pinned upstream 2.1.7 commit. `Scripts/prepare-transfers.sh` copies that
+commit into disposable scratch, applies `Core/syncthing-transfers.patch` and
+the desktop patches, then overlays the shared transfer sources in
+`Core/Transfers/`; the desktop build adds `Core/DesktopAPI/roosync.go` and
+`Core/Pairing/invite.go`. It never mutates the shared source cache, existing
 installations or running services. `GOOS`/`GOARCH` cross-builds are supported;
-asset generation always runs on the host toolchain. The result is currently a
-developer and test artifact: it is not yet wired into
-`Scripts/package-desktop.sh`, and the bundled third-party license notices for
-a redistributed modified daemon are not assembled, so nothing here is a
-release or a public download. Do not point the engine at a configuration
-created by a newer Syncthing than 2.1.7, and do not swap it onto a live
-service without a config backup; rollback is restoring the previous binary.
+asset generation always runs on the host toolchain.
+
+The desktop companion can report whether the current OS network path is
+metered. When a folder's **Data saver** is on and the network is metered,
+files over 10 MB wait instead of transferring automatically; turning Data
+saver off or returning to an unmetered network lets them continue. Pull order
+can be changed live, and **Get this next** reorders queued work without
+cancelling active downloads. `Scripts/collect-licenses.sh` prepares the same
+patched pinned source in its own scratch directory before collecting the Go
+license texts, so redistributed notices match the modified engine. Do not
+point the engine at a configuration created by a newer Syncthing than 2.1.7,
+and do not swap it onto a live service without a config backup; rollback is
+restoring the previous binary.
+
+For a local comparison on Linux, build the engine and run the same profile
+with each binary. For example:
+
+```sh
+Scripts/build-desktop-engine.sh ./roosync-bench
+bash Scripts/measure-transfers.sh ./roosync-bench smallestFirst direct slow
+```
+
+Use `random` or `smallestFirst` for the order. For `relay` instead of `direct`,
+pass the path to `strelaysrv` as the last argument. The peers and relay run in
+a private network namespace. The script needs `ip`, `tc`, `ethtool`, `nft`,
+`inotifywait`, `openssl`, `curl` and `jq`.
+
+The `slow` profile queues a 4 KiB note and a 2 GiB video at 128 Kbps. It lifts
+the limit only after the note opens with the right bytes and another 1 MiB
+arrives. `completedMs` includes the faster part. Other profiles use a 32 MiB
+video: `healthy`, `latency` (500 ms round trip), `loss5`, `loss10`, `combined`
+(latency and 5% loss), `resume` and `encrypted` (two interruptions each).
+`metered-download` and `metered-upload` switch Data saver from a metered
+connection to an unmetered one. They require the patched engine.
+
+The script measures the first readable note on the receiving device and checks
+both SHA-256 hashes at the end. It samples connections and block progress, so
+short gaps may fall between samples. For a receive-encrypted folder it verifies
+the decrypted files instead of reporting when the note opened. These local
+measurements don't replace a comparison on the same iPhones in TestFlight.
 
 ## RooSync and Möbius Sync
 
@@ -404,13 +447,16 @@ CI includes the pinned Syncthing dependency license texts in the source archive
 under `third_party_licenses/`; see
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## App Store follow-up
+## App Store archives
 
-Before submission, add and validate a privacy manifest for the APIs used by the
-embedded core, confirm the final dependency privacy declarations, prepare review
-notes explaining the user-visible `processing` background mode and its
-best-effort behavior, and test signing, export-compliance answers, and the
-external-folder workflow on physical devices. Background modes do not guarantee
-continuous synchronization.
+After building the iOS core, install `github.com/google/go-licenses@v1.6.0`
+with `go install` and run `./Scripts/collect-licenses.sh` once for the pinned
+core. Xcode's Archive action copies those notices before signing. The app and
+embedded core each include a required-reason API privacy manifest.
+
+Before submission, review the archive's privacy report, complete export
+compliance for the embedded encryption, and test the external-folder workflow
+on a physical device. Explain the best-effort background processing in the App
+Review notes; iOS does not guarantee continuous synchronization.
 
 Copyright 2026 Roo Industries.
