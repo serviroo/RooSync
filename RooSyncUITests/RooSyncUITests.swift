@@ -1178,7 +1178,10 @@ final class RooSyncUITests: XCTestCase {
         while true {
             var next: XCUIElement?
             var location = ""
+            var pending: String?
             let ready = waitUntil(timeout: 15, poll: 0.25) {
+                let previous = pending
+                pending = nil
                 next = nil
                 location = ""
                 guard let snapshot = try? files.snapshot() else { return false }
@@ -1241,7 +1244,9 @@ final class RooSyncUITests: XCTestCase {
                 } else {
                     return false
                 }
-                return !visited.contains(location)
+                guard !visited.contains(location), let next, next.exists, next.isHittable else { return false }
+                pending = location
+                return previous == location
             }
             guard ready else { break }
             guard let next else { return true }
