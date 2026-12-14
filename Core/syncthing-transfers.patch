@@ -18,6 +18,37 @@ index a08a7ea..379bd66 100644
 -	Order                   PullOrder                   `json:"order" xml:"order"`
 +	Order                   PullOrder                   `json:"order" xml:"order" restart:"false"`
 +	RooDataSaver            bool                        `json:"rooDataSaver" xml:"rooDataSaver,omitempty" restart:"false"`
+diff --git a/lib/config/wrapper.go b/lib/config/wrapper.go
+--- a/lib/config/wrapper.go
++++ b/lib/config/wrapper.go
+@@ -16,0 +17 @@
++	"slices"
+@@ -268 +269 @@
+-			if !saveTimerRunning {
++			if err == nil && !saveTimerRunning {
+@@ -322,0 +324,8 @@
++	if w.path != "" && !slices.EqualFunc(from.Devices, to.Devices, func(a, b DeviceConfiguration) bool {
++		return a.DeviceID == b.DeviceID && a.Name == b.Name
++	}) {
++		if err := w.writeLocked(&to); err != nil {
++			return noopWaiter{}, err
++		}
++	}
++
+@@ -507,0 +517,8 @@
++	if err := w.writeLocked(&w.cfg); err != nil {
++		return err
++	}
++	w.evLogger.Log(events.ConfigSaved, w.cfg)
++	return nil
++}
++
++func (w *wrapper) writeLocked(cfg *Configuration) error {
+@@ -514 +531 @@
+-	if err := w.cfg.WriteXML(osutil.LineEndingsWriter(fd)); err != nil {
++	if err := cfg.WriteXML(osutil.LineEndingsWriter(fd)); err != nil {
+@@ -525 +541,0 @@
+-	w.evLogger.Log(events.ConfigSaved, w.cfg)
 diff --git a/lib/connections/service.go b/lib/connections/service.go
 index cd0dd70..63d3728 100644
 --- a/lib/connections/service.go
@@ -224,7 +255,14 @@ index 4c77949..2dcea03 100644
 @@ -2064 +2092 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 -	if info, err := folderFs.Lstat(req.Name); err != nil || !info.IsRegular() {
 +	if info, err := folderFs.Lstat(req.Name); err != nil || !info.IsRegular() || (m.RooDataSaverActive(req.Folder) && info.Size() > RooDataSaverLargeFileSize) {
-@@ -3028,0 +3057,18 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
+@@ -2340 +2368 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
+-		m.cfg.Modify(func(cfg *config.Configuration) {
++		_, err := m.cfg.Modify(func(cfg *config.Configuration) {
+@@ -2349,0 +2378,3 @@ func (m *model) AddConnection(conn protocol.Connection, hello protocol.Hello) {
++		if err != nil {
++			slog.Warn("Failed to save the announced device name", slogutil.Error(err))
++		}
+@@ -3028,0 +3060,18 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
 +		if fromCfg.Order != toCfg.Order || fromCfg.RooDataSaver != toCfg.RooDataSaver {
 +			m.mut.Lock()
 +			m.folderCfgs[folderID] = toCfg

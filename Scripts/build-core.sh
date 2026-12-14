@@ -34,6 +34,7 @@ BUILD_SOURCE="$WORK/src"
 	cd "$BUILD_SOURCE"
 	rm -f "$BUILD_SOURCE/lib/api/auto/gui.files.go"
 	go test -tags noupgrade,noassets ./lib/roosyncmobile ./lib/roospairing
+	go test -tags noupgrade,noassets ./lib/config -run '^TestRooDeviceNamePublicationOrders$'
 	go test -tags noupgrade,noassets ./lib/model -run '^TestRooPressureCompletionOrders$'
 	go test -tags noupgrade,noassets ./lib/api -run '^TestRooConcurrentOfferOrders$'
 	go mod edit -require="golang.org/x/mobile@$GOMOBILE_VERSION"
