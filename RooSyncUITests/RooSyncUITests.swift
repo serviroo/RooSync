@@ -373,6 +373,17 @@ final class RooSyncUITests: XCTestCase {
     @MainActor
     func testCanonicalEquivalentPendingFolderIDsFailClosed() {
         let app = appWithTestGUIAddress()
+        let normalArguments = app.launchArguments
+        app.launchArguments += ["-syncHours", "scheduled"] + inactiveSyncWindowArguments()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["pending-folder-warning"].waitForExistence(timeout: 30))
+        let scheduledPause = app.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND label BEGINSWITH %@",
+            "folder-detail-roosync-e2e-vault", "Paused until"
+        )).firstMatch
+        XCTAssertTrue(scrollToReveal(scheduledPause, in: app), "The schedule did not pause the configured vault.")
+        app.terminate()
+        app.launchArguments = normalArguments
         app.launch()
         let message = "The peer has folder IDs that differ only by Unicode normalization, so RooSync cannot safely display these offers."
         let warning = app.staticTexts["pending-folder-warning"]
@@ -383,13 +394,9 @@ final class RooSyncUITests: XCTestCase {
 
         let configuredFolder = visibleFolderRow("roosync-e2e-vault", in: app)
         configuredFolder.tap()
-        let refreshedStatus = app.staticTexts.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "State, ")
-        ).firstMatch
+        let states = ["Idle", "Syncing", "Error", "Stopped", "Starting"].map { "State, \($0)" }
+        let refreshedStatus = app.staticTexts.matching(NSPredicate(format: "label IN %@", states)).firstMatch
         XCTAssertTrue(refreshedStatus.waitForExistence(timeout: 30))
-        XCTAssertTrue(["Idle", "Syncing", "Error", "Stopped", "Starting"].contains {
-            refreshedStatus.label.hasSuffix($0)
-        })
         let pauseAction = app.buttons["Pause syncing"]
         XCTAssertTrue(scrollToReveal(pauseAction, in: app, timeout: 15))
     }
@@ -1722,7 +1729,7 @@ final class RooSyncUITests: XCTestCase {
     }
 
     @MainActor
-    func testScheduledHoursPauseFoldersWithReason() {
+    private func inactiveSyncWindowArguments() -> [String] {
         let calendar = Calendar.current
         let now = Date()
         var start = calendar.date(byAdding: .hour, value: 2, to: now) ?? now
@@ -1734,12 +1741,13 @@ final class RooSyncUITests: XCTestCase {
         }
         let startMinutes = calendar.component(.hour, from: start) * 60 + calendar.component(.minute, from: start)
         let endMinutes = calendar.component(.hour, from: end) * 60 + calendar.component(.minute, from: end)
+        return ["-windowStartMinutes", "\(startMinutes)", "-windowEndMinutes", "\(endMinutes)"]
+    }
 
+    @MainActor
+    func testScheduledHoursPauseFoldersWithReason() {
         let app = appWithTestGUIAddress()
-        app.launchArguments += [
-            "-windowStartMinutes", "\(startMinutes)",
-            "-windowEndMinutes", "\(endMinutes)",
-        ]
+        app.launchArguments += inactiveSyncWindowArguments()
         app.launch()
         XCTAssertTrue(waitForLoadedHome(in: app))
 

@@ -747,24 +747,7 @@ wait_for_file() {
 
 
 run_pending_folder_collision_test() {
-	set_folder_paused "$APP_REST" "$APP_API_KEY" true
 	xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-	python3 - "$APP_DATA/Library/Preferences/com.rooindustries.roosync.plist" "$APP_FOLDER_ID" <<'PY'
-import os
-import plistlib
-import sys
-
-path, folder_id = sys.argv[1:]
-values = {}
-if os.path.exists(path):
-    with open(path, "rb") as preferences_file:
-        values = plistlib.load(preferences_file)
-values["pauseOnBattery"] = False
-values["pauseOnCellular"] = False
-values["policyPausedFolders"] = [folder_id]
-with open(path, "wb") as preferences_file:
-    plistlib.dump(values, preferences_file)
-PY
 	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" \
 		mkdir -p /tmp/roosync-unicode-collision
 	add_folder_config "$PEER_REST" "$PEER_API_KEY" "$UNICODE_EXISTING_ID" "Canonical Collision E2E Offer" /tmp/roosync-unicode-collision "$APP_ID"
@@ -776,7 +759,7 @@ PY
 		-only-testing:RooSyncUITests/RooSyncUITests/testCanonicalEquivalentPendingFolderIDsFailClosed \
 		-resultBundlePath "$E2E_DIR/PendingFolderIDCollision-E2E.xcresult" >"$E2E_DIR/pending-folder-collision-test.log" 2>&1 || {
 		grep -nE 'error:|failed|Failure|TEST FAILED' "$E2E_DIR/pending-folder-collision-test.log" | tail -80 >&2 || true
-		fail "Canonical-equivalent pending folder IDs were not rejected; see $E2E_DIR/pending-folder-collision-test.log."
+		fail "Pending offer collision or scheduled vault recovery failed; see $E2E_DIR/pending-folder-collision-test.log."
 	}
 	APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
 	APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
