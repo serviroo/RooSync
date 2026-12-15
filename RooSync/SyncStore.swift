@@ -1826,15 +1826,14 @@ final class SyncStore {
     }
 
     private func scheduleShareInboxCountUpdate() {
-        Task.detached { [weak self] in
-            let pending = ShareInbox.pendingCount()
-            let failed = ShareInbox.failedCount()
-            await MainActor.run {
-                guard let self else { return }
-                self.shareInboxPendingCount = pending
-                self.shareInboxFailedCount = failed
-                self.updateSharedSnapshot()
-            }
+        Task { [weak self] in
+            let counts = await Task.detached {
+                (ShareInbox.pendingCount(), ShareInbox.failedCount())
+            }.value
+            guard let self else { return }
+            self.shareInboxPendingCount = counts.0
+            self.shareInboxFailedCount = counts.1
+            self.updateSharedSnapshot()
         }
     }
 
