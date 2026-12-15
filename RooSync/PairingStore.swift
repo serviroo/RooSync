@@ -168,7 +168,7 @@ extension SyncStore {
     private static let sharedNetworkGate = NetworkConfigGate()
 
     func tailscaleInvite() async throws -> PairingInvite {
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         let candidates = await Task.detached { TailscaleInterface.tailscaleAddresses() }.value
         guard !candidates.isEmpty else {
             throw PairingError.tailscaleNotFound
@@ -192,7 +192,7 @@ extension SyncStore {
     }
 
     func connectInvite(_ invite: PairingInvite) async throws {
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         await networkGate.acquire()
         do {
             defer { networkGate.release() }

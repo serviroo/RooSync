@@ -26,6 +26,47 @@ struct NetworkPreferences: Equatable {
     var windowEndMinutes = 7 * 60
 }
 
+private enum CoreLifecycleState {
+    case stopped
+    case starting(Task<Void, Error>)
+    case running
+    case stopping(Task<Void, Never>)
+}
+
+private final class UIBackgroundTaskOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var identifier: UIBackgroundTaskIdentifier?
+    private var finishPending = false
+    private var ended = false
+
+    func setIdentifier(_ value: UIBackgroundTaskIdentifier, application: UIApplication) {
+        lock.lock()
+        identifier = value
+        let shouldFinish = finishPending && !ended
+        if shouldFinish { ended = true }
+        lock.unlock()
+        if shouldFinish {
+            application.endBackgroundTask(value)
+        }
+    }
+
+    func finish(_ application: UIApplication) {
+        lock.lock()
+        guard !ended else {
+            lock.unlock()
+            return
+        }
+        guard let identifier else {
+            finishPending = true
+            lock.unlock()
+            return
+        }
+        ended = true
+        lock.unlock()
+        application.endBackgroundTask(identifier)
+    }
+}
+
 @MainActor
 @Observable
 final class SyncStore {
@@ -67,13 +108,18 @@ final class SyncStore {
 
     @ObservationIgnored let api: SyncthingAPI
     @ObservationIgnored private let apiKey: String
-    @ObservationIgnored let coreStartupTask: Task<Void, Error>
-#if DEBUG
     @ObservationIgnored private let coreConfigDirectory: URL
     @ObservationIgnored private let coreDataDirectory: URL
     @ObservationIgnored private let coreDefaultFolder: URL
+#if DEBUG
     @ObservationIgnored let e2eCoreControlsEnabled: Bool
 #endif
+    @ObservationIgnored private var coreLifecycleState: CoreLifecycleState = .stopped
+    @ObservationIgnored private var isBackgrounded = false
+    @ObservationIgnored private var activeBackgroundSyncCount = 0
+    @ObservationIgnored private var foregroundRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var foregroundRecoveryGeneration = 0
+    @ObservationIgnored private var backgroundTransitionTask: Task<Void, Never>?
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private let pathQueue = DispatchQueue(label: "com.rooindustries.roosync.network")
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
@@ -100,6 +146,14 @@ final class SyncStore {
     @ObservationIgnored private var lastWidgetSnapshot: RooSyncWidgetSnapshot?
 
     nonisolated static func resolvedGUIAddress() -> String {
+        debugGUIAddressOverride() ?? "127.0.0.1:0"
+    }
+
+    nonisolated private static func transferSnapshotProfile() -> String {
+        debugGUIAddressOverride() ?? "default"
+    }
+
+    nonisolated private static func debugGUIAddressOverride() -> String? {
 #if DEBUG
         if let override = ProcessInfo.processInfo.environment["STGUIADDRESS"], !override.isEmpty {
             if guiAddressIsNumericLoopback(override) {
@@ -107,7 +161,7 @@ final class SyncStore {
             }
         }
 #endif
-        return "127.0.0.1:8384"
+        return nil
     }
 
     nonisolated private static func guiAddressIsNumericLoopback(_ value: String) -> Bool {
@@ -137,23 +191,20 @@ final class SyncStore {
         let defaultFolder = documents.appendingPathComponent("RooSync", isDirectory: true)
         let configDirectory = support.appendingPathComponent("config", isDirectory: true)
         let dataDirectory = support.appendingPathComponent("data", isDirectory: true)
-#if DEBUG
         coreDefaultFolder = defaultFolder
         coreConfigDirectory = configDirectory
         coreDataDirectory = dataDirectory
-        e2eCoreControlsEnabled = ProcessInfo.processInfo.arguments.contains("--roosync-e2e-core-controls")
-#endif
-        let startupAPIKey = apiKey
-        let guiAddress = Self.resolvedGUIAddress()
-        coreStartupTask = Task.detached(priority: .userInitiated) {
-            try GoCoreBridge.start(
-                apiAddress: guiAddress,
-                configDirectory: configDirectory,
-                dataDirectory: dataDirectory,
-                defaultFolder: defaultFolder,
-                apiKey: startupAPIKey
+        isBackgrounded = UIApplication.shared.applicationState == .background
+        for directory in [support, configDirectory, dataDirectory] {
+            try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? fileManager.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: directory.path
             )
         }
+#if DEBUG
+        e2eCoreControlsEnabled = ProcessInfo.processInfo.arguments.contains("--roosync-e2e-core-controls")
+#endif
 
         preferences.pauseOnCellular = UserDefaults.standard.bool(forKey: "pauseOnCellular")
         preferences.pauseOnBattery = UserDefaults.standard.bool(forKey: "pauseOnBattery")
@@ -203,10 +254,10 @@ final class SyncStore {
             }
         }
         updateKeepAwake()
-        transferSnapshots = TransferSnapshotCache.load(profile: Self.resolvedGUIAddress()).mapValues { old in
+        transferSnapshots = TransferSnapshotCache.load(profile: Self.transferSnapshotProfile()).mapValues { old in
             TransferSnapshot(transfer: old.transfer, fetchedAt: old.fetchedAt, staleReason: "RooSync restarted; refreshing", confirmedAt: old.confirmedAt)
         }
-        updateShareInboxCounts()
+        scheduleShareInboxCountUpdate()
     }
 
     func start() {
@@ -214,26 +265,38 @@ final class SyncStore {
         refreshTask = Task { [weak self] in
             await self?.refresh(isPassive: true)
             guard let self else { return }
-            if !Task.isCancelled, let seeded = try? await self.api.events(since: 0, timeout: 0), let last = seeded.max(by: { $0.id < $1.id }) {
+            let clock = ContinuousClock()
+            if coreIsRunning,
+               !Task.isCancelled,
+               let seeded = try? await self.api.events(since: 0, timeout: 0),
+               let last = seeded.max(by: { $0.id < $1.id }) {
                 self.lastEventID = last.id
             }
-            var lastRefresh = Date()
+            var lastRefresh = clock.now
+            var backoffMilliseconds: UInt64 = 500
             while !Task.isCancelled {
                 if !self.sceneIsActive {
                     try? await Task.sleep(for: .milliseconds(500))
                     continue
                 }
+                guard self.coreIsRunning else {
+                    await self.refresh(isPassive: true)
+                    try? await Task.sleep(for: .milliseconds(backoffMilliseconds))
+                    backoffMilliseconds = min(backoffMilliseconds * 2, 10_000)
+                    continue
+                }
                 do {
                     let events = try await self.api.events(since: self.lastEventID, timeout: 15)
+                    backoffMilliseconds = 500
                     if Task.isCancelled { break }
                     if let newest = events.map(\.id).max() {
                         self.lastEventID = max(self.lastEventID, newest)
                     }
                     if !events.isEmpty {
                         self.recordEvents(events)
-                        let sinceLastRefresh = Date().timeIntervalSince(lastRefresh)
-                        if sinceLastRefresh < 1.5 {
-                            try? await Task.sleep(for: .milliseconds(Int((1.5 - sinceLastRefresh) * 1000)))
+                        let minimumNextRefresh = lastRefresh.advanced(by: .milliseconds(1500))
+                        if clock.now < minimumNextRefresh {
+                            try? await Task.sleep(until: minimumNextRefresh, clock: .continuous)
                             if let extra = try? await self.api.events(since: self.lastEventID, timeout: 0) {
                                 if let newest = extra.map(\.id).max() {
                                     self.lastEventID = max(self.lastEventID, newest)
@@ -242,23 +305,26 @@ final class SyncStore {
                             }
                         }
                         await self.refresh(isPassive: true)
-                        lastRefresh = Date()
+                        lastRefresh = clock.now
                     } else {
                         let policyChanged = self.isPolicyRestricted != self.wasPolicyRestricted
                         let transfersActive = self.uploadBytesPerSecond > 1
                             || self.downloadBytesPerSecond > 1
                             || self.statuses.values.contains { $0.isSyncing || $0.needBytes > 0 }
-                        let transferRefreshDue = transfersActive && Date().timeIntervalSince(lastRefresh) >= 3
-                        if policyChanged || transferRefreshDue || self.passiveRefreshWarning != nil || Date().timeIntervalSince(lastRefresh) >= 30 {
+                        let sinceLastRefresh = lastRefresh.duration(to: clock.now)
+                        let transferRefreshDue = transfersActive && sinceLastRefresh >= .seconds(3)
+                        if policyChanged || transferRefreshDue || self.passiveRefreshWarning != nil
+                            || sinceLastRefresh >= .seconds(30) {
                             await self.refresh(isPassive: true)
-                            lastRefresh = Date()
+                            lastRefresh = clock.now
                         }
                     }
                 } catch {
                     if Task.isCancelled { break }
                     self.lastEventID = 0
                     await self.refresh(isPassive: true)
-                    try? await Task.sleep(for: .seconds(3))
+                    try? await Task.sleep(for: .milliseconds(backoffMilliseconds))
+                    backoffMilliseconds = min(backoffMilliseconds * 2, 10_000)
                 }
             }
         }
@@ -275,10 +341,11 @@ final class SyncStore {
         refreshEpoch += 1
         let epoch = refreshEpoch
         let wasSceneActive = sceneIsActive
+        if isBackgrounded && activeBackgroundSyncCount == 0 { return }
         do {
-            try await coreStartupTask.value
+            try await ensureCoreRunning()
         } catch {
-            errorMessage = error.localizedDescription
+            reportRefreshError(error, isPassive: isPassive)
             return
         }
         do {
@@ -444,49 +511,257 @@ final class SyncStore {
         }
     }
 
+    private var coreIsRunning: Bool {
+        if case .running = coreLifecycleState { return true }
+        return false
+    }
+
+    func ensureCoreRunning() async throws {
+        while true {
+#if DEBUG
+            if isE2ECoreStopped { throw SyncStoreError.coreStoppedForE2E }
+#endif
+            try Task.checkCancellation()
+            switch coreLifecycleState {
+            case .running:
+                return
+            case .starting(let startTask):
+                try await startTask.value
+            case .stopping(let stopTask):
+                await stopTask.value
+            case .stopped:
+                if isBackgrounded && activeBackgroundSyncCount == 0 {
+                    throw SyncStoreError.coreUnavailableInBackground
+                }
+                let startTask = makeCoreStartTask()
+                coreLifecycleState = .starting(startTask)
+            }
+        }
+    }
+
+    private func makeCoreStartTask() -> Task<Void, Error> {
+        let configDirectory = coreConfigDirectory
+        let dataDirectory = coreDataDirectory
+        let defaultFolder = coreDefaultFolder
+        let apiKey = self.apiKey
+        let apiAddress = Self.resolvedGUIAddress()
+        return Task { [weak self] in
+            guard let self else { throw CancellationError() }
+            do {
+                let boundAddress = try await Task.detached(priority: .userInitiated) { () throws -> String in
+                    try GoCoreBridge.start(
+                        apiAddress: apiAddress,
+                        configDirectory: configDirectory,
+                        dataDirectory: dataDirectory,
+                        defaultFolder: defaultFolder,
+                        apiKey: apiKey
+                    )
+                }.value
+                self.api.updateAddress(boundAddress)
+                if case .starting = self.coreLifecycleState {
+                    self.coreLifecycleState = .running
+                }
+                self.lastEventID = 0
+                LifecycleLog.markSessionActive()
+                LifecycleLog.write("Core started")
+            } catch {
+                if case .starting = self.coreLifecycleState {
+                    self.coreLifecycleState = .stopped
+                }
+                LifecycleLog.write("Core start failed")
+                throw error
+            }
+        }
+    }
+
+    private func stopCoreIfBackgrounded() async {
+        await stopCore(requireBackgroundedIdle: true, markCleanShutdown: true)
+    }
+
+    private func stopCore(requireBackgroundedIdle: Bool, markCleanShutdown: Bool) async {
+        while true {
+            switch coreLifecycleState {
+            case .starting(let startTask):
+                _ = await startTask.result
+            case .stopping(let stopTask):
+                await stopTask.value
+            case .stopped:
+                if markCleanShutdown { LifecycleLog.markCleanShutdown() }
+                return
+            case .running:
+                if requireBackgroundedIdle && (!isBackgrounded || activeBackgroundSyncCount != 0) {
+                    return
+                }
+                LifecycleLog.write("Core stop requested")
+                let stopTask = Task {
+                    await Task.detached(priority: .userInitiated) {
+                        do {
+                            try GoCoreBridge.stop()
+                            LifecycleLog.write("Core stopped")
+                        } catch {
+                            LifecycleLog.write("Core stop failed")
+                        }
+                        RoosyncmobileFreeMemory()
+                    }.value
+                    if case .stopping = self.coreLifecycleState {
+                        self.coreLifecycleState = .stopped
+                    }
+                    if markCleanShutdown { LifecycleLog.markCleanShutdown() }
+                }
+                coreLifecycleState = .stopping(stopTask)
+                await stopTask.value
+                return
+            }
+        }
+    }
+
 #if DEBUG
     func stopCoreForE2ETest() async {
         guard e2eCoreControlsEnabled, !isE2ECoreStopped else { return }
-        do {
-            try await Task.detached { try GoCoreBridge.stop() }.value
-            isE2ECoreStopped = true
-        } catch {
-            errorMessage = error.localizedDescription
+        isE2ECoreStopped = true
+        await stopCore(requireBackgroundedIdle: false, markCleanShutdown: false)
+        await refresh(isPassive: true)
+        if passiveRefreshWarning == nil {
+            reportRefreshError(SyncStoreError.coreStoppedForE2E, isPassive: true)
         }
     }
 
     func restartCoreForE2ETest() async {
         guard e2eCoreControlsEnabled, isE2ECoreStopped else { return }
-        let configDirectory = coreConfigDirectory
-        let dataDirectory = coreDataDirectory
-        let defaultFolder = coreDefaultFolder
-        let apiKey = self.apiKey
+        isE2ECoreStopped = false
         do {
-            try await Task.detached {
-                try GoCoreBridge.start(
-                    apiAddress: SyncStore.resolvedGUIAddress(),
-                    configDirectory: configDirectory,
-                    dataDirectory: dataDirectory,
-                    defaultFolder: defaultFolder,
-                    apiKey: apiKey
-                )
-            }.value
-            lastEventID = 0
+            try await ensureCoreRunning()
             deviceID = ""
-            isE2ECoreStopped = false
             await refresh(isPassive: true)
         } catch {
+            isE2ECoreStopped = true
             errorMessage = error.localizedDescription
         }
     }
 #endif
+
+    func enterBackgroundWithAssertion() {
+        guard !isBackgrounded else { return }
+        isBackgrounded = true
+        LifecycleLog.write("App entered background")
+        let application = UIApplication.shared
+        let ending = UIBackgroundTaskOnce()
+        let identifier = application.beginBackgroundTask(withName: "RooSyncCoreSuspend") {
+            LifecycleLog.write("Core suspend background task expired")
+            ending.finish(application)
+        }
+        let hasAssertion = identifier != .invalid
+        if hasAssertion {
+            ending.setIdentifier(identifier, application: application)
+        }
+        backgroundTransitionTask = Task {
+            await enterBackground()
+            if hasAssertion {
+                ending.finish(application)
+            }
+        }
+    }
+
+    private func enterBackground() async {
+        guard isBackgrounded else { return }
+        foregroundRecoveryTask?.cancel()
+        foregroundRecoveryTask = nil
+        sceneIsActive = false
+        updateKeepAwake()
+        setGoMemoryLimit(48)
+        markAllTransfersStale("RooSync is in the background")
+        refreshTask?.cancel()
+        refreshTask = nil
+        guard isBackgrounded, !Task.isCancelled else { return }
+        let path = pathMonitor.currentPath
+        let cellular = path.usesInterfaceType(.cellular)
+        await reportNetworkState(
+            metered: cellular || path.isExpensive || path.isConstrained,
+            usable: false,
+            changed: true
+        )
+        guard isBackgrounded, !Task.isCancelled else { return }
+        if activeBackgroundSyncCount == 0 {
+            await stopCoreIfBackgrounded()
+        }
+    }
+
+    func enterForeground() {
+        let wasBackgrounded = isBackgrounded
+        isBackgrounded = false
+        if wasBackgrounded {
+            LifecycleLog.write("App will enter foreground")
+        }
+        backgroundTransitionTask?.cancel()
+        backgroundTransitionTask = nil
+        LifecycleLog.markSessionActive()
+        if let recovery = foregroundRecoveryTask, !recovery.isCancelled { return }
+        foregroundRecoveryGeneration += 1
+        let recoveryGeneration = foregroundRecoveryGeneration
+        foregroundRecoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.foregroundRecoveryGeneration == recoveryGeneration {
+                    self.foregroundRecoveryTask = nil
+                }
+            }
+            do {
+                self.setGoMemoryLimit(80)
+                try await self.ensureCoreRunning()
+                let path = self.pathMonitor.currentPath
+                let cellular = path.usesInterfaceType(.cellular)
+                await self.reportNetworkState(
+                    metered: cellular || path.isExpensive || path.isConstrained,
+                    usable: path.status == .satisfied,
+                    changed: true
+                )
+                await self.refresh(isPassive: true)
+            } catch {
+                if !(error is CancellationError) {
+                    self.reportRefreshError(error, isPassive: true)
+                }
+            }
+        }
+    }
+
+    func runBackgroundSync(window: Duration) async -> Bool {
+        activeBackgroundSyncCount += 1
+        var completed = false
+        do {
+            defer { activeBackgroundSyncCount -= 1 }
+            if isBackgrounded {
+                setGoMemoryLimit(48)
+            }
+            completed = await syncNow(window: window)
+            if !isBackgrounded {
+                setGoMemoryLimit(80)
+            }
+        }
+        if isBackgrounded && activeBackgroundSyncCount == 0 {
+            await stopCoreIfBackgrounded()
+        }
+        return completed
+    }
+
+    func handleMemoryWarning() {
+        DeviceIdentityView.clearQRCache()
+        cachedConflicts.removeAll()
+        LifecycleLog.write("Memory warning")
+        Task.detached {
+            RoosyncmobileFreeMemory()
+        }
+    }
+
+    private func setGoMemoryLimit(_ megabytes: Int) {
+        RoosyncmobileSetMemoryLimitMB(megabytes)
+    }
 
     func syncNow(window: Duration = .seconds(20)) async -> Bool {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: window)
         do {
             defer { Task.detached { RoosyncmobileFreeMemory() } }
-            try await coreStartupTask.value
+            try await ensureCoreRunning()
             try await waitForCore(until: min(deadline, clock.now.advanced(by: .seconds(5))))
             var syncedFolders = try await loadConfiguredFolders()
             let bookmarksUpdated = await restoreBookmarksIfNeeded(for: syncedFolders)
@@ -583,7 +858,7 @@ final class SyncStore {
         guard !normalizedID.hasPrefix("\u{0}") else {
             throw SyncStoreError.invalidDeviceID
         }
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         guard !isLocalDeviceID(normalizedID) else {
             throw SyncStoreError.localDeviceCannotBeAdded
         }
@@ -613,6 +888,7 @@ final class SyncStore {
     }
 
     func addFolder(id: String, name: String) async throws {
+        try await ensureCoreRunning()
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
         try await addDocumentsFolder(id: id, name: name)
@@ -652,7 +928,7 @@ final class SyncStore {
     func addLocalExternalFolder(url: URL, name: String) async throws -> (id: String, path: String) {
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         let label = try normalizedFolderName(name)
         let folderID = UUID().uuidString.lowercased()
         try await ensureFolderIDAvailable(folderID)
@@ -680,6 +956,7 @@ final class SyncStore {
     }
 
     func relinkFolder(_ folder: SyncthingFolder, to url: URL) async throws {
+        try await ensureCoreRunning()
         guard url.startAccessingSecurityScopedResource() else {
             throw SyncStoreError.folderAccessDenied
         }
@@ -709,6 +986,7 @@ final class SyncStore {
             return
         }
         do {
+            try await ensureCoreRunning()
             let pausing = !folder.paused
             try await api.setPaused(pausing, folderID: folder.id)
             policyPausedFolders.remove(folder.id)
@@ -729,6 +1007,7 @@ final class SyncStore {
 
     func rescan(_ folder: SyncthingFolder) async {
         do {
+            try await ensureCoreRunning()
             try await api.scan(folder.id)
             await refresh()
         } catch {
@@ -803,6 +1082,7 @@ final class SyncStore {
     func updateSharing(_ folder: SyncthingFolder, deviceID: String, shared: Bool, expectedPath: String? = nil, password: String = "") async throws {
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
+        try await ensureCoreRunning()
         guard !isLocalDeviceID(deviceID) else {
             throw SyncStoreError.localDeviceCannotBeShared
         }
@@ -819,7 +1099,7 @@ final class SyncStore {
     func shareConfiguredFolders(_ items: [(folderID: String, path: String, password: String)], deviceID: String) async throws -> [String: String] {
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         let canonical = Self.canonicalDeviceID(deviceID)
         let payload: [[String: String]] = items.map {
             ["folderID": $0.folderID, "expectedPath": $0.path, "password": $0.password]
@@ -849,7 +1129,7 @@ final class SyncStore {
     func shareExternalFolder(url: URL, name: String, deviceID: String, password: String = "") async throws -> (id: String, path: String) {
         await Self.sharedFolderGate.acquire()
         defer { Self.sharedFolderGate.release() }
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         let canonical = Self.canonicalDeviceID(deviceID)
         let configured = try await loadConfiguredFolders()
         if let existing = configured.first(where: { $0.path == url.path }) {
@@ -894,10 +1174,12 @@ final class SyncStore {
     }
 
     func folderDefaultType() async throws -> String {
-        try await api.folderDefaultType()
+        try await ensureCoreRunning()
+        return try await api.folderDefaultType()
     }
 
     func verifySharedFolders(deviceID: String, expected: [String: String], passwordRequiredIDs: Set<String> = []) async throws -> [String] {
+        try await ensureCoreRunning()
         let canonical = Self.canonicalDeviceID(deviceID)
         let folders = try await loadConfiguredFolders()
         var missing: [String] = []
@@ -943,7 +1225,7 @@ final class SyncStore {
             }
         }
         do {
-            try await coreStartupTask.value
+            try await ensureCoreRunning()
             guard !isLocalDeviceID(folder.deviceID) else {
                 throw SyncStoreError.localDeviceCannotBeShared
             }
@@ -981,6 +1263,7 @@ final class SyncStore {
 
     func dismissPendingDevice(_ device: PendingDevice) async {
         do {
+            try await ensureCoreRunning()
             try await api.dismissPendingDevice(device.id)
             await refresh()
         } catch {
@@ -990,6 +1273,7 @@ final class SyncStore {
 
     func dismissPendingFolder(_ folder: PendingFolder) async {
         do {
+            try await ensureCoreRunning()
             try await requirePendingOffer(folder)
             try await api.dismissPendingFolder(folderID: folder.id, deviceID: folder.deviceID)
             await refresh()
@@ -1003,6 +1287,12 @@ final class SyncStore {
         if !paused && isPolicyRestricted { return }
         let targets = folders.filter { paused ? !$0.paused : $0.paused }
         guard !targets.isEmpty else { return }
+        do {
+            try await ensureCoreRunning()
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
         let outcomes = await withTaskGroup(of: (String, Bool, String?).self) { group in
             for folder in targets {
                 group.addTask { [api] in
@@ -1038,10 +1328,12 @@ final class SyncStore {
     }
 
     func ignorePatterns(for folderID: String) async throws -> String {
-        try await api.ignores(folderID)
+        try await ensureCoreRunning()
+        return try await api.ignores(folderID)
     }
 
     func saveIgnorePatterns(_ patterns: String, folderID: String) async throws {
+        try await ensureCoreRunning()
         try await api.setIgnores(patterns, folderID: folderID)
     }
 
@@ -1193,6 +1485,7 @@ final class SyncStore {
     }
 
     func resolve(_ conflict: ConflictFile, choice: ConflictChoice, folderID: String) async throws {
+        try await ensureCoreRunning()
         let snapshotFolders = folders
         let url = conflict.url
         let snapshot = conflict
@@ -1299,7 +1592,7 @@ final class SyncStore {
         defer { networkGate.release() }
         guard changed || signature != lastReportedNetworkSignature else { return }
         do {
-            try await coreStartupTask.value
+            try await ensureCoreRunning()
             try await api.reportNetwork(metered: metered, usable: usable, changed: changed)
             lastReportedNetworkSignature = signature
         } catch {
@@ -1473,7 +1766,7 @@ final class SyncStore {
             )
             display[folderID] = TransferSnapshot(transfer: trimmed, fetchedAt: snapshot.fetchedAt, staleReason: snapshot.staleReason, confirmedAt: snapshot.confirmedAt)
         }
-        TransferSnapshotCache.save(display, profile: Self.resolvedGUIAddress())
+        TransferSnapshotCache.save(display, profile: Self.transferSnapshotProfile())
     }
 
     private func updateSharedSnapshot() {
@@ -1509,6 +1802,19 @@ final class SyncStore {
         shareInboxPendingCount = ShareInbox.pendingCount()
         shareInboxFailedCount = ShareInbox.failedCount()
         updateSharedSnapshot()
+    }
+
+    private func scheduleShareInboxCountUpdate() {
+        Task.detached { [weak self] in
+            let pending = ShareInbox.pendingCount()
+            let failed = ShareInbox.failedCount()
+            await MainActor.run {
+                guard let self else { return }
+                self.shareInboxPendingCount = pending
+                self.shareInboxFailedCount = failed
+                self.updateSharedSnapshot()
+            }
+        }
     }
 
     private func drainShareInbox(for folders: [SyncthingFolder]) async {
@@ -1560,6 +1866,7 @@ final class SyncStore {
 
     func setTransferOrder(_ order: String, folderID: String) async {
         do {
+            try await ensureCoreRunning()
             try await api.setOrder(order, folderID: folderID)
             await refresh()
         } catch {
@@ -1569,6 +1876,7 @@ final class SyncStore {
 
     func setDataSaver(_ enabled: Bool, folderID: String) async {
         do {
+            try await ensureCoreRunning()
             try await api.setDataSaver(enabled, folderID: folderID)
             await refresh()
         } catch {
@@ -1578,6 +1886,7 @@ final class SyncStore {
 
     func prioritize(_ file: TransferFile, folderID: String) async {
         do {
+            try await ensureCoreRunning()
             if transferSnapshots[folderID]?.isStale == true {
                 throw SyncStoreError.staleTransferState
             }
@@ -1664,7 +1973,16 @@ final class SyncStore {
     }
 
     func logs() async throws -> String {
-        try await api.logs()
+        let lifecycle = LifecycleLog.contents()
+        do {
+            let coreLog = try await api.logs()
+            if lifecycle.isEmpty { return coreLog }
+            if coreLog.isEmpty { return lifecycle }
+            return lifecycle + "\n\n" + coreLog
+        } catch {
+            guard !lifecycle.isEmpty else { throw error }
+            return lifecycle
+        }
     }
 
     func savePreferences(_ value: NetworkPreferences) async {
@@ -1672,6 +1990,7 @@ final class SyncStore {
         let previousPreferences = preferences
         do {
             defer { networkGate.release() }
+            try await ensureCoreRunning()
             let patch = SyncthingOptionsPatch(
                 localAnnounceEnabled: value.discoveryEnabled,
                 globalAnnounceEnabled: value.discoveryEnabled && !value.lanOnly,
@@ -1716,30 +2035,18 @@ final class SyncStore {
         sceneIsActive = active
         updateKeepAwake()
         if active {
-            if !wasActive {
-                start()
-                Task { [weak self] in
-                    guard let self else { return }
-                    let path = self.pathMonitor.currentPath
-                    let cellular = path.usesInterfaceType(.cellular)
-                    await self.reportNetworkState(
-                        metered: cellular || path.isExpensive || path.isConstrained,
-                        usable: path.status == .satisfied,
-                        changed: true
-                    )
-                    await self.refresh(isPassive: true)
-                }
+            if isBackgrounded {
+                enterForeground()
+            }
+            guard !wasActive else { return }
+            start()
+            Task { [weak self] in
+                await self?.refresh(isPassive: true)
             }
         } else {
-            markAllTransfersStale("RooSync is in the background")
             refreshTask?.cancel()
             refreshTask = nil
-            Task {
-                await reportNetworkState(metered: true, usable: false, changed: true)
-            }
-            Task.detached {
-                RoosyncmobileFreeMemory()
-            }
+            enterBackgroundWithAssertion()
         }
     }
 
@@ -1804,7 +2111,7 @@ final class SyncStore {
     }
 
     func renameDevice(_ id: String, name: String) async throws {
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         try await api.renameDevice(id, name: name)
         await refresh()
     }
@@ -2086,7 +2393,7 @@ final class SyncStore {
     }
 
     private func ensureFolderIDAvailable(_ folderID: String) async throws {
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         let existingFolders = try await loadConfiguredFolders()
         guard !existingFolders.contains(where: { folderIDsMatchExactly($0.id, folderID) }) else {
             throw SyncStoreError.folderAlreadyExists
@@ -2156,7 +2463,7 @@ final class SyncStore {
     }
 
     func existingDeviceConfigurations() async throws -> [DeviceConfigurationRecord] {
-        try await coreStartupTask.value
+        try await ensureCoreRunning()
         return try await api.deviceConfigurations()
     }
 
@@ -2387,7 +2694,13 @@ private enum TransferSnapshotCache {
 }
 
 private enum GoCoreBridge {
-    static func start(apiAddress: String, configDirectory: URL, dataDirectory: URL, defaultFolder: URL, apiKey: String) throws {
+    static func start(
+        apiAddress: String,
+        configDirectory: URL,
+        dataDirectory: URL,
+        defaultFolder: URL,
+        apiKey: String
+    ) throws -> String {
         var error: NSError?
         let started = RoosyncmobileStartCore(
             configDirectory.path,
@@ -2400,9 +2713,9 @@ private enum GoCoreBridge {
         guard started else {
             throw error ?? SyncStoreError.coreStartFailed
         }
+        return RoosyncmobileActiveAPIAddress()
     }
 
-#if DEBUG
     static func stop() throws {
         var error: NSError?
         let stopped = RoosyncmobileStopCore(&error)
@@ -2410,7 +2723,6 @@ private enum GoCoreBridge {
             throw error ?? SyncStoreError.coreStartFailed
         }
     }
-#endif
 }
 
 private enum APIKeyStore {
@@ -2448,6 +2760,8 @@ private enum APIKeyStore {
 
 private enum SyncStoreError: LocalizedError {
     case coreStartFailed
+    case coreStoppedForE2E
+    case coreUnavailableInBackground
     case localDeviceCannotBeShared
     case localDeviceCannotBeAdded
     case canonicalFolderIDCollision
@@ -2466,6 +2780,8 @@ private enum SyncStoreError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .coreStartFailed: "The Syncthing core could not be started."
+        case .coreStoppedForE2E: "The embedded core is stopped."
+        case .coreUnavailableInBackground: "The embedded core is unavailable in the background."
         case .localDeviceCannotBeShared: "The local RooSync device cannot be selected as a remote peer."
         case .localDeviceCannotBeAdded: "This is this device’s own ID; it cannot be added as a peer."
         case .canonicalFolderIDCollision: "A folder ID differs only by Unicode normalization; RooSync stopped to avoid sharing the wrong folder."

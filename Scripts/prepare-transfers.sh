@@ -37,6 +37,6 @@ git -C "$SOURCE_CACHE" archive "$SYNCTHING_COMMIT" | tar -x -C "$DESTINATION"
 cp -a "$ROOT/Core/Transfers/lib/." "$DESTINATION/lib/"
 if [[ "$PROFILE" == "mobile" ]]; then
 	mkdir -p "$DESTINATION/lib/roosyncmobile" "$DESTINATION/lib/roospairing"
-	cp "$ROOT/Core/Go/bridge.go" "$ROOT/Core/Go/pairing.go" "$DESTINATION/lib/roosyncmobile/"
+	cp "$ROOT/Core/Go/"*.go "$DESTINATION/lib/roosyncmobile/"
 	cp "$ROOT/Core/Pairing/invite.go" "$DESTINATION/lib/roospairing/"
 fi
