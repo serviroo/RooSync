@@ -112,6 +112,7 @@ private final class BackgroundTaskCompletion: @unchecked Sendable {
     private let lock = NSLock()
     private let task: BGTask
     private var finished = false
+    private var expired = false
     private var work: Task<Void, Never>?
 
     init(task: BGTask) {
@@ -124,24 +125,30 @@ private final class BackgroundTaskCompletion: @unchecked Sendable {
         lock.unlock()
     }
 
-    func cancelWork() {
+    func markExpired() {
         lock.lock()
+        expired = true
         let current = work
         lock.unlock()
         current?.cancel()
     }
 
-    func finishAfterWork(success: Bool) {
+    func finishAfterExpiration() {
         lock.lock()
         let current = work
         lock.unlock()
         guard let current else {
-            finish(success: success)
+            finish(success: false)
             return
+        }
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(3))
+            self.finish(success: false)
         }
         Task {
             await current.value
-            finish(success: success)
+            timeout.cancel()
+            self.finish(success: false)
         }
     }
 
@@ -152,8 +159,10 @@ private final class BackgroundTaskCompletion: @unchecked Sendable {
             return
         }
         finished = true
+        work = nil
+        let completedSuccessfully = expired ? false : success
         lock.unlock()
-        task.setTaskCompleted(success: success)
+        task.setTaskCompleted(success: completedSuccessfully)
     }
 }
 
@@ -220,8 +229,10 @@ final class RooSyncAppDelegate: NSObject, UIApplicationDelegate {
         completion.setWork(work)
         task.expirationHandler = {
             LifecycleLog.write("Background task expired")
-            completion.cancelWork()
-            completion.finishAfterWork(success: false)
+            completion.markExpired()
+            scheduleRefresh()
+            scheduleProcessing()
+            completion.finishAfterExpiration()
         }
     }
 

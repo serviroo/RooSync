@@ -64,33 +64,6 @@ private func prepareSharedFile(at sourceURL: URL, suggestedName: String?) -> Pre
     }
 }
 
-private func prepareSharedData(_ data: Data, suggestedName: String?) -> PreparedShare {
-    let directoryName = "roosync-share-\(UUID().uuidString.lowercased())"
-    let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent(directoryName, isDirectory: true)
-    do {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let name = suggestedName ?? "Shared file"
-        guard ShareInbox.validFileName(name) else { throw ShareInboxError.invalidFileName }
-        let temporary = directory.appendingPathComponent(name)
-        try data.write(to: temporary)
-        return PreparedShare(fileURL: temporary, directory: directory, errorMessage: nil)
-    } catch {
-        try? FileManager.default.removeItem(at: directory)
-        return PreparedShare(fileURL: nil, directory: nil, errorMessage: error.localizedDescription)
-    }
-}
-
-private func prepareSharedItem(_ value: Any?, suggestedName: String?) -> PreparedShare {
-    if let url = value as? URL {
-        return prepareSharedFile(at: url, suggestedName: suggestedName)
-    }
-    if let data = value as? Data {
-        return prepareSharedData(data, suggestedName: suggestedName)
-    }
-    return PreparedShare(fileURL: nil, directory: nil, errorMessage: "Files did not provide a file RooSync can copy.")
-}
-
 @MainActor
 @Observable
 final class ShareExtensionModel {
@@ -102,6 +75,7 @@ final class ShareExtensionModel {
     var working = false
     private var temporaryDirectory: URL?
     private var activeProvider: NSItemProvider?
+    private var cancelled = false
 
     func load(from context: NSExtensionContext?) {
         folders = (SharedSnapshotStore.loadWidgetSnapshot()?.folders ?? []).filter { !$0.paused && $0.type != "receiveonly" && $0.type != "receiveencrypted" }
@@ -116,46 +90,69 @@ final class ShareExtensionModel {
         let abstractTypes: Set<String> = [UTType.fileURL.identifier, UTType.data.identifier, UTType.item.identifier, UTType.content.identifier]
         let concreteType = provider.registeredTypeIdentifiers.first { !abstractTypes.contains($0) }
         let fileType = concreteType ?? UTType.data.identifier
-        let fallbackType = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-            ? UTType.fileURL.identifier
-            : concreteType ?? UTType.data.identifier
+        let canLoadFileURL = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
         activeProvider = provider
         let suggestedName = provider.suggestedName
         provider.loadFileRepresentation(forTypeIdentifier: fileType) { [weak self] url, error in
             if let url, error == nil {
                 let prepared = prepareSharedFile(at: url, suggestedName: suggestedName)
                 Task { @MainActor [weak self] in
-                    self?.apply(prepared)
+                    guard let self else {
+                        prepared.discard()
+                        return
+                    }
+                    self.apply(prepared)
                 }
                 return
             }
             Task { @MainActor [weak self] in
-                self?.loadItemFallback(type: fallbackType)
+                guard let self else { return }
+                if canLoadFileURL {
+                    self.loadItemFallback()
+                } else {
+                    self.errorMessage = "Files did not provide a file RooSync can copy."
+                }
             }
         }
     }
 
-    private func loadItemFallback(type: String) {
-        guard let provider = activeProvider else {
+    private func loadItemFallback() {
+        guard !cancelled else { return }
+        guard let provider = activeProvider,
+              provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else {
             errorMessage = "Files did not provide a file RooSync can copy."
             return
         }
         let suggestedName = provider.suggestedName
-        provider.loadItem(forTypeIdentifier: type, options: nil) { [weak self] value, error in
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { [weak self] value, error in
             let prepared: PreparedShare
             if let error {
                 prepared = PreparedShare(fileURL: nil, directory: nil, errorMessage: error.localizedDescription)
+            } else if let url = value as? URL {
+                prepared = prepareSharedFile(at: url, suggestedName: suggestedName)
             } else {
-                prepared = prepareSharedItem(value, suggestedName: suggestedName)
+                prepared = PreparedShare(
+                    fileURL: nil,
+                    directory: nil,
+                    errorMessage: "Files did not provide a file RooSync can copy."
+                )
             }
             Task { @MainActor [weak self] in
-                self?.apply(prepared)
+                guard let self else {
+                    prepared.discard()
+                    return
+                }
+                self.apply(prepared)
             }
         }
     }
 
     private func apply(_ prepared: PreparedShare) {
         activeProvider = nil
+        if cancelled {
+            prepared.discard()
+            return
+        }
         if let errorMessage = prepared.errorMessage {
             self.errorMessage = errorMessage
             return
@@ -171,6 +168,7 @@ final class ShareExtensionModel {
     }
 
     func finish() {
+        cancelled = true
         guard !working else { return }
         activeProvider = nil
         if let temporaryDirectory {

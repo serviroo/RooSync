@@ -236,6 +236,7 @@ final class SyncStore {
                 let signature = "\(usable)-\(metered)-\(path.isExpensive)-\(path.isConstrained)-\(cellular)"
                 let changed = signature != self.lastNetworkSignature
                 self.lastNetworkSignature = signature
+                if self.isBackgrounded && self.activeBackgroundSyncCount == 0 { return }
                 await self.applyPowerPolicy(isPassive: true)
                 await self.reportNetworkState(metered: metered, usable: usable, changed: changed)
             }
@@ -249,12 +250,19 @@ final class SyncStore {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isOnBattery = UIDevice.current.batteryState == .unplugged
-                await self.applyPowerPolicy(isPassive: true)
+                if !(self.isBackgrounded && self.activeBackgroundSyncCount == 0) {
+                    await self.applyPowerPolicy(isPassive: true)
+                }
                 self.updateKeepAwake()
             }
         }
         updateKeepAwake()
-        transferSnapshots = TransferSnapshotCache.load(profile: Self.transferSnapshotProfile()).mapValues { old in
+        let snapshotProfile = Self.transferSnapshotProfile()
+        var cachedSnapshots = TransferSnapshotCache.load(profile: snapshotProfile)
+        if cachedSnapshots.isEmpty && snapshotProfile == "default" {
+            cachedSnapshots = TransferSnapshotCache.load(profile: "127.0.0.1:8384")
+        }
+        transferSnapshots = cachedSnapshots.mapValues { old in
             TransferSnapshot(transfer: old.transfer, fetchedAt: old.fetchedAt, staleReason: "RooSync restarted; refreshing", confirmedAt: old.confirmedAt)
         }
         scheduleShareInboxCountUpdate()
@@ -562,6 +570,7 @@ final class SyncStore {
                     self.coreLifecycleState = .running
                 }
                 self.lastEventID = 0
+                self.lastReportedNetworkSignature = ""
                 LifecycleLog.markSessionActive()
                 LifecycleLog.write("Core started")
             } catch {
@@ -586,7 +595,6 @@ final class SyncStore {
             case .stopping(let stopTask):
                 await stopTask.value
             case .stopped:
-                if markCleanShutdown { LifecycleLog.markCleanShutdown() }
                 return
             case .running:
                 if requireBackgroundedIdle && (!isBackgrounded || activeBackgroundSyncCount != 0) {
@@ -594,19 +602,22 @@ final class SyncStore {
                 }
                 LifecycleLog.write("Core stop requested")
                 let stopTask = Task {
-                    await Task.detached(priority: .userInitiated) {
+                    let stopSucceeded = await Task.detached(priority: .userInitiated) { () -> Bool in
+                        var succeeded = false
                         do {
                             try GoCoreBridge.stop()
                             LifecycleLog.write("Core stopped")
+                            succeeded = true
                         } catch {
                             LifecycleLog.write("Core stop failed")
                         }
                         RoosyncmobileFreeMemory()
+                        return succeeded
                     }.value
                     if case .stopping = self.coreLifecycleState {
                         self.coreLifecycleState = .stopped
                     }
-                    if markCleanShutdown { LifecycleLog.markCleanShutdown() }
+                    if stopSucceeded && markCleanShutdown { LifecycleLog.markCleanShutdown() }
                 }
                 coreLifecycleState = .stopping(stopTask)
                 await stopTask.value
@@ -738,7 +749,10 @@ final class SyncStore {
             }
         }
         if isBackgrounded && activeBackgroundSyncCount == 0 {
-            await stopCoreIfBackgrounded()
+            let stopTask = Task { @MainActor in
+                await self.stopCoreIfBackgrounded()
+            }
+            await stopTask.value
         }
         return completed
     }
@@ -763,6 +777,13 @@ final class SyncStore {
             defer { Task.detached { RoosyncmobileFreeMemory() } }
             try await ensureCoreRunning()
             try await waitForCore(until: min(deadline, clock.now.advanced(by: .seconds(5))))
+            let path = pathMonitor.currentPath
+            let cellular = path.usesInterfaceType(.cellular)
+            await reportNetworkState(
+                metered: cellular || path.isExpensive || path.isConstrained,
+                usable: path.status == .satisfied,
+                changed: false
+            )
             var syncedFolders = try await loadConfiguredFolders()
             let bookmarksUpdated = await restoreBookmarksIfNeeded(for: syncedFolders)
             let pathsReconciled = try await reconcileAppDocumentsFolderPaths(for: syncedFolders)
@@ -1973,7 +1994,7 @@ final class SyncStore {
     }
 
     func logs() async throws -> String {
-        let lifecycle = LifecycleLog.contents()
+        let lifecycle = await Task.detached { LifecycleLog.contents() }.value
         do {
             let coreLog = try await api.logs()
             if lifecycle.isEmpty { return coreLog }

@@ -5,7 +5,7 @@ struct SyncNowIntent: AppIntent {
     static let description = IntentDescription("Rescan RooSync folders and sync available changes.")
 
     func perform() async -> some IntentResult & ProvidesDialog {
-        let completed = await SyncStore.shared.syncNow()
+        let completed = await SyncStore.shared.runBackgroundSync(window: .seconds(20))
         let message = completed
             ? "RooSync finished its sync window."
             : "RooSync started a sync window; some folders may still be syncing or paused."
