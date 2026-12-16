@@ -622,7 +622,7 @@ private struct FolderRow: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("folder-detail-\(folder.id)")
             }
-            if let status, !folder.paused, status.needBytes > 0 {
+            if let status, !folder.paused, status.isTransferring, status.needBytes > 0 {
                 ProgressView(value: status.fractionComplete)
                     .accessibilityLabel("Sync progress")
                 Text("\(status.percentComplete)%")
@@ -1134,11 +1134,11 @@ private struct FolderDetailView: View {
                     Section("Status") {
                         LabeledContent("State", value: folder.paused ? "Paused" : store.statuses[folder.id]?.summary ?? "Starting")
                         if let status = store.statuses[folder.id], !folder.paused {
-                            if status.needBytes > 0 {
+                            if status.isTransferring && status.needBytes > 0 {
                                 ProgressView(value: status.fractionComplete)
                                 LabeledContent("Progress", value: "\(status.percentComplete)%")
                                 LabeledContent("Remaining", value: ByteCountFormatter.string(fromByteCount: status.needBytes, countStyle: .file))
-                            } else if status.isScanning || status.isCleaning || status.isTransferring {
+                            } else if status.isSyncing {
                                 HStack(spacing: 8) {
                                     ProgressView()
                                     Text(status.isScanning ? "Checking for changes…" : status.isCleaning ? "Cleaning folder…" : "Syncing changes…")

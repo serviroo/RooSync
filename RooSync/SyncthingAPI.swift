@@ -107,7 +107,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
     }
 
     var isTransferring: Bool {
-        ["syncing", "sync-preparing", "sync-waiting"].contains(state) || needBytes > 0
+        ["syncing", "sync-preparing", "sync-waiting"].contains(state)
     }
 
     var summary: String {
@@ -116,7 +116,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
         if state == "paused" { return "Paused" }
         if isScanning { return "Scanning" }
         if isCleaning { return "Cleaning" }
-        if isTransferring { return "Syncing" }
+        if isTransferring || needBytes > 0 { return "Syncing" }
         return state == "idle" ? "Idle" : state.capitalized
     }
 
