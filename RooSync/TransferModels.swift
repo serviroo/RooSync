@@ -91,7 +91,12 @@ enum JSONEventValue: Codable, Equatable, Sendable {
     }
 
     var intValue: Int? {
-        if case .number(let value) = self { return Int(value) }
+        if case .number(let value) = self,
+           value.isFinite,
+           value >= Double(Int.min),
+           value < Double(Int.max) {
+            return Int(value)
+        }
         return nil
     }
 }

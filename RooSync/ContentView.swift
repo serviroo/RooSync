@@ -15,7 +15,9 @@ enum HumanStatus {
     }()
 
     static func formatRate(_ bytesPerSecond: Double) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .file) + "/s"
+        guard bytesPerSecond.isFinite else { return "0 B/s" }
+        let bounded = max(0, min(bytesPerSecond, Double(Int64.max / 2)))
+        return ByteCountFormatter.string(fromByteCount: Int64(bounded), countStyle: .file) + "/s"
     }
 
     static func folderDetail(folder: SyncthingFolder, status: FolderStatus?, devices: [SyncthingDevice], connected: Set<String>, pauseReason: String?, confirmedAt: Date? = nil, now: Date = Date()) -> String? {
@@ -104,9 +106,17 @@ struct ContentView: View {
         .sheet(item: $incomingInvite) { invite in
             PairingConnectView(invite: invite)
         }
-        .onAppear { store.updateSceneActivity(scenePhase == .active) }
+        .onAppear {
+            if scenePhase == .active {
+                store.updateSceneActivity(true)
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
-            store.updateSceneActivity(phase == .active)
+            if phase == .active {
+                store.updateSceneActivity(true)
+            } else if phase == .background {
+                store.updateSceneActivity(false)
+            }
         }
         .alert("RooSync", isPresented: Binding(
             get: { store.errorMessage != nil },
@@ -555,6 +565,15 @@ struct DeviceIdentityView: View {
     @MainActor
     private static var qrCache: [String: UIImage] = [:]
 
+    @MainActor
+    private static var qrCacheKeys: [String] = []
+
+    @MainActor
+    static func clearQRCache() {
+        qrCache.removeAll()
+        qrCacheKeys.removeAll()
+    }
+
     private func makeQRCode(_ value: String) -> UIImage? {
         guard !value.isEmpty else { return nil }
         if let cached = Self.qrCache[value] { return cached }
@@ -566,6 +585,11 @@ struct DeviceIdentityView: View {
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
         guard let cgImage = Self.ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         let image = UIImage(cgImage: cgImage)
+        if Self.qrCache.count >= 8, let oldest = Self.qrCacheKeys.first {
+            Self.qrCacheKeys.removeFirst()
+            Self.qrCache.removeValue(forKey: oldest)
+        }
+        Self.qrCacheKeys.append(value)
         Self.qrCache[value] = image
         return image
     }

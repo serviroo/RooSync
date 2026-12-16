@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct SyncthingDevice: Decodable, Identifiable, Equatable, Sendable {
     let deviceID: String
@@ -255,28 +256,21 @@ func nonBlank(_ name: String, or fallback: String) -> String {
 }
 
 final class SyncthingAPI: Sendable {
+    private struct Endpoint: Sendable {
+        var host: String
+        var port: Int
+    }
+
     private let apiKey: String
     private let session: URLSession
     private let eventSession: URLSession
-    private let host: String
-    private let port: Int
+    private let endpoint: OSAllocatedUnfairLock<Endpoint>
 
     private static let pathComponentCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
 
     init(apiKey: String, apiAddress: String = "127.0.0.1:8384") {
         self.apiKey = apiKey
-        var parsedHost = apiAddress
-        if let closing = parsedHost.firstIndex(of: "]"), parsedHost.hasPrefix("[") {
-            parsedHost = String(parsedHost[parsedHost.index(after: parsedHost.startIndex)..<closing])
-        } else if let colon = parsedHost.lastIndex(of: ":") {
-            parsedHost = String(parsedHost[..<colon])
-        }
-        var parsedPort = 8384
-        if let colon = apiAddress.lastIndex(of: ":"), let parsed = Int(apiAddress[apiAddress.index(after: colon)...]) {
-            parsedPort = parsed
-        }
-        host = parsedHost
-        port = parsedPort
+        endpoint = OSAllocatedUnfairLock(initialState: Self.parseAddress(apiAddress))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 15
@@ -285,6 +279,29 @@ final class SyncthingAPI: Sendable {
         eventConfiguration.timeoutIntervalForRequest = 35
         eventConfiguration.timeoutIntervalForResource = 40
         eventSession = URLSession(configuration: eventConfiguration)
+    }
+
+    func updateAddress(_ address: String) {
+        let parsed = Self.parseAddress(address)
+        endpoint.withLock { $0 = parsed }
+    }
+
+    private static func parseAddress(_ apiAddress: String) -> Endpoint {
+        var parsedHost = apiAddress
+        var parsedPort = 8384
+        if apiAddress.hasPrefix("["), let closing = apiAddress.firstIndex(of: "]") {
+            parsedHost = String(apiAddress[apiAddress.index(after: apiAddress.startIndex)..<closing])
+            let remainder = apiAddress[apiAddress.index(after: closing)...]
+            if remainder.hasPrefix(":"), let parsed = Int(remainder.dropFirst()) {
+                parsedPort = parsed
+            }
+        } else if let colon = apiAddress.lastIndex(of: ":") {
+            parsedHost = String(apiAddress[..<colon])
+            if let parsed = Int(apiAddress[apiAddress.index(after: colon)...]) {
+                parsedPort = parsed
+            }
+        }
+        return Endpoint(host: parsedHost, port: parsedPort)
     }
 
     func status() async throws -> String {
@@ -720,10 +737,11 @@ final class SyncthingAPI: Sendable {
     }
 
     private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil, longPoll: Bool = false) async throws -> Data {
+        let currentEndpoint = endpoint.withLock { $0 }
         var components = URLComponents()
         components.scheme = "http"
-        components.host = host
-        components.port = port
+        components.host = currentEndpoint.host
+        components.port = currentEndpoint.port
         components.percentEncodedPath = path
         components.queryItems = query.isEmpty ? nil : query
         components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
