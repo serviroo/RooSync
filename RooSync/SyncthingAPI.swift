@@ -57,6 +57,7 @@ struct FolderShare: Decodable, Identifiable, Equatable, Sendable {
 
 struct FolderStatus: Decodable, Equatable, Sendable {
     let state: String
+    let error: String
     let globalBytes: Int64
     let inSyncBytes: Int64
     let needBytes: Int64
@@ -71,6 +72,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         state = try values.decode(String.self, forKey: .state)
+        error = try values.decodeIfPresent(String.self, forKey: .error) ?? ""
         globalBytes = try values.decodeIfPresent(Int64.self, forKey: .globalBytes) ?? 0
         inSyncBytes = try values.decodeIfPresent(Int64.self, forKey: .inSyncBytes) ?? 0
         needBytes = try values.decodeIfPresent(Int64.self, forKey: .needBytes) ?? 0
@@ -88,7 +90,7 @@ struct FolderStatus: Decodable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case state, globalBytes, inSyncBytes, needBytes, pullErrors, needFiles, needDirectories, needSymlinks, needDeletes, stateChanged, sequence
+        case state, error, globalBytes, inSyncBytes, needBytes, pullErrors, needFiles, needDirectories, needSymlinks, needDeletes, stateChanged, sequence
     }
 
     var fractionComplete: Double {
@@ -96,16 +98,30 @@ struct FolderStatus: Decodable, Equatable, Sendable {
         return min(1, max(0, Double(inSyncBytes) / Double(globalBytes)))
     }
 
+    var isScanning: Bool {
+        state == "scanning" || state == "scan-waiting"
+    }
+
+    var isCleaning: Bool {
+        state == "cleaning" || state == "clean-waiting"
+    }
+
+    var isTransferring: Bool {
+        ["syncing", "sync-preparing", "sync-waiting"].contains(state)
+    }
+
     var summary: String {
-        if pullErrors > 0 || state == "error" { return "Error" }
+        if pullErrors > 0 || state == "error" || !error.isEmpty { return "Error" }
         if state == "stopped" || state == "unavailable" { return "Stopped" }
         if state == "paused" { return "Paused" }
-        if needBytes > 0 || isSyncing { return "Syncing" }
+        if isScanning { return "Scanning" }
+        if isCleaning { return "Cleaning" }
+        if isTransferring || needBytes > 0 { return "Syncing" }
         return state == "idle" ? "Idle" : state.capitalized
     }
 
     var isSyncing: Bool {
-        ["syncing", "scanning", "sync-waiting", "cleaning"].contains(state)
+        isTransferring || isScanning || isCleaning
     }
 
     var percentComplete: Int {
@@ -272,8 +288,8 @@ final class SyncthingAPI: Sendable {
         self.apiKey = apiKey
         endpoint = OSAllocatedUnfairLock(initialState: Self.parseAddress(apiAddress))
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 10
-        configuration.timeoutIntervalForResource = 15
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 45
         session = URLSession(configuration: configuration)
         let eventConfiguration = URLSessionConfiguration.ephemeral
         eventConfiguration.timeoutIntervalForRequest = 35
@@ -320,7 +336,7 @@ final class SyncthingAPI: Sendable {
     }
 
     func ping() async throws {
-        _ = try await request("/rest/system/ping")
+        _ = try await request("/rest/system/ping", timeout: 3)
     }
 
     func pinDevice(_ deviceID: String, address: String, networks: [String]) async throws {
@@ -513,11 +529,11 @@ final class SyncthingAPI: Sendable {
     }
 
     func scan(_ folderID: String) async throws {
-        try await send("/rest/db/scan", query: [URLQueryItem(name: "folder", value: folderID)], method: "POST")
+        try await send("/rest/roosync/v1/scan", query: [URLQueryItem(name: "folder", value: folderID)], method: "POST")
     }
 
     func scanAll() async throws {
-        try await send("/rest/db/scan", method: "POST")
+        try await send("/rest/roosync/v1/scan", method: "POST")
     }
 
     func ignores(_ folderID: String) async throws -> String {
@@ -736,7 +752,7 @@ final class SyncthingAPI: Sendable {
         _ = try await request(path, query: query, method: method, body: body)
     }
 
-    private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil, longPoll: Bool = false) async throws -> Data {
+    private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET", body: Data? = nil, longPoll: Bool = false, timeout: TimeInterval? = nil) async throws -> Data {
         let currentEndpoint = endpoint.withLock { $0 }
         var components = URLComponents()
         components.scheme = "http"
@@ -748,6 +764,7 @@ final class SyncthingAPI: Sendable {
         guard let url = components.url else { throw APIError.invalidURL }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         request.httpBody = body

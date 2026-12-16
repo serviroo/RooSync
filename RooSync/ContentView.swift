@@ -22,7 +22,7 @@ enum HumanStatus {
 
     static func folderDetail(folder: SyncthingFolder, status: FolderStatus?, devices: [SyncthingDevice], connected: Set<String>, pauseReason: String?, confirmedAt: Date? = nil, now: Date = Date()) -> String? {
         if let status, status.isSyncing {
-            if status.state == "scanning" { return "Checking for changes" }
+            if status.isScanning { return "Checking for changes" }
             if status.needFiles > 0 {
                 return status.needFiles == 1 ? "1 file left" : "\(status.needFiles) files left"
             }
@@ -622,7 +622,7 @@ private struct FolderRow: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("folder-detail-\(folder.id)")
             }
-            if let status, !folder.paused, status.isSyncing {
+            if let status, !folder.paused, status.isTransferring, status.needBytes > 0 {
                 ProgressView(value: status.fractionComplete)
                     .accessibilityLabel("Sync progress")
                 Text("\(status.percentComplete)%")
@@ -1133,10 +1133,23 @@ private struct FolderDetailView: View {
                 List {
                     Section("Status") {
                         LabeledContent("State", value: folder.paused ? "Paused" : store.statuses[folder.id]?.summary ?? "Starting")
-                        if let status = store.statuses[folder.id], !folder.paused, status.isSyncing {
-                            ProgressView(value: status.fractionComplete)
-                            LabeledContent("Progress", value: "\(status.percentComplete)%")
-                            LabeledContent("Remaining", value: ByteCountFormatter.string(fromByteCount: status.needBytes, countStyle: .file))
+                        if let status = store.statuses[folder.id], !folder.paused {
+                            if status.isTransferring && status.needBytes > 0 {
+                                ProgressView(value: status.fractionComplete)
+                                LabeledContent("Progress", value: "\(status.percentComplete)%")
+                                LabeledContent("Remaining", value: ByteCountFormatter.string(fromByteCount: status.needBytes, countStyle: .file))
+                            } else if status.isSyncing {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text(status.isScanning ? "Checking for changes…" : status.isCleaning ? "Cleaning folder…" : "Syncing changes…")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if !status.error.isEmpty {
+                                Text(status.error)
+                                    .font(.footnote)
+                                    .foregroundStyle(.red)
+                            }
                         }
                         if let status = store.statuses[folder.id], status.pullErrors > 0 {
                             LabeledContent("Errors", value: "\(status.pullErrors)")

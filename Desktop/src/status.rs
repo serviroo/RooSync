@@ -63,8 +63,20 @@ impl FolderStatus {
         (f64::from(self.fraction_complete()) * 100.0).round() as i64
     }
 
+    pub fn scanning(&self) -> bool {
+        matches!(self.state.as_str(), "scanning" | "scan-waiting")
+    }
+
+    pub fn cleaning(&self) -> bool {
+        matches!(self.state.as_str(), "cleaning" | "clean-waiting")
+    }
+
+    pub fn transferring(&self) -> bool {
+        matches!(self.state.as_str(), "syncing" | "sync-preparing" | "sync-waiting")
+    }
+
     pub fn syncing(&self) -> bool {
-        matches!(self.state.as_str(), "syncing" | "scanning" | "sync-waiting" | "cleaning")
+        self.transferring() || self.scanning() || self.cleaning()
     }
 
     pub fn summary(&self) -> String {
@@ -77,7 +89,13 @@ impl FolderStatus {
         if self.state == "paused" {
             return "Paused".into();
         }
-        if self.need_bytes > 0 || self.syncing() {
+        if self.scanning() {
+            return "Scanning".into();
+        }
+        if self.cleaning() {
+            return "Cleaning".into();
+        }
+        if self.transferring() || self.need_bytes > 0 {
             return "Syncing".into();
         }
         if self.state == "idle" {
@@ -485,7 +503,7 @@ pub fn folder_detail(
     my_id: &str,
 ) -> String {
     if status.syncing() {
-        if status.state == "scanning" {
+        if status.scanning() {
             return "Checking for changes".into();
         }
         if status.need_files > 0 {
@@ -572,4 +590,66 @@ pub fn now_seconds() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{folder_detail, FolderStatus};
+    use std::collections::HashMap;
+
+    #[test]
+    fn summary_distinguishes_scanning_and_cleaning_from_syncing() {
+        let mut status = FolderStatus { state: "scanning".into(), ..Default::default() };
+        assert_eq!(status.summary(), "Scanning");
+        assert!(status.scanning());
+        assert!(!status.transferring());
+        status.state = "cleaning".into();
+        assert_eq!(status.summary(), "Cleaning");
+        status.state = "syncing".into();
+        assert_eq!(status.summary(), "Syncing");
+        assert!(status.transferring());
+        status.state = "idle".into();
+        assert_eq!(status.summary(), "Idle");
+    }
+
+    #[test]
+    fn idle_and_error_explanations_survive_pending_bytes() {
+        let peer_id = "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYC-YLTMRWY";
+        let my_id = "JBSWY3D-PEHPK3P-XPJBSWY-3DPEHPK-3PXPJBS-WY3DPEH-PK3PXPJ-BSWY3DU";
+        let folder = crate::pair::FolderEntry {
+            id: "f1".into(),
+            label: "Docs".into(),
+            path: "/tmp/docs".into(),
+            resolved_path: "/tmp/docs".into(),
+            folder_type: "sendreceive".into(),
+            devices: vec![my_id.into(), peer_id.into()],
+        };
+        let devices = vec![crate::pair::DeviceConfig {
+            device_id: peer_id.into(),
+            name: "Mac".into(),
+            addresses: vec![],
+            allowed_networks: vec![],
+            untrusted: false,
+            raw: serde_json::Value::Null,
+        }];
+        let connected = HashMap::from([(peer_id.to_string(), false)]);
+
+        let offline = FolderStatus { state: "idle".into(), need_files: 1, need_bytes: 1024, ..Default::default() };
+        assert!(!offline.syncing());
+        assert_eq!(
+            folder_detail(false, &folder, &offline, &devices, &connected, "", 0, my_id),
+            "Waiting for Mac to come online"
+        );
+
+        let errored = FolderStatus { state: "idle".into(), need_files: 1, need_bytes: 1024, pull_errors: 1, ..Default::default() };
+        assert_eq!(
+            folder_detail(false, &folder, &errored, &devices, &connected, "", 0, my_id),
+            "Couldn't sync 1 file"
+        );
+
+        assert_eq!(
+            folder_detail(true, &folder, &offline, &devices, &connected, "Waiting for Wi-Fi", 0, my_id),
+            "Waiting for Wi-Fi"
+        );
+    }
 }

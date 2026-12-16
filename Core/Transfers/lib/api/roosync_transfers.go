@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -53,9 +54,15 @@ type rooRetryService interface {
 	RooRetryOffline(usable bool)
 }
 
+type rooScanModel interface {
+	RooScheduleScan(folder string) error
+	RooScheduleScanAll()
+}
+
 func (s *service) registerRooSyncTransfers(restMux *httprouter.Router) {
 	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/transfers", s.getRooSyncTransfers)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/network", s.postRooSyncNetwork)
+	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/scan", s.postRooSyncScan)
 	restMux.HandlerFunc(http.MethodPatch, "/rest/roosync/v1/folder", s.patchRooSyncFolder)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/accept-new", s.postRooNewOffer)
 }
@@ -304,6 +311,30 @@ func (s *service) postRooSyncNetwork(w http.ResponseWriter, r *http.Request) {
 		if retryService, ok := s.connectionsService.(rooRetryService); ok {
 			retryService.RooRetryOffline(request.Usable)
 		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *service) postRooSyncScan(w http.ResponseWriter, r *http.Request) {
+	scanModel, ok := s.model.(rooScanModel)
+	if !ok {
+		http.Error(w, "scan scheduling unavailable", http.StatusNotImplemented)
+		return
+	}
+	folder := r.URL.Query().Get("folder")
+	if folder != "" {
+		if err := scanModel.RooScheduleScan(folder); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, model.ErrFolderMissing) {
+				status = http.StatusNotFound
+			} else if errors.Is(err, model.ErrFolderPaused) || errors.Is(err, model.ErrFolderNotRunning) {
+				status = http.StatusConflict
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+	} else {
+		scanModel.RooScheduleScanAll()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

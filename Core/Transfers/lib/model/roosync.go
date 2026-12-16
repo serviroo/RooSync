@@ -65,3 +65,33 @@ func (m *model) RooIndexCurrent(device protocol.DeviceID, folder string, sequenc
 	indexID, err := m.sdb.GetIndexID(folder, device)
 	return err == nil && indexID == announcement.remote.IndexID && sequence >= announcement.remote.MaxSequence
 }
+
+func (m *model) RooScheduleScan(folder string) error {
+	m.mut.RLock()
+	err := m.checkFolderRunningRLocked(folder)
+	runner, ok := m.folderRunners.Get(folder)
+	m.mut.RUnlock()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrFolderNotRunning
+	}
+	runner.ScheduleScan()
+	runner.SchedulePull()
+	return nil
+}
+
+func (m *model) RooScheduleScanAll() {
+	m.mut.RLock()
+	runners := make([]service, 0, len(m.folderCfgs))
+	_ = m.folderRunners.Each(func(_ string, runner service) error {
+		runners = append(runners, runner)
+		return nil
+	})
+	m.mut.RUnlock()
+	for _, runner := range runners {
+		runner.ScheduleScan()
+		runner.SchedulePull()
+	}
+}
