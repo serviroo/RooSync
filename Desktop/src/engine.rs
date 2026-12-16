@@ -81,17 +81,24 @@ pub fn process_matches(pid: u32, binary: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn process_matches(pid: u32, binary: &str) -> bool {
-    let output = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output();
-    let output = match output {
-        Ok(o) => o,
-        Err(_) => return false,
+    unsafe extern "C" {
+        fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
     };
-    let comm = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if comm.is_empty() {
+    let mut buf = [0u8; 4096];
+    let len = unsafe { proc_pidpath(pid_i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
         return false;
     }
-    let comm_path = Path::new(&comm).canonicalize().unwrap_or_else(|_| Path::new(&comm).to_path_buf());
-    let expected = Path::new(binary).canonicalize().unwrap_or_else(|_| Path::new(binary).to_path_buf());
+    let comm = String::from_utf8_lossy(&buf[..len as usize]);
+    let comm_path = Path::new(comm.as_ref())
+        .canonicalize()
+        .unwrap_or_else(|_| Path::new(comm.as_ref()).to_path_buf());
+    let expected = Path::new(binary)
+        .canonicalize()
+        .unwrap_or_else(|_| Path::new(binary).to_path_buf());
     comm_path == expected
 }
 

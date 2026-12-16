@@ -1218,6 +1218,12 @@ private struct FolderDetailView: View {
                 ContentUnavailableView("Folder unavailable", systemImage: "folder.badge.questionmark")
             }
         }
+        .onAppear {
+            store.setActiveDetailFolder(folderID)
+        }
+        .onDisappear {
+            store.clearActiveDetailFolder(folderID)
+        }
     }
 }
 

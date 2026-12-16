@@ -21,6 +21,15 @@ struct SyncthingFolder: Decodable, Identifiable, Equatable, Sendable {
     let devices: [FolderShare]
     let type: String
 
+    init(id: String, label: String, path: String, paused: Bool, devices: [FolderShare], type: String) {
+        self.id = id
+        self.label = label
+        self.path = path
+        self.paused = paused
+        self.devices = devices
+        self.type = type
+    }
+
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(String.self, forKey: .id)
@@ -46,12 +55,16 @@ struct FolderShare: Decodable, Identifiable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         deviceID = try values.decode(String.self, forKey: .deviceID)
-        let secret = try values.decodeIfPresent(String.self, forKey: .encryptionPassword) ?? ""
-        isEncrypted = !secret.isEmpty
+        if let encrypted = try values.decodeIfPresent(Bool.self, forKey: .encrypted) {
+            isEncrypted = encrypted
+        } else {
+            let secret = try values.decodeIfPresent(String.self, forKey: .encryptionPassword) ?? ""
+            isEncrypted = !secret.isEmpty
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceID, encryptionPassword
+        case deviceID, encryptionPassword, encrypted
     }
 }
 
@@ -159,6 +172,16 @@ struct DeviceConfigurationRecord: Decodable, Equatable, Sendable {
     let introducer: Bool
     let untrusted: Bool
 
+    init(deviceID: String, name: String, addresses: [String], allowedNetworks: [String], autoAcceptFolders: Bool, introducer: Bool, untrusted: Bool) {
+        self.deviceID = deviceID
+        self.name = name
+        self.addresses = addresses
+        self.allowedNetworks = allowedNetworks
+        self.autoAcceptFolders = autoAcceptFolders
+        self.introducer = introducer
+        self.untrusted = untrusted
+    }
+
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         deviceID = try values.decode(String.self, forKey: .deviceID)
@@ -187,6 +210,15 @@ struct SyncthingOptions: Decodable, Equatable, Sendable {
     let natEnabled: Bool
     let maxSendKbps: Int
     let maxRecvKbps: Int
+
+    init(localAnnounceEnabled: Bool, globalAnnounceEnabled: Bool, relaysEnabled: Bool, natEnabled: Bool, maxSendKbps: Int, maxRecvKbps: Int) {
+        self.localAnnounceEnabled = localAnnounceEnabled
+        self.globalAnnounceEnabled = globalAnnounceEnabled
+        self.relaysEnabled = relaysEnabled
+        self.natEnabled = natEnabled
+        self.maxSendKbps = maxSendKbps
+        self.maxRecvKbps = maxRecvKbps
+    }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -246,25 +278,92 @@ struct SyncthingEvent: Decodable, Sendable {
     }
 }
 
+struct RooSyncSnapshotPayload: Sendable {
+    let myID: String
+    let devices: [SyncthingDevice]
+    let folders: [SyncthingFolder]
+    let statuses: [String: FolderStatus]
+    let transfers: [String: FolderTransfers]
+    let connections: ConnectionsSnapshot
+    let deviceLastSeen: [String: Date]
+    let pendingDevices: [PendingDevice]?
+    let pendingFoldersResult: Result<[PendingFolder], Error>?
+    let discovery: [String: [String]]
+    let options: SyncthingOptions
+}
+
 func parseSyncthingDate(_ raw: String) -> Date? {
-    var normalized = raw
-    if let tIndex = raw.firstIndex(of: "T"),
-       let dotIndex = raw[tIndex...].firstIndex(of: ".") {
-        var digitEnd = raw.index(after: dotIndex)
+    let bytes = Array(raw.utf8)
+    let count = bytes.count
+    guard count >= 20,
+          bytes[4] == 0x2D, bytes[7] == 0x2D,
+          (bytes[10] == 0x54 || bytes[10] == 0x74 || bytes[10] == 0x20),
+          bytes[13] == 0x3A, bytes[16] == 0x3A else {
+        return nil
+    }
+    func digit(_ index: Int) -> Int? {
+        let b = bytes[index]
+        guard b >= 0x30 && b <= 0x39 else { return nil }
+        return Int(b - 0x30)
+    }
+    func parse2(_ start: Int) -> Int? {
+        guard let a = digit(start), let b = digit(start + 1) else { return nil }
+        return a * 10 + b
+    }
+    func parse4(_ start: Int) -> Int? {
+        guard let a = parse2(start), let b = parse2(start + 2) else { return nil }
+        return a * 100 + b
+    }
+    guard let year = parse4(0), let month = parse2(5), let day = parse2(8),
+          let hour = parse2(11), let minute = parse2(14), let second = parse2(17),
+          (1...12).contains(month), (1...31).contains(day),
+          (0...23).contains(hour), (0...59).contains(minute), (0...60).contains(second) else {
+        return nil
+    }
+    var index = 19
+    var fractionalSeconds: Double = 0
+    if index < count && bytes[index] == 0x2E {
+        index += 1
+        var scale = 0.1
         var digits = 0
-        while digitEnd < raw.endIndex, raw[digitEnd].isNumber {
+        while index < count, let d = digit(index) {
+            if digits < 9 {
+                fractionalSeconds += Double(d) * scale
+                scale *= 0.1
+            }
             digits += 1
-            digitEnd = raw.index(after: digitEnd)
+            index += 1
         }
-        if digits > 3 {
-            let keepEnd = raw.index(dotIndex, offsetBy: 4)
-            normalized = String(raw[..<keepEnd]) + String(raw[digitEnd...])
+        guard digits > 0 else { return nil }
+    }
+    var tzOffsetSeconds = 0
+    guard index < count else { return nil }
+    if bytes[index] == 0x5A || bytes[index] == 0x7A {
+        index += 1
+    } else if bytes[index] == 0x2B || bytes[index] == 0x2D {
+        let sign = bytes[index] == 0x2B ? 1 : -1
+        index += 1
+        guard index + 5 <= count, bytes[index + 2] == 0x3A,
+              let tzHour = parse2(index), let tzMin = parse2(index + 3),
+              (0...23).contains(tzHour), (0...59).contains(tzMin) else {
+            return nil
         }
+        tzOffsetSeconds = sign * (tzHour * 3600 + tzMin * 60)
+        index += 5
+    } else {
+        return nil
     }
-    if let parsed = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(normalized) {
-        return parsed
-    }
-    return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(normalized)
+    guard index == count else { return nil }
+
+    let y = month <= 2 ? year - 1 : year
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let mp = month + (month > 2 ? -3 : 9)
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let daysSinceEpoch = era * 146097 + doe - 719468
+    let totalSeconds = Double(daysSinceEpoch * 86400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds) + fractionalSeconds
+    return Date(timeIntervalSince1970: totalSeconds)
 }
 
 func nonBlank(_ name: String, or fallback: String) -> String {
@@ -336,7 +435,176 @@ final class SyncthingAPI: Sendable {
     }
 
     func ping() async throws {
-        _ = try await request("/rest/system/ping", timeout: 3)
+        _ = try await request("/rest/roosync/v1/ping", timeout: 3)
+    }
+
+    func snapshot(includeDiscovery: Bool = true, includeTransfers: Bool = true) async throws -> RooSyncSnapshotPayload {
+        struct SnapshotFolderRow: Decodable {
+            let id: String
+            let label: String?
+            let path: String?
+            let paused: Bool?
+            let devices: [FolderShare]?
+            let type: String?
+            let status: FolderStatus?
+            let transfer: FolderTransfers?
+        }
+        struct SnapshotConnectionsTotal: Decodable {
+            let inBytesTotal: Int64?
+            let outBytesTotal: Int64?
+        }
+        struct SnapshotConnectionEntry: Decodable {
+            let connected: Bool?
+            let type: String?
+            let inBytesTotal: Int64?
+            let outBytesTotal: Int64?
+        }
+        struct SnapshotConnections: Decodable {
+            let connections: [String: SnapshotConnectionEntry]?
+            let total: SnapshotConnectionsTotal?
+        }
+        struct SnapshotDeviceStat: Decodable {
+            let lastSeen: String?
+        }
+        struct SnapshotPendingDevice: Decodable {
+            let name: String?
+            let deviceName: String?
+            let address: String?
+        }
+        struct SnapshotPendingOffer: Decodable {
+            let label: String?
+        }
+        struct SnapshotPendingFolder: Decodable {
+            let offeredBy: [String: SnapshotPendingOffer]?
+        }
+        struct SnapshotDiscoveryEntry: Decodable {
+            let addresses: [String]?
+        }
+        struct RawSnapshot: Decodable {
+            let myID: String
+            let devices: [SyncthingDevice]?
+            let folders: [SnapshotFolderRow]?
+            let connections: SnapshotConnections?
+            let deviceStats: [String: SnapshotDeviceStat]?
+            let pendingDevices: [String: SnapshotPendingDevice]?
+            let pendingFolders: [String: SnapshotPendingFolder]?
+            let discovery: [String: SnapshotDiscoveryEntry]?
+            let options: SyncthingOptions?
+        }
+
+        var query: [URLQueryItem] = []
+        if includeDiscovery {
+            query.append(URLQueryItem(name: "includeDiscovery", value: "1"))
+        }
+        if includeTransfers {
+            query.append(URLQueryItem(name: "includeTransfers", value: "1"))
+        }
+        let data = try await request("/rest/roosync/v1/snapshot", query: query)
+        let pendingFolderKeys = try objectKeys(in: data, nestedKey: "pendingFolders")
+        let raw = try JSONDecoder().decode(RawSnapshot.self, from: data)
+
+        var decodedFolders: [SyncthingFolder] = []
+        var decodedStatuses: [String: FolderStatus] = [:]
+        var decodedTransfers: [String: FolderTransfers] = [:]
+        for row in raw.folders ?? [] {
+            decodedFolders.append(SyncthingFolder(
+                id: row.id,
+                label: row.label ?? row.id,
+                path: row.path ?? "",
+                paused: row.paused ?? false,
+                devices: row.devices ?? [],
+                type: row.type ?? "sendreceive"
+            ))
+            if let st = row.status {
+                decodedStatuses[row.id] = st
+            }
+            if let tr = row.transfer {
+                decodedTransfers[row.id] = tr
+            }
+        }
+        let configuredFolderIDs = decodedFolders.map(\.id)
+        if hasCanonicalFolderIDCollision(configuredFolderIDs) {
+            throw APIError.configuredFolderIDCollision
+        }
+        let pendingCollision = hasCanonicalFolderIDCollision(pendingFolderKeys)
+
+        var connDevices: [String: ConnectionEntry] = [:]
+        for (id, entry) in raw.connections?.connections ?? [:] {
+            connDevices[id] = ConnectionEntry(
+                connected: entry.connected ?? false,
+                type: entry.type ?? "",
+                inBytesTotal: entry.inBytesTotal ?? 0,
+                outBytesTotal: entry.outBytesTotal ?? 0
+            )
+        }
+        let connSnap = ConnectionsSnapshot(
+            devices: connDevices,
+            totalInBytes: raw.connections?.total?.inBytesTotal ?? 0,
+            totalOutBytes: raw.connections?.total?.outBytesTotal ?? 0
+        )
+
+        var seen: [String: Date] = [:]
+        for (id, stat) in raw.deviceStats ?? [:] {
+            if let ts = stat.lastSeen, let date = parseSyncthingDate(ts), date.timeIntervalSince1970 > 0 {
+                seen[id] = date
+            }
+        }
+
+        let pendingDevs: [PendingDevice]? = raw.pendingDevices.map { rawDevices in
+            rawDevices.map { key, info in
+                PendingDevice(id: key, name: info.name ?? info.deviceName ?? key, address: info.address ?? "")
+            }.sorted {
+                let order = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
+                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+            }
+        }
+
+        let pendingFoldersRes: Result<[PendingFolder], Error>?
+        if raw.pendingFolders == nil {
+            pendingFoldersRes = nil
+        } else if pendingCollision {
+            pendingFoldersRes = .failure(APIError.canonicalFolderIDCollision)
+        } else {
+            let offers = (raw.pendingFolders ?? [:]).flatMap { folderID, info in
+                (info.offeredBy ?? [:]).map { deviceID, offer in
+                    PendingFolder(id: folderID, name: offer.label ?? folderID, deviceID: deviceID)
+                }
+            }.sorted {
+                let nameOrder = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
+                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+                if $0.id != $1.id { return $0.id < $1.id }
+                return $0.deviceID < $1.deviceID
+            }
+            pendingFoldersRes = .success(offers)
+        }
+
+        var disc: [String: [String]] = [:]
+        for (key, entry) in raw.discovery ?? [:] {
+            if let addrs = entry.addresses {
+                disc[key] = addrs
+            }
+        }
+
+        return RooSyncSnapshotPayload(
+            myID: raw.myID,
+            devices: raw.devices ?? [],
+            folders: decodedFolders,
+            statuses: decodedStatuses,
+            transfers: decodedTransfers,
+            connections: connSnap,
+            deviceLastSeen: seen,
+            pendingDevices: pendingDevs,
+            pendingFoldersResult: pendingFoldersRes,
+            discovery: disc,
+            options: raw.options ?? SyncthingOptions(
+                localAnnounceEnabled: true,
+                globalAnnounceEnabled: true,
+                relaysEnabled: true,
+                natEnabled: true,
+                maxSendKbps: 0,
+                maxRecvKbps: 0
+            )
+        )
     }
 
     func pinDevice(_ deviceID: String, address: String, networks: [String]) async throws {
@@ -573,7 +841,7 @@ final class SyncthingAPI: Sendable {
 
     func pendingFolders() async throws -> [PendingFolder] {
         let data = try await request("/rest/cluster/pending/folders")
-        let folderIDs = try topLevelObjectKeys(in: data)
+        let folderIDs = try objectKeys(in: data, nestedKey: nil)
         guard !hasCanonicalFolderIDCollision(folderIDs) else {
             throw APIError.canonicalFolderIDCollision
         }
@@ -603,7 +871,7 @@ final class SyncthingAPI: Sendable {
         return try await decoded("/rest/events", query: query, longPoll: true)
     }
 
-    private func topLevelObjectKeys(in data: Data) throws -> [String] {
+    private func objectKeys(in data: Data, nestedKey: String?) throws -> [String] {
         try data.withUnsafeBytes { buffer -> [String] in
             let bytes = buffer.bindMemory(to: UInt8.self)
             var index = 0
@@ -653,7 +921,6 @@ final class SyncthingAPI: Sendable {
                     _ = try parseString()
                     return
                 }
-
                 var depth = 0
                 var insideString = false
                 var escaped = false
@@ -684,27 +951,63 @@ final class SyncthingAPI: Sendable {
                 }
             }
 
+            func readObjectKeys(requireObject: Bool) throws -> [String] {
+                skipWhitespace()
+                guard index < bytes.count, bytes[index] == 0x7B else {
+                    if requireObject { throw APIError.invalidResponse }
+                    return []
+                }
+                index += 1
+                var keys: [String] = []
+                while true {
+                    skipWhitespace()
+                    guard index < bytes.count else { throw APIError.invalidResponse }
+                    if bytes[index] == 0x7D {
+                        index += 1
+                        return keys
+                    }
+                    keys.append(try parseString())
+                    skipWhitespace()
+                    guard index < bytes.count, bytes[index] == 0x3A else { throw APIError.invalidResponse }
+                    index += 1
+                    try skipValue()
+                    skipWhitespace()
+                    guard index < bytes.count else { throw APIError.invalidResponse }
+                    if bytes[index] == 0x2C {
+                        index += 1
+                    } else if bytes[index] == 0x7D {
+                        index += 1
+                        return keys
+                    } else {
+                        throw APIError.invalidResponse
+                    }
+                }
+            }
+
+            guard let targetKey = nestedKey else {
+                return try readObjectKeys(requireObject: true)
+            }
             skipWhitespace()
             guard index < bytes.count, bytes[index] == 0x7B else { throw APIError.invalidResponse }
             index += 1
-            var keys: [String] = []
             while true {
                 skipWhitespace()
                 guard index < bytes.count else { throw APIError.invalidResponse }
-                if bytes[index] == 0x7D {
-                    return keys
-                }
-                keys.append(try parseString())
+                if bytes[index] == 0x7D { return [] }
+                let key = try parseString()
                 skipWhitespace()
                 guard index < bytes.count, bytes[index] == 0x3A else { throw APIError.invalidResponse }
                 index += 1
+                if key == targetKey {
+                    return try readObjectKeys(requireObject: false)
+                }
                 try skipValue()
                 skipWhitespace()
                 guard index < bytes.count else { throw APIError.invalidResponse }
                 if bytes[index] == 0x2C {
                     index += 1
                 } else if bytes[index] == 0x7D {
-                    return keys
+                    return []
                 } else {
                     throw APIError.invalidResponse
                 }
@@ -795,6 +1098,7 @@ enum APIError: LocalizedError {
     case invalidURL
     case invalidResponse
     case canonicalFolderIDCollision
+    case configuredFolderIDCollision
     case server(String)
     case folderHasErrors(String)
 
@@ -803,6 +1107,7 @@ enum APIError: LocalizedError {
         case .invalidURL: "The Syncthing API URL is invalid."
         case .invalidResponse: "Syncthing returned an unexpected response."
         case .canonicalFolderIDCollision: "The peer has folder IDs that differ only by Unicode normalization, so RooSync cannot safely display these offers."
+        case .configuredFolderIDCollision: "A folder ID differs only by Unicode normalization; RooSync stopped to avoid sharing the wrong folder."
         case let .server(message): message
         case let .folderHasErrors(folderID): "Syncthing reported pull errors for folder \(folderID)."
         }

@@ -367,12 +367,13 @@ enum Command {
     Prioritize { id: String, file: String },
     SetConnectionMetered(Option<bool>),
     PickFileForFolder { id: String },
-    ActivityEvents(Vec<ActivityItem>),
+    EventsRefresh(String, Vec<ActivityItem>),
+    SetActiveTransfersFolder(Option<String>),
     AcceptDevice { id: String, name: String },
     DismissDevice(String),
     AcceptFolder { id: String, label: String, offered_by: String, expected_path: Option<String> },
     DismissFolder { id: String, device: String },
-    ScanResults(HashMap<String, Vec<roosync::status::ConflictFile>>),
+    ScanResults(u64, HashMap<String, Vec<roosync::status::ConflictFile>>),
 }
 
 enum Event {
@@ -383,7 +384,7 @@ enum Event {
     Message(String),
     PickedFolder(String),
     FirewallStatus(bool),
-    ConflictCounts(HashMap<String, Vec<roosync::status::ConflictFile>>),
+    ConflictCounts(HashMap<String, Vec<roosync::status::ConflictFile>>, Vec<ActivityItem>),
     ConflictsLoaded { folder_id: String, label: String, files: Vec<roosync::status::ConflictFile> },
     ConflictResolved { folder_id: String, path: String },
     IgnoresLoaded { id: String, label: String, text: String },
@@ -393,20 +394,62 @@ enum Event {
 
 struct WorkerCaches {
     ts: Option<Result<roosync::tailscale::TailscaleStatus, String>>,
+    ts_fetched_at: Option<std::time::Instant>,
     scan_seqs: HashMap<String, i64>,
+    in_flight_scans: std::collections::HashSet<String>,
+    last_scan_at: HashMap<String, std::time::Instant>,
     conflict_counts: HashMap<String, usize>,
     conflict_paths: HashMap<String, std::collections::HashSet<String>>,
     totals: Option<(i64, i64, std::time::Instant)>,
     transfers: std::collections::HashMap<String, roosync::transfers::TransferSnapshot>,
+    active_transfers_folder: Option<String>,
+    last_display_cache_sig: Option<String>,
+    profile_gen: u64,
+    last_pending_identity: String,
+    last_pending_devices: Vec<(String, String)>,
+    last_pending_folders: Vec<(String, String, String, String)>,
     activities: Vec<ActivityItem>,
     activity_ids: std::collections::HashSet<String>,
 }
 
 
+fn reset_profile_caches(caches: &mut WorkerCaches) {
+    caches.profile_gen = caches.profile_gen.wrapping_add(1);
+    caches.totals = None;
+    caches.transfers.clear();
+    caches.activities.clear();
+    caches.activity_ids.clear();
+    caches.conflict_counts.clear();
+    caches.conflict_paths.clear();
+    caches.scan_seqs.clear();
+    caches.in_flight_scans.clear();
+    caches.last_scan_at.clear();
+    caches.last_display_cache_sig = None;
+    caches.last_pending_identity.clear();
+    caches.last_pending_devices.clear();
+    caches.last_pending_folders.clear();
+}
+
+fn sync_profile_identity(caches: &mut WorkerCaches, identity: &str) {
+    if identity.is_empty() || caches.last_pending_identity == identity {
+        return;
+    }
+    reset_profile_caches(caches);
+    caches.last_pending_identity = identity.to_string();
+}
+
 fn apply_display_cache(mut state: UiState, caches: &mut WorkerCaches) -> UiState {
-    state.activities = caches.activities.clone();
-    let Some(identity) = roosync::syncconfig::local_device_id_from_config() else { return state };
+    let Some(identity) = roosync::syncconfig::local_device_id_from_config() else {
+        reset_profile_caches(caches);
+        return state;
+    };
     let identity = roosync::pair::canonical_of(&identity);
+    if identity.is_empty() {
+        reset_profile_caches(caches);
+        return state;
+    }
+    sync_profile_identity(caches, &identity);
+    state.activities = caches.activities.clone();
     let profile = roosync::syncconfig::syncthing_config_path().unwrap_or_default();
     let Some(cache) = roosync::transfers::load_display_cache(&profile, &identity) else { return state };
     state.cache_stale = true;
@@ -458,39 +501,55 @@ fn apply_display_cache(mut state: UiState, caches: &mut WorkerCaches) -> UiState
     state
 }
 
-fn save_display_cache(state: &UiState, caches: &WorkerCaches) {
+fn save_display_cache(state: &UiState, caches: &mut WorkerCaches) {
     let profile = roosync::syncconfig::syncthing_config_path().unwrap_or_default();
     let identity = roosync::pair::canonical_of(&state.my_id);
     if profile.is_empty() || identity.is_empty() {
         return;
     }
+    let folders: Vec<roosync::transfers::CachedFolder> = state
+        .folders
+        .iter()
+        .map(|folder| roosync::transfers::CachedFolder {
+            id: folder.id.clone(),
+            label: folder.label.clone(),
+            path: folder.path.clone(),
+            resolved_path: folder.resolved_path.clone(),
+            paused: folder.paused,
+            folder_type: folder.folder_type.clone(),
+        })
+        .collect();
+    let peer_names: HashMap<String, String> = state
+        .folders
+        .iter()
+        .flat_map(|folder| {
+            folder.peer_lines.iter().map(|line| {
+                (roosync::pair::canonical_of(&line.peer.device_id), line.name.clone())
+            }).collect::<Vec<_>>()
+        })
+        .collect();
+    let mut sig_transfers: Vec<(&String, &roosync::transfers::Transfers, &Option<String>)> = caches
+        .transfers
+        .iter()
+        .map(|(k, v)| (k, &v.transfer, &v.stale_reason))
+        .collect();
+    sig_transfers.sort_by(|a, b| a.0.cmp(b.0));
+    let mut sorted_names: Vec<(&String, &String)> = peer_names.iter().collect();
+    sorted_names.sort_by(|a, b| a.0.cmp(b.0));
+    let sig = serde_json::to_string(&(&identity, &profile, &folders, &sorted_names, &sig_transfers)).ok();
+    if sig.is_some() && caches.last_display_cache_sig == sig {
+        return;
+    }
     let cache = roosync::transfers::DisplayCache {
         identity,
         profile: profile.clone(),
-        folders: state
-            .folders
-            .iter()
-            .map(|folder| roosync::transfers::CachedFolder {
-                id: folder.id.clone(),
-                label: folder.label.clone(),
-                path: folder.path.clone(),
-                resolved_path: folder.resolved_path.clone(),
-                paused: folder.paused,
-                folder_type: folder.folder_type.clone(),
-            })
-            .collect(),
+        folders,
         transfers: caches.transfers.clone(),
-        peer_names: state
-            .folders
-            .iter()
-            .flat_map(|folder| {
-                folder.peer_lines.iter().map(|line| {
-                    (roosync::pair::canonical_of(&line.peer.device_id), line.name.clone())
-                }).collect::<Vec<_>>()
-            })
-            .collect(),
+        peer_names,
     };
-    roosync::transfers::save_display_cache(&profile, &cache);
+    if roosync::transfers::save_display_cache(&profile, &cache) {
+        caches.last_display_cache_sig = sig;
+    }
 }
 
 fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
@@ -511,6 +570,7 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
     let snapshot = match roosync::pair::fetch_snapshot(&client) {
         Ok(s) => s,
         Err(roosync::pair::SnapshotError::NotFound) => {
+            reset_profile_caches(caches);
             state.setup = "stock".into();
             state.status_line = "this profile runs a stock syncthing without the RooSync extension".into();
             return state;
@@ -522,7 +582,25 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             return apply_display_cache(state, caches);
         }
     };
-    if full || caches.ts.is_none() {
+    let snapshot_identity = roosync::pair::canonical_of(&snapshot.my_id);
+    if snapshot_identity.is_empty() {
+        reset_profile_caches(caches);
+    } else {
+        sync_profile_identity(caches, &snapshot_identity);
+    }
+    roosync::transfers::report_current_network_with_start(&client, false, Some(&snapshot.start_time));
+    let ts_running = matches!(&caches.ts, Some(Ok(ts)) if ts.backend_state == "Running");
+    let ts_ttl = if ts_running {
+        std::time::Duration::from_secs(45)
+    } else {
+        std::time::Duration::from_secs(2)
+    };
+    let ts_stale = caches
+        .ts_fetched_at
+        .map(|at| at.elapsed() >= ts_ttl)
+        .unwrap_or(true);
+    if caches.ts.is_none() || (full && ts_stale) {
+        caches.ts_fetched_at = Some(std::time::Instant::now());
         caches.ts = Some(roosync::tailscale::tailscale_state());
     }
     if let Some(ts_result) = &caches.ts {
@@ -691,36 +769,61 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             folder_type: folder.folder_type.clone(),
         });
     }
-    let mut pending_devices: Vec<(String, String)> = snapshot
-        .pending_devices
-        .iter()
-        .map(|(id, pd)| (id.clone(), pd.name.clone()))
-        .collect();
-    pending_devices.sort();
-    state.pending_devices = pending_devices;
-    let mut pending_folders: Vec<(String, String, String, String)> = Vec::new();
-    if let Err(message) = snapshot.check_offer_ids() {
-        state.status_line = message.into();
+    if let Some(pending_map) = &snapshot.pending_devices {
+        let mut pending_devices: Vec<(String, String)> = pending_map
+            .iter()
+            .map(|(id, pd)| (id.clone(), pd.name.clone()))
+            .collect();
+        pending_devices.sort();
+        caches.last_pending_devices = pending_devices.clone();
+        state.pending_devices = pending_devices;
     } else {
-        for (fid, pf) in &snapshot.pending_folders {
-            for (dev, offer) in &pf.offered_by {
-                let canonical = roosync::pair::canonical_of(dev);
-                let name = device_name.get(&canonical).cloned().unwrap_or_default();
-                let display = if name.is_empty() { dev.clone() } else { name };
-                pending_folders.push((fid.clone(), offer.label.clone(), display, dev.clone()));
-            }
-        }
+        state.pending_devices = caches.last_pending_devices.clone();
     }
-    pending_folders.sort();
-    state.pending_folders = pending_folders;
+    if let Some(pending_map) = &snapshot.pending_folders {
+        let mut pending_folders: Vec<(String, String, String, String)> = Vec::new();
+        if let Err(message) = snapshot.check_offer_ids() {
+            state.status_line = message.into();
+            caches.last_pending_folders.clear();
+        } else {
+            for (fid, pf) in pending_map {
+                for (dev, offer) in &pf.offered_by {
+                    let canonical = roosync::pair::canonical_of(dev);
+                    let name = device_name.get(&canonical).cloned().unwrap_or_default();
+                    let display = if name.is_empty() { dev.clone() } else { name };
+                    pending_folders.push((fid.clone(), offer.label.clone(), display, dev.clone()));
+                }
+            }
+            pending_folders.sort();
+            caches.last_pending_folders = pending_folders.clone();
+        }
+        state.pending_folders = pending_folders;
+    } else {
+        state.pending_folders = caches.last_pending_folders.clone();
+    }
     let now = roosync::status::now_seconds();
     let connected_canonical: std::collections::HashSet<String> = connected
         .iter()
         .filter(|(_, online)| **online)
         .map(|(id, _)| roosync::pair::canonical_of(id))
         .collect();
+    let embedded_transfers: HashMap<String, Option<roosync::transfers::Transfers>> = snapshot
+        .folders
+        .iter()
+        .map(|folder| (folder.id.clone(), folder.transfer.clone()))
+        .collect();
     for row in &mut state.folders {
-        let snapshot = match roosync::transfers::fetch(&client, &row.id) {
+        let want_full_queue = caches.active_transfers_folder.as_deref() == Some(row.id.as_str());
+        let fetched = if !want_full_queue {
+            if let Some(Some(transfer)) = embedded_transfers.get(&row.id) {
+                Ok(transfer.clone())
+            } else {
+                roosync::transfers::fetch(&client, &row.id)
+            }
+        } else {
+            roosync::transfers::fetch(&client, &row.id)
+        };
+        let snapshot = match fetched {
             Ok(transfer) => {
                 let stale_reason = if transfer.sequence != row.status.sequence {
                     Some("Changed while reading".to_string())
@@ -770,40 +873,54 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
     state
 }
 
-fn maybe_scan_folders(state: &UiState, scan_seqs: &mut HashMap<String, i64>, self_tx: &mpsc::Sender<Command>) {
+fn maybe_scan_folders(state: &UiState, caches: &mut WorkerCaches, self_tx: &mpsc::Sender<Command>) {
     let mut pending = Vec::new();
     for f in &state.folders {
+        if f.status.syncing() || caches.in_flight_scans.contains(&f.id) {
+            continue;
+        }
         let seq = f.status.sequence;
-        if scan_seqs.get(&f.id).copied().unwrap_or(-1) != seq {
-            scan_seqs.insert(f.id.clone(), seq);
-            if !f.resolved_path.is_empty() {
-                pending.push((f.id.clone(), f.resolved_path.clone()));
+        let prev_seq = caches.scan_seqs.get(&f.id).copied().unwrap_or(-1);
+        if prev_seq == seq {
+            continue;
+        }
+        if prev_seq >= 0 {
+            if let Some(prev_at) = caches.last_scan_at.get(&f.id) {
+                if prev_at.elapsed() < std::time::Duration::from_secs(10) {
+                    continue;
+                }
             }
+        }
+        caches.scan_seqs.insert(f.id.clone(), seq);
+        if !f.resolved_path.is_empty() {
+            caches.in_flight_scans.insert(f.id.clone());
+            pending.push((f.id.clone(), f.resolved_path.clone()));
         }
     }
     if pending.is_empty() {
         return;
     }
     let cmd = self_tx.clone();
+    let scan_gen = caches.profile_gen;
     std::thread::spawn(move || {
         let mut out = HashMap::new();
         for (id, path) in pending {
             out.insert(id, roosync::status::scan_conflicts(&path));
         }
-        let _ = cmd.send(Command::ScanResults(out));
+        let _ = cmd.send(Command::ScanResults(scan_gen, out));
     });
 }
 
 fn emit_state(caches: &mut WorkerCaches, tx: &mpsc::Sender<Event>, ctx: &egui::Context, self_tx: &mpsc::Sender<Command>, full: bool, quick: bool) {
     let state = build_state(caches, full);
-    maybe_scan_folders(&state, &mut caches.scan_seqs, self_tx);
+    maybe_scan_folders(&state, caches, self_tx);
     let _ = tx.send(Event::State(Box::new(state), quick));
     ctx.request_repaint();
 }
 
 fn emit_action_state(caches: &mut WorkerCaches, tx: &mpsc::Sender<Event>, ctx: &egui::Context, self_tx: &mpsc::Sender<Command>, err: Option<String>) {
     let state = build_state(caches, false);
-    maybe_scan_folders(&state, &mut caches.scan_seqs, self_tx);
+    maybe_scan_folders(&state, caches, self_tx);
     let _ = tx.send(Event::State(Box::new(state), false));
     if let Some(e) = err {
         let _ = tx.send(Event::Message(e));
@@ -898,6 +1015,17 @@ fn watch_events(self_tx: mpsc::Sender<Command>) {
                 continue;
             }
         };
+        let event_identity = match roosync::pair::get_system_status(&client) {
+            Ok(status) => roosync::pair::canonical_of(&status.my_id),
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+        };
+        if event_identity.is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            continue;
+        }
         let seed_path = format!("/rest/events?since=0&limit=1&timeout=0&events={}", EVENT_FILTER);
         let mut since: i64 = match client.do_request_timeout("GET", &seed_path, None, std::time::Duration::from_secs(10)) {
             Ok(data) => parse_event_ids(&data).into_iter().max().unwrap_or(0),
@@ -907,6 +1035,10 @@ fn watch_events(self_tx: mpsc::Sender<Command>) {
             }
         };
         loop {
+            match roosync::syncconfig::open_cached_syncthing() {
+                Ok(current) if std::sync::Arc::ptr_eq(&current, &client) => {}
+                _ => break,
+            }
             let path = format!("/rest/events?since={}&timeout=25&events={}", since, EVENT_FILTER);
             match client.do_request_timeout("GET", &path, None, std::time::Duration::from_secs(30)) {
                 Ok(data) => {
@@ -914,7 +1046,7 @@ fn watch_events(self_tx: mpsc::Sender<Command>) {
                     if let Some(last) = ids.iter().max() {
                         since = *last;
                         let mut activity_items = event_activities(&data);
-                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        std::thread::sleep(std::time::Duration::from_millis(750));
                         let drain_path = format!("/rest/events?since={}&timeout=0&events={}", since, EVENT_FILTER);
                         if let Ok(extra) = client.do_request_timeout("GET", &drain_path, None, std::time::Duration::from_secs(5)) {
                             activity_items.extend(event_activities(&extra));
@@ -922,10 +1054,7 @@ fn watch_events(self_tx: mpsc::Sender<Command>) {
                                 since = newer;
                             }
                         }
-                        if !activity_items.is_empty() {
-                            let _ = self_tx.send(Command::ActivityEvents(activity_items));
-                        }
-                        let _ = self_tx.send(Command::QuickRefresh);
+                        let _ = self_tx.send(Command::EventsRefresh(event_identity.clone(), activity_items));
                     }
                 }
                 Err(_) => {
@@ -1013,11 +1142,20 @@ fn load_folder_rows_payload(canonical: &str) -> Result<Vec<(roosync::pair::Folde
 fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Context, self_tx: mpsc::Sender<Command>) {
     let mut caches = WorkerCaches {
         ts: None,
+        ts_fetched_at: None,
         scan_seqs: HashMap::new(),
+        in_flight_scans: std::collections::HashSet::new(),
+        last_scan_at: HashMap::new(),
         conflict_counts: HashMap::new(),
         conflict_paths: HashMap::new(),
         totals: None,
         transfers: HashMap::new(),
+        active_transfers_folder: None,
+        last_display_cache_sig: None,
+        profile_gen: 0,
+        last_pending_identity: String::new(),
+        last_pending_devices: Vec::new(),
+        last_pending_folders: Vec::new(),
         activities: Vec::new(),
         activity_ids: std::collections::HashSet::new(),
     };
@@ -1025,22 +1163,81 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
         let _ = tx.send(event);
         ctx.request_repaint();
     };
-    while let Ok(command) = rx.recv() {
+    let merge_activities = |caches: &mut WorkerCaches, items: Vec<ActivityItem>| {
+        for item in items {
+            if caches.activity_ids.insert(item.id.clone()) {
+                caches.activities.insert(0, item);
+            }
+        }
+        if caches.activities.len() > 30 {
+            for old in caches.activities.split_off(30) {
+                caches.activity_ids.remove(&old.id);
+            }
+        }
+    };
+    let mut pending_cmd: Option<Command> = None;
+    loop {
+        let command = match pending_cmd.take() {
+            Some(c) => c,
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
         match command {
-            Command::Refresh => {
-                if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
-                    roosync::transfers::report_current_network(&client, false);
+            Command::Refresh | Command::QuickRefresh | Command::EventsRefresh(_, _) => {
+                let mut full = matches!(command, Command::Refresh);
+                let mut quick = !full;
+                let mut event_batches: Vec<(String, Vec<ActivityItem>)> = Vec::new();
+                if let Command::EventsRefresh(origin, items) = command {
+                    event_batches.push((origin, items));
                 }
-                emit_state(&mut caches, &tx, &ctx, &self_tx, true, false);
-            }
-            Command::QuickRefresh => {
-                if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
-                    roosync::transfers::report_current_network(&client, false);
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        Command::Refresh => {
+                            full = true;
+                            quick = false;
+                        }
+                        Command::QuickRefresh => {}
+                        Command::EventsRefresh(origin, items) => event_batches.push((origin, items)),
+                        other => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                    }
                 }
-                emit_state(&mut caches, &tx, &ctx, &self_tx, false, true);
+                let mut state = build_state(&mut caches, full);
+                let current_identity = roosync::pair::canonical_of(&state.my_id);
+                if !event_batches.is_empty() && !current_identity.is_empty() {
+                    let mut merged = false;
+                    for (origin, items) in event_batches {
+                        if origin == current_identity {
+                            merge_activities(&mut caches, items);
+                            merged = true;
+                        }
+                    }
+                    if merged {
+                        state.activities = caches.activities.clone();
+                    }
+                }
+                maybe_scan_folders(&state, &mut caches, &self_tx);
+                send(&tx, Event::State(Box::new(state), quick));
             }
-            Command::ScanResults(map) => {
+            Command::SetActiveTransfersFolder(folder_id) => {
+                let opening = folder_id.is_some() && caches.active_transfers_folder != folder_id;
+                caches.active_transfers_folder = folder_id;
+                if opening {
+                    emit_state(&mut caches, &tx, &ctx, &self_tx, false, true);
+                }
+            }
+            Command::ScanResults(scan_gen, map) => {
+                if scan_gen != caches.profile_gen || caches.last_pending_identity.is_empty() {
+                    continue;
+                }
+                let now = std::time::Instant::now();
                 for (id, files) in &map {
+                    caches.in_flight_scans.remove(id);
+                    caches.last_scan_at.insert(id.clone(), now);
                     caches.conflict_counts.insert(id.clone(), files.len());
                     let had_baseline = caches.conflict_paths.contains_key(id);
                     let known = caches.conflict_paths.entry(id.clone()).or_default();
@@ -1066,25 +1263,21 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                         caches.activity_ids.remove(&old.id);
                     }
                 }
-                send(&tx, Event::ConflictCounts(map));
-                emit_state(&mut caches, &tx, &ctx, &self_tx, false, true);
+                send(&tx, Event::ConflictCounts(map, caches.activities.clone()));
             }
             Command::StartSync => {
                 let message = roosync::engine::ensure_engine_running().err().unwrap_or_default();
                 let state = build_state(&mut caches, false);
                 let down = state.setup == "down";
-                maybe_scan_folders(&state, &mut caches.scan_seqs, &self_tx);
+                maybe_scan_folders(&state, &mut caches, &self_tx);
                 send(&tx, Event::State(Box::new(state), false));
                 if !message.is_empty() && down {
                     send(&tx, Event::Message(message));
                 }
             }
             Command::SwitchProfile => {
-                caches.transfers.clear();
-                caches.activities.clear();
-                caches.activity_ids.clear();
-                caches.conflict_counts.clear();
-                caches.conflict_paths.clear();
+                reset_profile_caches(&mut caches);
+                caches.active_transfers_folder = None;
                 let tx2 = tx.clone();
                 let ctx2 = ctx.clone();
                 let self2 = self_tx.clone();
@@ -1152,6 +1345,8 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                         continue;
                     }
                 }
+                caches.ts = None;
+                caches.ts_fetched_at = None;
                 emit_state(&mut caches, &tx, &ctx, &self_tx, true, false);
             }
             Command::InstallTailscale => {
@@ -1568,23 +1763,6 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                     }
                 });
             }
-            Command::ActivityEvents(items) => {
-                let mut changed = false;
-                for item in items {
-                    if caches.activity_ids.insert(item.id.clone()) {
-                        caches.activities.insert(0, item);
-                        changed = true;
-                    }
-                }
-                if caches.activities.len() > 30 {
-                    for old in caches.activities.split_off(30) {
-                        caches.activity_ids.remove(&old.id);
-                    }
-                }
-                if changed {
-                    emit_state(&mut caches, &tx, &ctx, &self_tx, false, true);
-                }
-            }
             Command::AcceptDevice { id, name } => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
@@ -1780,6 +1958,9 @@ struct RoosyncApp {
     focus_paste_invite: bool,
     notice: Option<(String, std::time::Instant)>,
     last_dark: Option<bool>,
+    qr_texture: Option<(String, egui::TextureHandle)>,
+    active_transfers_folder: Option<String>,
+    onboarding_since: Option<std::time::Instant>,
 }
 
 impl RoosyncApp {
@@ -1817,6 +1998,9 @@ impl RoosyncApp {
             focus_paste_invite: false,
             notice: None,
             last_dark: None,
+            qr_texture: None,
+            active_transfers_folder: None,
+            onboarding_since: None,
         };
         app.send(Command::Refresh);
         if let Some(raw) = invite {
@@ -1906,12 +2090,13 @@ impl RoosyncApp {
                 Event::FirewallStatus(exists) => {
                     self.state.firewall_blocked = !exists;
                 }
-                Event::ConflictCounts(map) => {
+                Event::ConflictCounts(map, activities) => {
                     for (id, files) in map {
                         if let Some(row) = self.state.folders.iter_mut().find(|row| row.id == id) {
                             row.conflict_count = files.len();
                         }
                     }
+                    self.state.activities = activities;
                 }
                 Event::ConflictsLoaded { folder_id, label, files } => {
                     self.conflict_files.insert(folder_id.clone(), files);
@@ -1944,6 +2129,14 @@ impl RoosyncApp {
 impl eframe::App for RoosyncApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        let current_transfers_folder = match &self.modal {
+            Modal::Transfers { folder_id, .. } => Some(folder_id.clone()),
+            _ => None,
+        };
+        if current_transfers_folder != self.active_transfers_folder {
+            self.active_transfers_folder = current_transfers_folder.clone();
+            let _ = self.tx.send(Command::SetActiveTransfersFolder(current_transfers_folder));
+        }
         if let Some(text) = self.pending_copy.take() {
             ctx.copy_text(text);
         }
@@ -1952,7 +2145,19 @@ impl eframe::App for RoosyncApp {
             self.last_dark = Some(dark);
             apply_shell_style(ctx, dark);
         }
-        if self.waiting_since.is_none() && self.last_refresh_sent.elapsed() > std::time::Duration::from_secs(15) {
+        let needs_tailscale = self.state.setup == "sign-in" || self.state.setup == "no-tailscale";
+        let refresh_interval = if needs_tailscale {
+            let started = self.onboarding_since.get_or_insert_with(std::time::Instant::now);
+            if started.elapsed() < std::time::Duration::from_secs(120) {
+                std::time::Duration::from_secs(3)
+            } else {
+                std::time::Duration::from_secs(15)
+            }
+        } else {
+            self.onboarding_since = None;
+            std::time::Duration::from_secs(15)
+        };
+        if self.waiting_since.is_none() && self.last_refresh_sent.elapsed() > refresh_interval {
             self.last_refresh_sent = std::time::Instant::now();
             self.send(Command::Refresh);
         }
@@ -1966,7 +2171,7 @@ impl eframe::App for RoosyncApp {
             }
         } else {
             ctx.request_repaint_after(
-                std::time::Duration::from_secs(15)
+                refresh_interval
                     .saturating_sub(self.last_refresh_sent.elapsed())
                     .max(std::time::Duration::from_millis(250)),
             );
@@ -3757,26 +3962,36 @@ impl RoosyncApp {
                 });
             }
             Modal::Qr { url, invite, advanced } => {
+                let need_build = self.qr_texture.as_ref().map(|(u, _)| u != url).unwrap_or(true);
+                if need_build {
+                    if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+                        let width = code.width();
+                        let quiet = 4usize;
+                        let dim = width + quiet * 2;
+                        let mut pixels = vec![egui::Color32::WHITE; dim * dim];
+                        let colors = code.to_colors();
+                        for y in 0..width {
+                            for x in 0..width {
+                                if colors[y * width + x] == qrcode::Color::Dark {
+                                    pixels[(y + quiet) * dim + (x + quiet)] = egui::Color32::BLACK;
+                                }
+                            }
+                        }
+                        let image = egui::ColorImage { size: [dim, dim], pixels };
+                        let tex = ctx.load_texture("roosync-qr", image, egui::TextureOptions::NEAREST);
+                        self.qr_texture = Some((url.clone(), tex));
+                    }
+                }
                 egui::Modal::new(egui::Id::new("modal-qr")).show(ctx, |ui| {
                     ui.set_max_width(420.0);
                     ui.set_min_width(340.0);
                     ui.label(egui::RichText::new("Show my QR code").size(17.0).family(semibold_family()));
                     ui.add_space(10.0);
-                    if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
-                        let width = code.width();
-                        let scale = (240.0 / (width + 8) as f32).floor().max(2.0);
-                        let total = (width + 8) as f32 * scale;
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(total, total), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 4.0, egui::Color32::WHITE);
-                        let colors = code.to_colors();
-                        for y in 0..width {
-                            for x in 0..width {
-                                if colors[y * width + x] == qrcode::Color::Dark {
-                                    let min = egui::pos2(rect.left() + (x + 4) as f32 * scale, rect.top() + (y + 4) as f32 * scale);
-                                    ui.painter().rect_filled(egui::Rect::from_min_size(min, egui::vec2(scale, scale)), 0.0, egui::Color32::BLACK);
-                                }
-                            }
-                        }
+                    if let Some((_, tex)) = &self.qr_texture {
+                        let [dim, _] = tex.size();
+                        let scale = (240.0 / dim as f32).floor().max(2.0);
+                        let total = dim as f32 * scale;
+                        ui.add(egui::Image::new((tex.id(), egui::vec2(total, total))));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {

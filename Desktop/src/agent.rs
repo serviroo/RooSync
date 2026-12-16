@@ -59,7 +59,7 @@ pub fn agent_loop() -> Result<(), String> {
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(5));
     }
 }
 

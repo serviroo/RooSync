@@ -27,6 +27,10 @@ git -C "$SOURCE_CACHE" archive "$SYNCTHING_COMMIT" | tar -x -C "$DESTINATION"
 		echo "the close-on-network-change patch does not apply to the pinned commit" >&2
 		exit 1
 	}
+	git apply "$ROOT/Core/syncthing-performance.patch" || {
+		echo "the performance patch does not apply to the pinned commit" >&2
+		exit 1
+	}
 	if [[ "$PROFILE" == "desktop" ]]; then
 		git apply "$ROOT/Core/syncthing-profile-transactions.patch" || {
 			echo "the profile-transactions patch does not apply to the pinned commit" >&2
@@ -35,6 +39,9 @@ git -C "$SOURCE_CACHE" archive "$SYNCTHING_COMMIT" | tar -x -C "$DESTINATION"
 	fi
 )
 cp -a "$ROOT/Core/Transfers/lib/." "$DESTINATION/lib/"
+if [[ -d "$ROOT/Core/Transfers/internal" ]]; then
+	cp -a "$ROOT/Core/Transfers/internal/." "$DESTINATION/internal/"
+fi
 if [[ "$PROFILE" == "mobile" ]]; then
 	mkdir -p "$DESTINATION/lib/roosyncmobile" "$DESTINATION/lib/roospairing"
 	cp "$ROOT/Core/Go/"*.go "$DESTINATION/lib/roosyncmobile/"

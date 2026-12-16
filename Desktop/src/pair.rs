@@ -691,6 +691,8 @@ pub struct SnapshotFolder {
     pub devices: Vec<SnapshotFolderDevice>,
     #[serde(default)]
     pub status: Option<SnapshotFolderStatus>,
+    #[serde(default)]
+    pub transfer: Option<crate::transfers::Transfers>,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -751,6 +753,8 @@ pub struct SnapshotPendingFolder {
 pub struct Snapshot {
     #[serde(rename = "myID", default)]
     pub my_id: String,
+    #[serde(rename = "startTime", default)]
+    pub start_time: String,
     #[serde(default)]
     pub devices: Vec<SnapshotDevice>,
     #[serde(default)]
@@ -760,18 +764,19 @@ pub struct Snapshot {
     #[serde(rename = "deviceStats", default)]
     pub device_stats: serde_json::Value,
     #[serde(rename = "pendingDevices", default)]
-    pub pending_devices: std::collections::HashMap<String, SnapshotPendingDevice>,
+    pub pending_devices: Option<std::collections::HashMap<String, SnapshotPendingDevice>>,
     #[serde(rename = "pendingFolders", default)]
-    pub pending_folders: std::collections::HashMap<String, SnapshotPendingFolder>,
+    pub pending_folders: Option<std::collections::HashMap<String, SnapshotPendingFolder>>,
     #[serde(default)]
     pub options: SnapshotOptions,
 }
 
 impl Snapshot {
     pub fn check_offer_ids(&self) -> Result<(), &'static str> {
-        if self.pending_folders.is_empty() { return Ok(()); }
+        let Some(pending) = &self.pending_folders else { return Ok(()) };
+        if pending.is_empty() { return Ok(()); }
         let mut ids = std::collections::HashMap::new();
-        for id in self.folders.iter().map(|folder| &folder.id).chain(self.pending_folders.keys()) {
+        for id in self.folders.iter().map(|folder| &folder.id).chain(pending.keys()) {
             if let Some(previous) = ids.insert(id.nfc().collect::<String>(), id) {
                 if previous != id {
                     return Err("Folder IDs differ only by Unicode normalization. Review them on the sending device.");
@@ -783,7 +788,11 @@ impl Snapshot {
 
     pub fn require_offer(&self, id: &str, device: &str) -> Result<&SnapshotPendingFolderOffer, String> {
         self.check_offer_ids()?;
-        self.pending_folders.get(id).and_then(|folder| folder.offered_by.get(device))
+        let pending = self
+            .pending_folders
+            .as_ref()
+            .ok_or_else(|| "Pending folder offers were temporarily unavailable. Refresh and try again.".to_string())?;
+        pending.get(id).and_then(|folder| folder.offered_by.get(device))
             .ok_or_else(|| "This folder offer changed. Review the pending shares again.".to_string())
     }
 }
@@ -804,7 +813,7 @@ impl std::fmt::Display for SnapshotError {
 }
 
 pub fn fetch_snapshot(client: &crate::syncconfig::RestClient) -> Result<Snapshot, SnapshotError> {
-    match client.do_full("GET", "/rest/roosync/v1/snapshot", None) {
+    match client.do_full("GET", "/rest/roosync/v1/snapshot?includeTransfers=1", None) {
         crate::syncconfig::RestOutcome::Ok(data) => serde_json::from_slice(&data)
             .map_err(|e| SnapshotError::Transport(format!("the Syncthing GUI returned an unexpected snapshot: {}", e))),
         crate::syncconfig::RestOutcome::Status(err) if err.status_code == 404 => Err(SnapshotError::NotFound),

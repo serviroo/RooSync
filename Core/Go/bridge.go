@@ -40,9 +40,10 @@ type session struct {
 }
 
 var (
-	mu            sync.Mutex
-	current       *session
-	memoryLimitMB atomic.Int64
+	mu             sync.Mutex
+	current        *session
+	memoryLimitMB  atomic.Int64
+	thermalProfile atomic.Int32
 )
 
 func init() {
@@ -52,7 +53,8 @@ func init() {
 // StartCore starts the official Syncthing core with its REST API bound to loopback.
 func StartCore(configDir, dataDir, defaultFolder, apiAddress, apiKey string) error {
 	raiseFileDescriptorLimit()
-	debug.SetGCPercent(50)
+	runtime.GOMAXPROCS(mobileMaxProcs(int(thermalProfile.Load()), runtime.NumCPU()))
+	debug.SetGCPercent(100)
 	debug.SetMemoryLimit(memoryLimitMB.Load() << 20)
 	log.Print("RooSync core: stage=start")
 	mu.Lock()
@@ -123,23 +125,13 @@ func StartCore(configDir, dataDir, defaultFolder, apiAddress, apiKey string) err
 	log.Print("RooSync core: stage=config-service-added")
 
 	gui := cfg.GUI()
-	opts := cfg.Options()
+	allowWatcher := os.Getenv("ROOSYNC_IOS_FSWATCHER") == "1"
 	needsModify := !gui.Enabled ||
 		gui.RawAddress != bindAddress ||
 		gui.APIKey != apiKey ||
 		gui.RawUseTLS ||
 		!gui.IsAuthEnabled() ||
-		opts.StartBrowser ||
-		opts.URAccepted != 0 ||
-		opts.CREnabled
-	if !needsModify {
-		for _, device := range cfg.Devices() {
-			if device.DeviceID == localDeviceID && device.Name != "RooSync" {
-				needsModify = true
-				break
-			}
-		}
-	}
+		needsMobileConfigUpdate(cfg.RawCopy(), localDeviceID, allowWatcher)
 	if needsModify {
 		log.Print("RooSync core: stage=config-modify-begin")
 		waiter, err := cfg.Modify(func(c *config.Configuration) {
@@ -156,9 +148,7 @@ func StartCore(configDir, dataDir, defaultFolder, apiAddress, apiKey string) err
 					c.Devices[i].Name = "RooSync"
 				}
 			}
-			c.Options.StartBrowser = false
-			c.Options.URAccepted = 0
-			c.Options.CREnabled = false
+			applyMobileConfigDefaults(c, allowWatcher)
 		})
 		if err != nil {
 			stopEarly()
@@ -245,6 +235,106 @@ func SetMemoryLimitMB(mb int) {
 	clamped := int64(clampedMemoryLimitMB(mb))
 	memoryLimitMB.Store(clamped)
 	debug.SetMemoryLimit(clamped << 20)
+}
+
+func SetThermalProfile(level int) int {
+	if level < 0 {
+		level = 0
+	} else if level > 3 {
+		level = 3
+	}
+	thermalProfile.Store(int32(level))
+	procs := mobileMaxProcs(level, runtime.NumCPU())
+	runtime.GOMAXPROCS(procs)
+	return procs
+}
+
+func mobileMaxProcs(level, numCPU int) int {
+	if numCPU < 1 {
+		numCPU = 1
+	}
+	if level >= 1 {
+		return 1
+	}
+	return min(2, numCPU)
+}
+
+func needsMobileConfigUpdate(c config.Configuration, localDeviceID protocol.DeviceID, allowWatcher bool) bool {
+	for _, device := range c.Devices {
+		if device.DeviceID == localDeviceID && device.Name != "RooSync" {
+			return true
+		}
+	}
+	return applyMobileConfigDefaults(&c, allowWatcher)
+}
+
+func applyMobileConfigDefaults(c *config.Configuration, allowWatcher bool) bool {
+	changed := false
+	if c.Options.StartBrowser {
+		c.Options.StartBrowser = false
+		changed = true
+	}
+	if c.Options.URAccepted != 0 {
+		c.Options.URAccepted = 0
+		changed = true
+	}
+	if c.Options.CREnabled {
+		c.Options.CREnabled = false
+		changed = true
+	}
+	if c.Options.RawMaxFolderConcurrency != 1 {
+		c.Options.RawMaxFolderConcurrency = 1
+		changed = true
+	}
+	if c.Options.ProgressUpdateIntervalS <= 0 || c.Options.ProgressUpdateIntervalS < 15 {
+		c.Options.ProgressUpdateIntervalS = 15
+		changed = true
+	}
+	if c.Options.RawMaxCIRequestKiB == 0 || c.Options.RawMaxCIRequestKiB > 8192 {
+		c.Options.RawMaxCIRequestKiB = 8192
+		changed = true
+	}
+	if applyMobileFolderDefaults(&c.Defaults.Folder, allowWatcher) {
+		changed = true
+	}
+	for i := range c.Folders {
+		if applyMobileFolderDefaults(&c.Folders[i], allowWatcher) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func applyMobileFolderDefaults(folder *config.FolderConfiguration, allowWatcher bool) bool {
+	changed := false
+	if !allowWatcher && folder.FSWatcherEnabled {
+		folder.FSWatcherEnabled = false
+		if folder.RescanIntervalS <= 0 {
+			folder.RescanIntervalS = 3600
+		}
+		changed = true
+	}
+	if folder.Hashers != 1 {
+		folder.Hashers = 1
+		changed = true
+	}
+	if folder.Copiers != 1 {
+		folder.Copiers = 1
+		changed = true
+	}
+	if folder.PullerMaxPendingKiB == 0 || folder.PullerMaxPendingKiB > 4096 {
+		folder.PullerMaxPendingKiB = 4096
+		changed = true
+	}
+	if folder.ScanProgressIntervalS >= 0 {
+		folder.ScanProgressIntervalS = -1
+		changed = true
+	}
+	if folder.MaxConcurrentWrites == 0 || folder.MaxConcurrentWrites > 2 {
+		folder.MaxConcurrentWrites = 2
+		changed = true
+	}
+	return changed
 }
 
 func clampedMemoryLimitMB(mb int) int {

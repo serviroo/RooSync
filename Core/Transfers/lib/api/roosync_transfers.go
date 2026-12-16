@@ -50,6 +50,11 @@ type rooNetworkModel interface {
 	RooIndexCurrent(device protocol.DeviceID, folder string, sequence int64) bool
 }
 
+type rooNeedMetaModel interface {
+	RooNeedFolderFileMetas(folder string, page, perpage int) ([]model.RooNeedFileMeta, []model.RooNeedFileMeta, []model.RooNeedFileMeta, error)
+	RooRemoteNeedFolderFileMetas(folder string, device protocol.DeviceID, page, perpage int) ([]model.RooNeedFileMeta, error)
+}
+
 type rooRetryService interface {
 	RooRetryOffline(usable bool)
 }
@@ -59,12 +64,150 @@ type rooScanModel interface {
 	RooScheduleScanAll()
 }
 
+type rooPeerReading struct {
+	deviceID       protocol.DeviceID
+	completion     model.FolderCompletion
+	completionErr  error
+	sequenceBefore int64
+	sequenceAfter  int64
+	sequenceErr    error
+	remoteState    string
+	connectedStart bool
+	connectedEnd   bool
+	devicePaused   bool
+	deviceKnown    bool
+}
+
 func (s *service) registerRooSyncTransfers(restMux *httprouter.Router) {
+	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/ping", s.getRooSyncPing)
+	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/snapshot", s.getRooSyncSnapshot)
 	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/transfers", s.getRooSyncTransfers)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/network", s.postRooSyncNetwork)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/scan", s.postRooSyncScan)
 	restMux.HandlerFunc(http.MethodPatch, "/rest/roosync/v1/folder", s.patchRooSyncFolder)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/accept-new", s.postRooNewOffer)
+}
+
+func (s *service) buildRooTransferSummary(folder string, folderCfg config.FolderConfiguration) (rooTransfer, *model.FolderSummary, []rooPeerReading, error) {
+	sequenceBefore, err := s.model.Sequence(folder, protocol.LocalDeviceID)
+	if err != nil {
+		return rooTransfer{}, nil, nil, err
+	}
+
+	readings := make([]rooPeerReading, 0, len(folderCfg.Devices))
+	for _, sharedDevice := range folderCfg.Devices {
+		deviceID := sharedDevice.DeviceID
+		if deviceID == s.id || deviceID == protocol.LocalDeviceID {
+			continue
+		}
+		reading := rooPeerReading{deviceID: deviceID, remoteState: "unknown"}
+		reading.connectedStart = s.model.ConnectedTo(deviceID)
+		reading.sequenceBefore, reading.sequenceErr = s.model.Sequence(folder, deviceID)
+		reading.completion, reading.completionErr = s.model.Completion(deviceID, folder)
+		var afterErr error
+		reading.sequenceAfter, afterErr = s.model.Sequence(folder, deviceID)
+		if reading.sequenceErr == nil {
+			reading.sequenceErr = afterErr
+		}
+		reading.connectedEnd = s.model.ConnectedTo(deviceID)
+		if deviceCfg, deviceOK := s.cfg.Device(deviceID); deviceOK {
+			reading.deviceKnown = true
+			reading.devicePaused = deviceCfg.Paused
+		}
+		if reading.completionErr == nil {
+			reading.remoteState = reading.completion.RemoteState.String()
+		}
+		readings = append(readings, reading)
+	}
+
+	sequenceAfter, err := s.model.Sequence(folder, protocol.LocalDeviceID)
+	if err != nil {
+		return rooTransfer{}, nil, nil, err
+	}
+	stableLocalSequence := sequenceBefore == sequenceAfter
+	quietLocalFolder := false
+	var summarySequence int64
+	var summaryNeedBytes int64
+	var summary *model.FolderSummary
+	if got, summaryErr := s.fss.Summary(folder); summaryErr == nil && got != nil {
+		summary = got
+		summarySequence = got.Sequence
+		summaryNeedBytes = got.NeedBytes
+		quietLocalFolder = got.State == "idle" &&
+			got.Error == "" &&
+			got.Errors == 0 &&
+			got.PullErrors == 0 &&
+			got.NeedFiles == 0 &&
+			got.NeedDirectories == 0 &&
+			got.NeedSymlinks == 0 &&
+			got.NeedDeletes == 0 &&
+			got.ReceiveOnlyTotalItems == 0
+	}
+
+	peers := make([]rooPeer, 0, len(readings))
+	for _, reading := range readings {
+		state := "unknown"
+		switch {
+		case !reading.deviceKnown:
+			state = "unknown"
+		case folderCfg.Paused || reading.devicePaused || reading.remoteState == "paused":
+			state = "paused"
+		case !reading.connectedStart || !reading.connectedEnd:
+			state = "offline"
+		case reading.remoteState == "notSharing":
+			state = "notSharing"
+		case reading.completionErr != nil || reading.sequenceErr != nil || reading.remoteState != "valid":
+			state = "unknown"
+		default:
+			state = "pending"
+		}
+		connectedFresh := state != "offline" && s.model.ConnectedTo(reading.deviceID)
+		completion := reading.completion
+		indexCurrent := false
+		if networkModel, ok := s.model.(rooNetworkModel); ok {
+			indexCurrent = networkModel.RooIndexCurrent(reading.deviceID, folder, reading.sequenceAfter)
+		}
+		if state == "pending" &&
+			!folderCfg.Paused &&
+			connectedFresh &&
+			completion.NeedItems == 0 &&
+			completion.NeedBytes == 0 &&
+			completion.NeedDeletes == 0 &&
+			reading.sequenceBefore == reading.sequenceAfter &&
+			reading.sequenceAfter == completion.Sequence &&
+			indexCurrent &&
+			stableLocalSequence &&
+			quietLocalFolder &&
+			summarySequence == sequenceAfter &&
+			summaryNeedBytes == 0 {
+			state = "confirmed"
+		}
+		peers = append(peers, rooPeer{
+			DeviceID:    reading.deviceID.String(),
+			State:       state,
+			NeedItems:   completion.NeedItems,
+			NeedBytes:   completion.NeedBytes,
+			NeedDeletes: completion.NeedDeletes,
+			GlobalBytes: completion.GlobalBytes,
+		})
+	}
+
+	metered := true
+	if networkModel, ok := s.model.(rooNetworkModel); ok {
+		metered = networkModel.RooNetworkMetered()
+	}
+
+	transfer := rooTransfer{
+		Folder:    folder,
+		Sequence:  sequenceAfter,
+		Order:     folderCfg.Order.String(),
+		DataSaver: folderCfg.RooDataSaver,
+		Metered:   metered,
+		Peers:     peers,
+		Files:     []rooFile{},
+		More:      false,
+	}
+	return transfer, summary, readings, nil
 }
 
 func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
@@ -95,101 +238,14 @@ func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sequenceBefore, err := s.model.Sequence(folder, protocol.LocalDeviceID)
+	transfer, summary, readings, err := s.buildRooTransferSummary(folder, folderCfg)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	type peerReading struct {
-		deviceID       protocol.DeviceID
-		completion         model.FolderCompletion
-		completionErr      error
-		sequenceBefore     int64
-		sequenceAfter      int64
-		sequenceErr        error
-		remoteState    string
-		connectedStart bool
-		connectedEnd   bool
-		devicePaused   bool
-		deviceKnown    bool
-	}
-	readings := make([]peerReading, 0, len(folderCfg.Devices))
-	for _, sharedDevice := range folderCfg.Devices {
-		deviceID := sharedDevice.DeviceID
-		if deviceID == s.id || deviceID == protocol.LocalDeviceID {
-			continue
-		}
-		reading := peerReading{deviceID: deviceID, remoteState: "unknown"}
-		reading.connectedStart = s.model.ConnectedTo(deviceID)
-		reading.sequenceBefore, reading.sequenceErr = s.model.Sequence(folder, deviceID)
-		reading.completion, reading.completionErr = s.model.Completion(deviceID, folder)
-		var afterErr error
-		reading.sequenceAfter, afterErr = s.model.Sequence(folder, deviceID)
-		if reading.sequenceErr == nil {
-			reading.sequenceErr = afterErr
-		}
-		reading.connectedEnd = s.model.ConnectedTo(deviceID)
-		reading.deviceKnown = false
-		if deviceCfg, deviceOK := s.cfg.Device(deviceID); deviceOK {
-			reading.deviceKnown = true
-			reading.devicePaused = deviceCfg.Paused
-		}
-		if reading.completionErr == nil {
-			reading.remoteState = reading.completion.RemoteState.String()
-		}
-		readings = append(readings, reading)
-	}
-
-	sequenceAfter, err := s.model.Sequence(folder, protocol.LocalDeviceID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if qs.Get("files") == "0" {
+		sendJSON(w, transfer)
 		return
-	}
-	stableLocalSequence := sequenceBefore == sequenceAfter
-	quietLocalFolder := false
-	var summarySequence int64
-	var summaryNeedBytes int64
-	if summary, summaryErr := s.fss.Summary(folder); summaryErr == nil && summary != nil {
-		summarySequence = summary.Sequence
-		summaryNeedBytes = summary.NeedBytes
-		quietLocalFolder = summary.State == "idle" && summary.Error == "" && summary.Errors == 0 && summary.PullErrors == 0 && summary.NeedFiles == 0 && summary.NeedDirectories == 0 && summary.NeedSymlinks == 0 && summary.NeedDeletes == 0 && summary.ReceiveOnlyTotalItems == 0
-	}
-
-	peers := make([]rooPeer, 0, len(readings))
-	for _, reading := range readings {
-		state := "unknown"
-		switch {
-		case !reading.deviceKnown:
-			state = "unknown"
-		case folderCfg.Paused || reading.devicePaused || reading.remoteState == "paused":
-			state = "paused"
-		case !reading.connectedStart || !reading.connectedEnd:
-			state = "offline"
-		case reading.remoteState == "notSharing":
-			state = "notSharing"
-		case reading.completionErr != nil || reading.sequenceErr != nil || reading.remoteState != "valid":
-			state = "unknown"
-		default:
-			state = "pending"
-		}
-		connectedFresh := state != "offline" && s.model.ConnectedTo(reading.deviceID)
-		completion := reading.completion
-		indexCurrent := false
-		if networkModel, ok := s.model.(rooNetworkModel); ok {
-			indexCurrent = networkModel.RooIndexCurrent(reading.deviceID, folder, reading.sequenceAfter)
-		}
-		if state == "pending" && !folderCfg.Paused && connectedFresh && completion.NeedItems == 0 && completion.NeedBytes == 0 && completion.NeedDeletes == 0 && reading.sequenceBefore == reading.sequenceAfter && reading.sequenceAfter == completion.Sequence && indexCurrent && stableLocalSequence && quietLocalFolder && summarySequence == sequenceAfter && summaryNeedBytes == 0 {
-			state = "confirmed"
-		}
-		peers = append(peers, rooPeer{
-			DeviceID:    reading.deviceID.String(),
-			State:       state,
-			NeedItems:   completion.NeedItems,
-			NeedBytes:   completion.NeedBytes,
-			NeedDeletes: completion.NeedDeletes,
-			GlobalBytes: completion.GlobalBytes,
-		})
 	}
 
 	scanSize := page * perpage
@@ -200,23 +256,28 @@ func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
 		scanSize = 5000
 	}
 	queryLimit := scanSize + 1
-	progress, queued, rest, needErr := s.model.NeedFolderFiles(folder, 1, queryLimit)
-	if needErr != nil {
-		http.Error(w, needErr.Error(), http.StatusInternalServerError)
-		return
-	}
 
-	metered := true
-	dataSaverActive := folderCfg.RooDataSaver && metered
+	dataSaverActive := folderCfg.RooDataSaver && transfer.Metered
 	if networkModel, ok := s.model.(rooNetworkModel); ok {
-		metered = networkModel.RooNetworkMetered()
 		dataSaverActive = networkModel.RooDataSaverActive(folder)
 	}
 
-	rawNeedCount := len(progress) + len(queued) + len(rest)
+	rawNeedCount := 0
 	remotePotentialMore := false
-	allFiles := make([]rooFile, 0, queryLimit)
-	appendFiles := func(files []protocol.FileInfo, state string) {
+	allFiles := make([]rooFile, 0, min(queryLimit, 128))
+	appendMetas := func(files []model.RooNeedFileMeta, state string) {
+		for _, file := range files {
+			if file.Name == "" || file.Type != protocol.FileInfoTypeFile || file.Deleted {
+				continue
+			}
+			fileState := state
+			if dataSaverActive && file.Size > model.RooDataSaverLargeFileSize {
+				fileState = "deferred"
+			}
+			allFiles = append(allFiles, rooFile{Name: file.Name, Size: file.Size, State: fileState})
+		}
+	}
+	appendFileInfos := func(files []protocol.FileInfo, state string) {
 		for _, file := range files {
 			if file.Name == "" || file.Type != protocol.FileInfoTypeFile || file.IsDeleted() {
 				continue
@@ -228,34 +289,77 @@ func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
 			allFiles = append(allFiles, rooFile{Name: file.Name, Size: file.Size, State: fileState})
 		}
 	}
-	appendFiles(progress, "progress")
-	appendFiles(queued, "queued")
-	appendFiles(rest, "waiting")
+
+	if summary == nil || folderCfg.Paused || summary.Error != "" || summary.NeedFiles > 0 || summary.NeedTotalItems > 0 {
+		if metaModel, ok := s.model.(rooNeedMetaModel); ok {
+			progress, queued, rest, needErr := metaModel.RooNeedFolderFileMetas(folder, 1, queryLimit)
+			if needErr != nil {
+				http.Error(w, needErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			rawNeedCount = len(progress) + len(queued) + len(rest)
+			appendMetas(progress, "progress")
+			appendMetas(queued, "queued")
+			appendMetas(rest, "waiting")
+		} else {
+			progress, queued, rest, needErr := s.model.NeedFolderFiles(folder, 1, queryLimit)
+			if needErr != nil {
+				http.Error(w, needErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			rawNeedCount = len(progress) + len(queued) + len(rest)
+			appendFileInfos(progress, "progress")
+			appendFileInfos(queued, "queued")
+			appendFileInfos(rest, "waiting")
+		}
+	}
 
 	if dataSaverActive {
 		seen := make(map[string]struct{})
-		for _, sharedDevice := range folderCfg.Devices {
-			deviceID := sharedDevice.DeviceID
-			if deviceID == s.id || deviceID == protocol.LocalDeviceID {
+		metaModel, hasMetaModel := s.model.(rooNeedMetaModel)
+		for _, reading := range readings {
+			if reading.completionErr == nil && reading.completion.NeedItems == 0 {
 				continue
 			}
-			remoteFiles, remoteErr := s.model.RemoteNeedFolderFiles(folder, deviceID, 1, queryLimit)
-			if remoteErr != nil {
-				continue
-			}
-			if len(remoteFiles) == queryLimit {
-				remotePotentialMore = true
-			}
-			for _, file := range remoteFiles {
-				if file.Name == "" || file.Type != protocol.FileInfoTypeFile || file.IsDeleted() || file.Size <= model.RooDataSaverLargeFileSize {
+			deviceID := reading.deviceID
+			if hasMetaModel {
+				remoteFiles, remoteErr := metaModel.RooRemoteNeedFolderFileMetas(folder, deviceID, 1, queryLimit)
+				if remoteErr != nil {
 					continue
 				}
-				key := deviceID.String() + "\x00" + file.Name
-				if _, ok := seen[key]; ok {
+				if len(remoteFiles) == queryLimit {
+					remotePotentialMore = true
+				}
+				for _, file := range remoteFiles {
+					if file.Name == "" || file.Type != protocol.FileInfoTypeFile || file.Deleted || file.Size <= model.RooDataSaverLargeFileSize {
+						continue
+					}
+					key := deviceID.String() + "\x00" + file.Name
+					if _, exists := seen[key]; exists {
+						continue
+					}
+					seen[key] = struct{}{}
+					allFiles = append(allFiles, rooFile{Name: file.Name, Size: file.Size, State: "deferred", DeviceID: deviceID.String()})
+				}
+			} else {
+				remoteFiles, remoteErr := s.model.RemoteNeedFolderFiles(folder, deviceID, 1, queryLimit)
+				if remoteErr != nil {
 					continue
 				}
-				seen[key] = struct{}{}
-				allFiles = append(allFiles, rooFile{Name: file.Name, Size: file.Size, State: "deferred", DeviceID: deviceID.String()})
+				if len(remoteFiles) == queryLimit {
+					remotePotentialMore = true
+				}
+				for _, file := range remoteFiles {
+					if file.Name == "" || file.Type != protocol.FileInfoTypeFile || file.IsDeleted() || file.Size <= model.RooDataSaverLargeFileSize {
+						continue
+					}
+					key := deviceID.String() + "\x00" + file.Name
+					if _, exists := seen[key]; exists {
+						continue
+					}
+					seen[key] = struct{}{}
+					allFiles = append(allFiles, rooFile{Name: file.Name, Size: file.Size, State: "deferred", DeviceID: deviceID.String()})
+				}
 			}
 		}
 	}
@@ -273,7 +377,7 @@ func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
 	if end < start || end > len(allFiles) {
 		end = len(allFiles)
 	}
-	files := make([]rooFile, 0, perpage)
+	files := make([]rooFile, 0, max(0, end-start))
 	if start < len(allFiles) {
 		files = append(files, allFiles[start:end]...)
 	}
@@ -282,16 +386,9 @@ func (s *service) getRooSyncTransfers(w http.ResponseWriter, r *http.Request) {
 		more = false
 	}
 
-	sendJSON(w, rooTransfer{
-		Folder:    folder,
-		Sequence:  sequenceAfter,
-		Order:     folderCfg.Order.String(),
-		DataSaver: folderCfg.RooDataSaver,
-		Metered:   metered,
-		Peers:     peers,
-		Files:     files,
-		More:      more,
-	})
+	transfer.Files = files
+	transfer.More = more
+	sendJSON(w, transfer)
 }
 
 func (s *service) postRooSyncNetwork(w http.ResponseWriter, r *http.Request) {

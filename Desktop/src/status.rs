@@ -278,11 +278,11 @@ pub fn scan_conflicts(folder_path: &str) -> Vec<ConflictFile> {
             Err(_) => continue,
         };
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".stversions" || name == ".stfolder" || name == ".stignore" {
+            let raw_name = entry.file_name();
+            let name_bytes = raw_name.as_encoded_bytes();
+            if name_bytes == b".stversions" || name_bytes == b".stfolder" || name_bytes == b".stignore" {
                 continue;
             }
-            let path = entry.path();
             let file_type = match entry.file_type() {
                 Ok(t) => t,
                 Err(_) => continue,
@@ -291,13 +291,16 @@ pub fn scan_conflicts(folder_path: &str) -> Vec<ConflictFile> {
                 continue;
             }
             if file_type.is_dir() {
-                stack.push(path);
+                stack.push(entry.path());
                 continue;
             }
             if !file_type.is_file() {
                 continue;
             }
-            if let Some(file) = conflict_file_for_path(&path) {
+            if !name_bytes.windows(15).any(|w| w == b".sync-conflict-") {
+                continue;
+            }
+            if let Some(file) = conflict_file_for_path(&entry.path()) {
                 out.push(file);
             }
         }

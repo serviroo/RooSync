@@ -63,13 +63,32 @@ pub fn has_battery() -> bool {
 
 #[cfg(target_os = "macos")]
 fn detect_on_battery() -> bool {
-    let output = std::process::Command::new("pmset").args(["-g", "batt"]).output();
-    match output {
-        Ok(o) => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            text.contains("Battery Power") && !text.contains("AC Power")
+    use std::ffi::c_void;
+    const UTF8_ENCODING: u32 = 0x0800_0100;
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFStringGetCString(the_string: *const c_void, buffer: *mut i8, buffer_size: isize, encoding: u32) -> u8;
+    }
+    unsafe {
+        let blob = IOPSCopyPowerSourcesInfo();
+        if blob.is_null() {
+            return false;
         }
-        Err(_) => false,
+        let kind = IOPSGetProvidingPowerSourceType(blob);
+        let mut buf = [0i8; 64];
+        let ok = !kind.is_null() && CFStringGetCString(kind, buf.as_mut_ptr(), buf.len() as isize, UTF8_ENCODING) != 0;
+        CFRelease(blob);
+        if !ok {
+            return false;
+        }
+        let text = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy();
+        text == "Battery Power"
     }
 }
 
@@ -79,7 +98,7 @@ pub fn on_battery() -> bool {
     {
         let guard = CACHE.lock().unwrap();
         if let Some((when, value)) = &*guard {
-            if when.elapsed() < std::time::Duration::from_secs(5) {
+            if when.elapsed() < std::time::Duration::from_secs(15) {
                 return *value;
             }
         }
