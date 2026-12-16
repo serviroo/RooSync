@@ -394,7 +394,7 @@ final class RooSyncUITests: XCTestCase {
 
         let configuredFolder = visibleFolderRow("roosync-e2e-vault", in: app)
         configuredFolder.tap()
-        let states = ["Idle", "Syncing", "Error", "Stopped", "Starting"].map { "State, \($0)" }
+        let states = ["Idle", "Syncing", "Scanning", "Cleaning", "Error", "Stopped", "Starting"].map { "State, \($0)" }
         let refreshedStatus = app.staticTexts.matching(NSPredicate(format: "label IN %@", states)).firstMatch
         XCTAssertTrue(refreshedStatus.waitForExistence(timeout: 30))
         let pauseAction = app.buttons["Pause syncing"]

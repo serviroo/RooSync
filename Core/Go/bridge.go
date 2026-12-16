@@ -46,7 +46,7 @@ var (
 )
 
 func init() {
-	memoryLimitMB.Store(80)
+	memoryLimitMB.Store(160)
 }
 
 // StartCore starts the official Syncthing core with its REST API bound to loopback.

@@ -556,6 +556,10 @@ final class SyncStore {
         return Task { [weak self] in
             guard let self else { throw CancellationError() }
             do {
+                await self.preactivateStoredBookmarks()
+                if self.isBackgrounded && self.activeBackgroundSyncCount == 0 {
+                    throw SyncStoreError.coreUnavailableInBackground
+                }
                 let boundAddress = try await Task.detached(priority: .userInitiated) { () throws -> String in
                     try GoCoreBridge.start(
                         apiAddress: apiAddress,
@@ -684,14 +688,6 @@ final class SyncStore {
         refreshTask?.cancel()
         refreshTask = nil
         guard isBackgrounded, !Task.isCancelled else { return }
-        let path = pathMonitor.currentPath
-        let cellular = path.usesInterfaceType(.cellular)
-        await reportNetworkState(
-            metered: cellular || path.isExpensive || path.isConstrained,
-            usable: false,
-            changed: true
-        )
-        guard isBackgrounded, !Task.isCancelled else { return }
         if activeBackgroundSyncCount == 0 {
             await stopCoreIfBackgrounded()
         }
@@ -717,7 +713,7 @@ final class SyncStore {
                 }
             }
             do {
-                self.setGoMemoryLimit(80)
+                self.setGoMemoryLimit(160)
                 try await self.ensureCoreRunning()
                 let path = self.pathMonitor.currentPath
                 let cellular = path.usesInterfaceType(.cellular)
@@ -743,9 +739,9 @@ final class SyncStore {
             if isBackgrounded {
                 setGoMemoryLimit(48)
             }
-            completed = await syncNow(window: window)
+            completed = await syncNow(window: window, isBackground: true)
             if !isBackgrounded {
-                setGoMemoryLimit(80)
+                setGoMemoryLimit(160)
             }
         }
         if isBackgrounded && activeBackgroundSyncCount == 0 {
@@ -770,7 +766,7 @@ final class SyncStore {
         RoosyncmobileSetMemoryLimitMB(megabytes)
     }
 
-    func syncNow(window: Duration = .seconds(20)) async -> Bool {
+    func syncNow(window: Duration = .seconds(20), isBackground: Bool = false) async -> Bool {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: window)
         do {
@@ -779,10 +775,11 @@ final class SyncStore {
             try await waitForCore(until: min(deadline, clock.now.advanced(by: .seconds(5))))
             let path = pathMonitor.currentPath
             let cellular = path.usesInterfaceType(.cellular)
+            let usable = path.status == .satisfied
             await reportNetworkState(
                 metered: cellular || path.isExpensive || path.isConstrained,
-                usable: path.status == .satisfied,
-                changed: false
+                usable: usable,
+                changed: usable
             )
             var syncedFolders = try await loadConfiguredFolders()
             let bookmarksUpdated = await restoreBookmarksIfNeeded(for: syncedFolders)
@@ -807,7 +804,12 @@ final class SyncStore {
                 try await group.waitForAll()
             }
 
-            guard !activeFolders.isEmpty else { return folders.isEmpty || isPolicyRestricted }
+            guard !activeFolders.isEmpty else {
+                if !isBackground && !isBackgrounded && !Task.isCancelled {
+                    await refresh(isPassive: true)
+                }
+                return folders.isEmpty || isPolicyRestricted
+            }
             let minimumWindowEnd = clock.now.advanced(by: .milliseconds(500))
             while true {
                 try Task.checkCancellation()
@@ -834,10 +836,16 @@ final class SyncStore {
                     }
                 }
                 if complete && clock.now >= minimumWindowEnd {
-                    errorMessage = nil
+                    if !isBackground { errorMessage = nil }
+                    if !isBackground && !isBackgrounded && !Task.isCancelled {
+                        await refresh(isPassive: true)
+                    }
                     return true
                 }
                 guard clock.now < deadline else {
+                    if !isBackground && !isBackgrounded && !Task.isCancelled {
+                        await refresh(isPassive: true)
+                    }
                     return false
                 }
                 try await Task.sleep(for: .milliseconds(500))
@@ -845,7 +853,11 @@ final class SyncStore {
         } catch is CancellationError {
             return false
         } catch {
-            errorMessage = error.localizedDescription
+            if isBackground {
+                LifecycleLog.write("Background sync failed: \(error.localizedDescription)")
+            } else {
+                errorMessage = error.localizedDescription
+            }
             return false
         }
     }
@@ -2146,7 +2158,7 @@ final class SyncStore {
     }
 
     private func applyPowerPolicy(isPassive: Bool = false) async {
-        guard foldersLoaded else { return }
+        guard foldersLoaded, coreIsRunning else { return }
         wasPolicyRestricted = isPolicyRestricted
         var changed = false
         if isPolicyRestricted {
@@ -2279,37 +2291,75 @@ final class SyncStore {
         }
     }
 
-    private func restoreBookmarksIfNeeded(for configuredFolders: [SyncthingFolder]) async -> Bool {
-        guard !bookmarksRestored else { return false }
-        bookmarksRestored = true
+    private func resolveAndActivateBookmarks(for targetIDs: Set<String>?) async -> (newlyActivated: Set<String>, storedSnapshot: [String: Data]) {
         let storedBookmarks = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
-        var bookmarks = storedBookmarks
-        var updatedPath = false
-        let folderIDs = Set(configuredFolders.map(\.id))
-        let resolutionInputs = storedBookmarks.filter { folderIDs.contains($0.key) }
-        let resolution: (resolved: [String: URL], refreshed: [String: Data]) = await Task.detached {
+        let pendingInputs = storedBookmarks.filter { key, _ in
+            (targetIDs?.contains(key) ?? true) && activeScopes[key] == nil
+        }
+        guard !pendingInputs.isEmpty else { return ([], storedBookmarks) }
+        let resolution: (resolved: [String: URL], staleIDs: Set<String>) = await Task.detached {
             var urls: [String: URL] = [:]
-            var refreshed: [String: Data] = [:]
-            for (folderID, bookmark) in resolutionInputs {
+            var staleIDs = Set<String>()
+            for (folderID, bookmark) in pendingInputs {
                 var stale = false
                 guard let url = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
                 urls[folderID] = url
-                if stale, let data = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                    refreshed[folderID] = data
+                if stale { staleIDs.insert(folderID) }
+            }
+            return (urls, staleIDs)
+        }.value
+        var staleURLs: [String: URL] = [:]
+        var newlyActivated = Set<String>()
+        for (folderID, url) in resolution.resolved where activeScopes[folderID] == nil {
+            if url.startAccessingSecurityScopedResource() {
+                activeScopes[folderID] = url
+                foldersNeedingReauthorization.remove(folderID)
+                newlyActivated.insert(folderID)
+                if resolution.staleIDs.contains(folderID) {
+                    staleURLs[folderID] = url
                 }
             }
-            return (urls, refreshed)
-        }.value
-        let resolved = resolution.resolved
-        let refreshedBookmarks = resolution.refreshed
+        }
+        if !staleURLs.isEmpty {
+            let refreshed = await Task.detached { () -> [String: Data] in
+                var dataByID: [String: Data] = [:]
+                for (folderID, url) in staleURLs {
+                    if let data = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                        dataByID[folderID] = data
+                    }
+                }
+                return dataByID
+            }.value
+            var latest = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
+            var dirty = false
+            for (folderID, data) in refreshed where latest[folderID] == storedBookmarks[folderID] {
+                latest[folderID] = data
+                dirty = true
+            }
+            if dirty {
+                UserDefaults.standard.set(latest, forKey: "folderBookmarks")
+            }
+        }
+        return (newlyActivated, storedBookmarks)
+    }
+
+    private func preactivateStoredBookmarks() async {
+        _ = await resolveAndActivateBookmarks(for: nil)
+    }
+
+    private func restoreBookmarksIfNeeded(for configuredFolders: [SyncthingFolder]) async -> Bool {
+        guard !bookmarksRestored else { return false }
+        bookmarksRestored = true
+        let folderIDs = Set(configuredFolders.map(\.id))
+        for removedID in Set(activeScopes.keys).subtracting(folderIDs) {
+            activeScopes.removeValue(forKey: removedID)?.stopAccessingSecurityScopedResource()
+        }
+        let (newlyActivated, storedBookmarks) = await resolveAndActivateBookmarks(for: folderIDs)
+        var updatedPath = false
         for (folderID, _) in storedBookmarks where folderIDs.contains(folderID) {
-            guard let url = resolved[folderID], url.startAccessingSecurityScopedResource() else {
+            guard let url = activeScopes[folderID] else {
                 foldersNeedingReauthorization.insert(folderID)
                 continue
-            }
-            activeScopes[folderID] = url
-            if let refreshed = refreshedBookmarks[folderID] {
-                bookmarks[folderID] = refreshed
             }
             if let folder = configuredFolders.first(where: { $0.id == folderID }), folder.path != url.path {
                 do {
@@ -2320,9 +2370,17 @@ final class SyncStore {
                 }
             }
         }
-        bookmarks = bookmarks.filter { folderIDs.contains($0.key) }
-        if (UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]) != bookmarks {
-            UserDefaults.standard.set(bookmarks, forKey: "folderBookmarks")
+        var latestBookmarks = UserDefaults.standard.dictionary(forKey: "folderBookmarks") as? [String: Data] ?? [:]
+        var pruned = false
+        for removedID in Set(storedBookmarks.keys).subtracting(folderIDs) where latestBookmarks[removedID] == storedBookmarks[removedID] {
+            latestBookmarks.removeValue(forKey: removedID)
+            pruned = true
+        }
+        if pruned {
+            UserDefaults.standard.set(latestBookmarks, forKey: "folderBookmarks")
+        }
+        for folderID in newlyActivated {
+            try? await api.scan(folderID)
         }
         return updatedPath
     }

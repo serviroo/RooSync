@@ -268,6 +268,7 @@ struct FilesFirstShareView: View {
             do {
                 if let deviceID = selectedDeviceID {
                     _ = try await store.shareExternalFolder(url: url, name: name, deviceID: deviceID, password: encryptionPassword)
+                    await store.refresh()
                 } else {
                     _ = try await store.addLocalExternalFolder(url: url, name: name)
                 }

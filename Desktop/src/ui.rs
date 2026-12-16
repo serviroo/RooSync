@@ -1373,7 +1373,8 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             Command::SyncAll => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
-                    client.do_request("POST", "/rest/db/scan", None)?;
+                    roosync::transfers::report_current_network(&client, true);
+                    client.do_request("POST", "/rest/roosync/v1/scan", None)?;
                     Ok(())
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
@@ -1399,7 +1400,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             Command::RescanFolder(id) => {
                 let outcome = (|| -> Result<(), String> {
                     let client = roosync::syncconfig::open_cached_syncthing()?;
-                    client.do_request("POST", &format!("/rest/db/scan?folder={}", roosync::status::url_escape(&id)), None)?;
+                    client.do_request("POST", &format!("/rest/roosync/v1/scan?folder={}", roosync::status::url_escape(&id)), None)?;
                     Ok(())
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
@@ -1498,7 +1499,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 } else {
                     send(&tx, Event::ConflictResolved { folder_id: folder_id.clone(), path: conflict.path.clone() });
                     if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
-                        let _ = client.do_request("POST", &format!("/rest/db/scan?folder={}", roosync::status::url_escape(&folder_id)), None);
+                        let _ = client.do_request("POST", &format!("/rest/roosync/v1/scan?folder={}", roosync::status::url_escape(&folder_id)), None);
                     }
                 }
                 caches.scan_seqs.insert(folder_id, -1);
@@ -1562,7 +1563,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                             ctx2.request_repaint();
                         }
                     } else if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
-                        let _ = client.do_request("POST", &format!("/rest/db/scan?folder={}", roosync::status::url_escape(&id)), None);
+                        let _ = client.do_request("POST", &format!("/rest/roosync/v1/scan?folder={}", roosync::status::url_escape(&id)), None);
                         let _ = self2.send(Command::QuickRefresh);
                     }
                 });

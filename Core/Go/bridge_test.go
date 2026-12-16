@@ -29,7 +29,7 @@ func TestAllocateEphemeralAPIAddress(t *testing.T) {
 }
 
 func TestClampedMemoryLimitMB(t *testing.T) {
-	cases := map[int]int{0: 24, 23: 24, 24: 24, 80: 80, 256: 256, 300: 256}
+	cases := map[int]int{0: 24, 23: 24, 24: 24, 80: 80, 160: 160, 256: 256, 300: 256}
 	for input, expected := range cases {
 		if got := clampedMemoryLimitMB(input); got != expected {
 			t.Fatalf("clampedMemoryLimitMB(%d) = %d, expected %d", input, got, expected)
