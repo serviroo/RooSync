@@ -1,3 +1,4 @@
+use crate::http_keepalive::{read_keepalive_http, KeepAliveErr};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read;
@@ -219,7 +220,9 @@ pub fn load_gui_config(path: &str) -> Result<GuiConfig, String> {
     Ok(config)
 }
 
-static CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, Option<std::time::SystemTime>, u64, String, String, bool), Arc<RestClient>>>> = OnceLock::new();
+type ClientCacheEntry = ((String, String, bool, PathBuf), Arc<RestClient>);
+
+static CLIENT_CACHE: OnceLock<Mutex<HashMap<String, ClientCacheEntry>>> = OnceLock::new();
 
 pub fn invalidate_config_cache() {
     if let Some(lock) = CONFIG_PATH_CACHE.get() {
@@ -236,20 +239,25 @@ pub fn invalidate_config_cache() {
 pub fn open_cached_syncthing() -> Result<Arc<RestClient>, String> {
     let path = syncthing_config_path()?;
     let config = load_gui_config(&path)?;
-    let meta = std::fs::metadata(&path).ok();
-    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-    let len = meta.map(|m| m.len()).unwrap_or(0);
-    let key = (path.clone(), mtime, len, config.address.clone(), config.api_key.clone(), config.tls);
+    let sig = (config.address.clone(), config.api_key.clone(), config.tls, config.config_dir.clone());
     {
         let guard = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-        if let Some(client) = guard.get(&key) {
-            return Ok(client.clone());
+        if let Some((cached_sig, client)) = guard.get(&path) {
+            if *cached_sig == sig {
+                return Ok(client.clone());
+            }
         }
     }
     let client = Arc::new(new_rest_client(&config)?);
     let mut guard = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-    guard.insert(key, client.clone());
+    guard.insert(path, (sig, client.clone()));
     Ok(client)
+}
+
+struct PooledTlsStream {
+    stream: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+    last_used: std::time::Instant,
+    gen: u64,
 }
 
 fn build_agent(timeout_secs: u64) -> ureq::Agent {
@@ -269,7 +277,9 @@ pub struct RestClient {
     pub unix_socket: Option<String>,
     agent: ureq::Agent,
     long_poll_agent: ureq::Agent,
-    tls_cache: Mutex<Option<(Option<std::time::SystemTime>, u64, Arc<rustls::ClientConfig>)>>,
+    tls_cache: Mutex<Option<(Vec<u8>, Arc<rustls::ClientConfig>, u64)>>,
+    tls_pool: Mutex<Option<PooledTlsStream>>,
+    tls_gen: std::sync::atomic::AtomicU64,
 }
 
 pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
@@ -289,6 +299,8 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
             agent,
             long_poll_agent,
             tls_cache: Mutex::new(None),
+            tls_pool: Mutex::new(None),
+            tls_gen: std::sync::atomic::AtomicU64::new(0),
         });
     }
     let (host_raw, port) = match config.address.rsplit_once(':') {
@@ -321,6 +333,8 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
         agent,
         long_poll_agent,
         tls_cache: Mutex::new(None),
+        tls_pool: Mutex::new(None),
+        tls_gen: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -530,22 +544,43 @@ pub fn pinned_leaf_der(config_dir: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 impl RestClient {
-    fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+    fn invalidate_tls_cache(&self) {
+        let mut guard = self.tls_cache.lock().unwrap();
+        let mut pool = self.tls_pool.lock().unwrap();
+        self.tls_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *pool = None;
+        *guard = None;
+    }
+
+    fn tls_config(&self) -> Result<(Arc<rustls::ClientConfig>, u64), String> {
         let cert_path = self.config_dir.join("https-cert.pem");
-        let meta = std::fs::metadata(&cert_path).ok();
-        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let len = meta.map(|m| m.len()).unwrap_or(0);
+        let cert_bytes = match std::fs::read(&cert_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.invalidate_tls_cache();
+                return Err("the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into());
+            }
+            Err(e) => {
+                self.invalidate_tls_cache();
+                return Err(format!("could not read the Syncthing GUI certificate: {}", e));
+            }
+        };
         {
             let guard = self.tls_cache.lock().unwrap();
-            if let Some((cached_mtime, cached_len, config)) = &*guard {
-                if *cached_mtime == mtime && *cached_len == len && mtime.is_some() {
-                    return Ok(config.clone());
+            if let Some((cached_bytes, config, cached_gen)) = &*guard {
+                if *cached_bytes == cert_bytes {
+                    return Ok((config.clone(), *cached_gen));
                 }
             }
         }
-        let leaf = match pinned_leaf_der(&self.config_dir)? {
-            Some(leaf) => leaf,
-            None => return Err("the Syncthing GUI uses TLS but its certificate is missing from the configuration directory".into()),
+        let mut cursor = std::io::Cursor::new(&cert_bytes);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cursor).filter_map(|c| c.ok()).collect();
+        let leaf = match certs.first() {
+            Some(cert) => cert.as_ref().to_vec(),
+            None => {
+                self.invalidate_tls_cache();
+                return Err(format!("the Syncthing GUI certificate {} is not valid PEM", cert_path.display()));
+            }
         };
         let provider = rustls::crypto::ring::default_provider();
         let verifier = PinnedLeafVerifier { leaf, algorithms: provider.signature_verification_algorithms };
@@ -557,25 +592,148 @@ impl RestClient {
             .with_no_client_auth();
         let shared = Arc::new(config);
         let mut guard = self.tls_cache.lock().unwrap();
-        *guard = Some((mtime, len, shared.clone()));
-        Ok(shared)
+        let mut pool = self.tls_pool.lock().unwrap();
+        let gen = self.tls_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        *pool = None;
+        *guard = Some((cert_bytes, shared.clone(), gen));
+        Ok((shared, gen))
+    }
+
+    fn return_tls_to_pool(
+        &self,
+        stream: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+        gen: u64,
+    ) {
+        let mut pool = self.tls_pool.lock().unwrap();
+        if self.tls_gen.load(std::sync::atomic::Ordering::Acquire) == gen {
+            *pool = Some(PooledTlsStream {
+                stream,
+                last_used: std::time::Instant::now(),
+                gen,
+            });
+        }
+    }
+
+    fn connect_tls(&self, timeout: Duration) -> Result<(rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>, u64), String> {
+        let hostport = self.base.trim_start_matches("https://");
+        let mut stream = std::net::TcpStream::connect(hostport)
+            .map_err(|e| format!("the Syncthing GUI did not answer on loopback: {}", e))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let (config, gen) = self.tls_config()?;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost")
+            .map_err(|_| "invalid server name".to_string())?
+            .to_owned();
+        let mut conn = rustls::ClientConnection::new(config, server_name)
+            .map_err(|e| format!("TLS setup failed: {}", e))?;
+        while conn.is_handshaking() {
+            conn.complete_io(&mut stream)
+                .map_err(|e| format!("the Syncthing GUI TLS handshake failed: {}", e))?;
+        }
+        Ok((rustls::StreamOwned::new(conn, stream), gen))
+    }
+
+    fn pool_can_checkout(method: &str, entry_gen: u64, current_gen: u64, age: Duration) -> bool {
+        (method == "GET" || method == "HEAD") && entry_gen == current_gen && age < Duration::from_secs(25)
+    }
+
+    fn pool_can_retry(method: &str, err: &KeepAliveErr) -> bool {
+        (method == "GET" || method == "HEAD")
+            && matches!(err, KeepAliveErr::StaleBeforeResponse | KeepAliveErr::WriteFailed)
     }
 
     fn do_tls(&self, method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> RestOutcome {
-        let hostport = self.base.trim_start_matches("https://").to_string();
-        let stream = std::net::TcpStream::connect(&hostport);
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
+        if timeout > Duration::from_secs(10) {
+            let hostport = self.base.trim_start_matches("https://").to_string();
+            let stream = match std::net::TcpStream::connect(&hostport) {
+                Ok(s) => s,
+                Err(e) => return RestOutcome::Failed(format!("the Syncthing GUI did not answer on loopback: {}", e)),
+            };
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            return self.exchange_tls(stream, method, path, body);
+        }
+        let (_, current_gen) = match self.tls_config() {
+            Ok(v) => v,
+            Err(e) => return RestOutcome::Failed(e),
         };
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        self.exchange_tls(stream, method, path, body)
+        let pooled = if method == "GET" || method == "HEAD" {
+            let mut guard = self.tls_pool.lock().unwrap();
+            match guard.take() {
+                Some(entry) if Self::pool_can_checkout(method, entry.gen, current_gen, entry.last_used.elapsed()) => Some(entry),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(mut entry) = pooled {
+            let _ = entry.stream.sock.set_read_timeout(Some(timeout));
+            let _ = entry.stream.sock.set_write_timeout(Some(timeout));
+            match self.exchange_keepalive(&mut entry.stream, method, path, body) {
+                Ok((outcome, reusable)) => {
+                    if reusable {
+                        self.return_tls_to_pool(entry.stream, entry.gen);
+                    }
+                    return outcome;
+                }
+                Err(ref err) if Self::pool_can_retry(method, err) => {}
+                Err(KeepAliveErr::Other(msg)) => return RestOutcome::Failed(msg),
+                Err(_) => return RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into()),
+            }
+        }
+        let (mut tls, conn_gen) = match self.connect_tls(timeout) {
+            Ok(v) => v,
+            Err(e) => return RestOutcome::Failed(e),
+        };
+        match self.exchange_keepalive(&mut tls, method, path, body) {
+            Ok((outcome, reusable)) => {
+                if reusable {
+                    self.return_tls_to_pool(tls, conn_gen);
+                }
+                outcome
+            }
+            Err(KeepAliveErr::WriteFailed) | Err(KeepAliveErr::StaleBeforeResponse) => {
+                RestOutcome::Failed("the Syncthing GUI did not answer on loopback".into())
+            }
+            Err(KeepAliveErr::Other(msg)) => RestOutcome::Failed(msg),
+        }
+    }
+
+    fn exchange_keepalive<S: std::io::Read + std::io::Write>(
+        &self,
+        tls: &mut rustls::StreamOwned<rustls::ClientConnection, S>,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(RestOutcome, bool), KeepAliveErr> {
+        use std::io::Write;
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {}\r\nConnection: keep-alive\r\n",
+            method, path, self.api_key
+        );
+        if let Some(data) = body {
+            let _ = write!(request, "Content-Type: application/json\r\nContent-Length: {}\r\n", data.len());
+        }
+        request.push_str("\r\n");
+        if tls.write_all(request.as_bytes()).is_err() {
+            return Err(KeepAliveErr::WriteFailed);
+        }
+        if let Some(data) = body {
+            if tls.write_all(data).is_err() {
+                return Err(KeepAliveErr::WriteFailed);
+            }
+        }
+        if tls.flush().is_err() {
+            return Err(KeepAliveErr::WriteFailed);
+        }
+        read_keepalive_http(tls, method)
     }
 
     fn exchange_tls<S: std::io::Read + std::io::Write>(&self, mut stream: S, method: &str, path: &str, body: Option<&[u8]>) -> RestOutcome {
         use std::io::Write;
-        let config = match self.tls_config() {
+        let (config, _) = match self.tls_config() {
             Ok(c) => c,
             Err(e) => return RestOutcome::Failed(e),
         };
@@ -737,4 +895,64 @@ pub fn rest_alive(config: &GuiConfig) -> bool {
 
 pub fn rest_reachable_now(client: &RestClient) -> bool {
     ping_engine(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_pool_rotation_and_retry_orders() {
+        for method in ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"] {
+            let safe = method == "GET" || method == "HEAD";
+            assert_eq!(RestClient::pool_can_checkout(method, 1, 1, Duration::from_secs(1)), safe);
+            assert!(!RestClient::pool_can_checkout(method, 1, 2, Duration::from_secs(1)));
+            assert!(!RestClient::pool_can_checkout(method, 1, 1, Duration::from_secs(30)));
+            assert_eq!(RestClient::pool_can_retry(method, &KeepAliveErr::StaleBeforeResponse), safe);
+            assert_eq!(RestClient::pool_can_retry(method, &KeepAliveErr::WriteFailed), safe);
+            assert!(!RestClient::pool_can_retry(method, &KeepAliveErr::Other("err".into())));
+        }
+
+        let dir = std::env::temp_dir().join(format!("roosync-tls-orders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = new_rest_client(&GuiConfig {
+            address: "127.0.0.1:8384".into(),
+            api_key: "k".into(),
+            tls: true,
+            config_dir: dir.clone(),
+        })
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dummy_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedLeafVerifier {
+                    leaf: vec![1, 2, 3],
+                    algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+                }))
+                .with_no_client_auth(),
+        );
+        let mk_stream = || {
+            let sock = std::net::TcpStream::connect(addr).unwrap();
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap().to_owned();
+            let conn = rustls::ClientConnection::new(dummy_cfg.clone(), server_name).unwrap();
+            rustls::StreamOwned::new(conn, sock)
+        };
+        for rotate_before_return in [false, true] {
+            let g0 = client.tls_gen.load(std::sync::atomic::Ordering::Acquire);
+            if rotate_before_return {
+                client.invalidate_tls_cache();
+                client.return_tls_to_pool(mk_stream(), g0);
+            } else {
+                client.return_tls_to_pool(mk_stream(), g0);
+                client.invalidate_tls_cache();
+            }
+            assert!(client.tls_pool.lock().unwrap().is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

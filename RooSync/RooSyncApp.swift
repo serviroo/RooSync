@@ -18,6 +18,8 @@ enum LifecycleLog {
     private static let maximumBytes = 64 * 1024
     private static let launchedKey = "lifecyclePreviouslyLaunched"
     private static let cleanShutdownKey = "lifecycleCleanShutdown"
+    nonisolated(unsafe) private static let timestampFormatter = ISO8601DateFormatter()
+    nonisolated(unsafe) private static var cachedURL: URL?
 
     static func noteLaunch() {
         let defaults = UserDefaults.standard
@@ -40,9 +42,10 @@ enum LifecycleLog {
     }
 
     static func write(_ message: String) {
-        let timestamp = ISO8601DateFormatter().string(from: Date())
-        let data = Data("\(timestamp) \(message)\n".utf8)
+        let now = Date()
         queue.async {
+            let timestamp = timestampFormatter.string(from: now)
+            let data = Data("\(timestamp) \(message)\n".utf8)
             append(data)
         }
     }
@@ -57,28 +60,32 @@ enum LifecycleLog {
 
     private static func append(_ data: Data) {
         guard let url = preparedFileURL() else { return }
-        let existing = (try? Data(contentsOf: url)) ?? Data()
-        if existing.count + data.count > maximumBytes {
-            var bytes = [UInt8](existing) + [UInt8](data)
-            if bytes.count > maximumBytes {
-                bytes = Array(bytes.suffix(maximumBytes))
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            if let size = try? handle.seekToEnd(), size + UInt64(data.count) <= UInt64(maximumBytes) {
+                try? handle.write(contentsOf: data)
+                return
             }
-            if let newline = bytes.firstIndex(of: 0x0A), newline + 1 < bytes.count {
-                bytes = Array(bytes[(newline + 1)...])
-            }
-            try? Data(bytes).write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: url.path
-            )
-            return
         }
-        guard let handle = try? FileHandle(forWritingTo: url), (try? handle.seekToEnd()) != nil else { return }
-        defer { try? handle.close() }
-        try? handle.write(contentsOf: data)
+        let existing = (try? Data(contentsOf: url)) ?? Data()
+        var bytes = [UInt8](existing) + [UInt8](data)
+        if bytes.count > maximumBytes {
+            bytes = Array(bytes.suffix(maximumBytes))
+        }
+        if let newline = bytes.firstIndex(of: 0x0A), newline + 1 < bytes.count {
+            bytes = Array(bytes[(newline + 1)...])
+        }
+        try? Data(bytes).write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
     }
 
     private static func preparedFileURL() -> URL? {
+        if let cachedURL, FileManager.default.fileExists(atPath: cachedURL.path) {
+            return cachedURL
+        }
         let fileManager = FileManager.default
         guard let applicationSupport = fileManager.urls(
             for: .applicationSupportDirectory,
@@ -101,6 +108,7 @@ enum LifecycleLog {
                 [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
                 ofItemAtPath: file.path
             )
+            cachedURL = file
             return file
         } catch {
             return nil

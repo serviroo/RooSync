@@ -15,18 +15,33 @@ struct RooSyncStatusProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (RooSyncStatusEntry) -> Void) {
-        completion(entry())
+        completion(entry(at: Date()))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<RooSyncStatusEntry>) -> Void) {
-        let current = entry()
-        completion(Timeline(entries: [current], policy: .after(Date().addingTimeInterval(30 * 60))))
+        let now = Date()
+        let current = entry(at: now)
+        var entries = [current]
+        if !current.transferStateStale,
+           let snapshotDate = current.snapshotDate {
+            let expiryDate = snapshotDate.addingTimeInterval(31)
+            if expiryDate > now {
+                entries.append(RooSyncStatusEntry(
+                    date: expiryDate,
+                    pendingCount: current.pendingCount,
+                    lastConfirmedAt: current.lastConfirmedAt,
+                    snapshotDate: current.snapshotDate,
+                    transferStateStale: true
+                ))
+            }
+        }
+        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(30 * 60))))
     }
 
-    private func entry() -> RooSyncStatusEntry {
+    private func entry(at date: Date) -> RooSyncStatusEntry {
         let snapshot = SharedSnapshotStore.loadWidgetSnapshot()
         return RooSyncStatusEntry(
-            date: Date(),
+            date: date,
             pendingCount: snapshot?.pendingCount ?? 0,
             lastConfirmedAt: snapshot?.lastConfirmedAt,
             snapshotDate: snapshot?.generatedAt,
@@ -58,7 +73,7 @@ struct RooSyncStatusWidgetView: View {
                 Text("Snapshot \(snapshot.formatted(date: .omitted, time: .shortened))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                if entry.transferStateStale || Date().timeIntervalSince(snapshot) > 30 {
+                if entry.transferStateStale || entry.date.timeIntervalSince(snapshot) > 30 {
                     Text("Snapshot is stale")
                         .font(.caption2)
                         .foregroundStyle(.orange)

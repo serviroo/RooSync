@@ -847,6 +847,16 @@ final class RooSyncUITests: XCTestCase {
         openFolder("notes+work", in: app)
         assertFolderScreen("Plus ID E2E Folder", in: app)
         XCTAssertFalse(app.navigationBars["Share folder"].exists)
+        let transferPicker = app.descendants(matching: .any).matching(identifier: "transfer-order-picker").firstMatch
+        XCTAssertTrue(scrollToReveal(transferPicker, in: app))
+        if !folderListShown {
+            backButton(in: app).tap()
+            XCTAssertTrue(app.navigationBars["RooSync"].waitForExistence(timeout: 15))
+            openE2EFolder(in: app)
+            assertFolderScreen("RooSync E2E Vault", in: app)
+            let vaultPicker = app.descendants(matching: .any).matching(identifier: "transfer-order-picker").firstMatch
+            XCTAssertTrue(scrollToReveal(vaultPicker, in: app))
+        }
     }
 
     @MainActor

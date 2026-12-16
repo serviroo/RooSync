@@ -2100,7 +2100,7 @@ fi
 echo "testing binary: $BIN_OUT ($(stat -c %y "$BIN_OUT" | cut -d. -f1))"
 cp "$BIN_OUT" "$OUTER_TMP/roosync"
 ENGINE_CACHE="$ROOT_OUTER/.build/desktop-engine-cache"
-ENGINE_INPUTS="$(cat "$ROOT_OUTER/Core/DesktopAPI/roosync.go" "$ROOT_OUTER/Core/Pairing/invite.go" "$ROOT_OUTER/Core/syncthing-close-on-network-change.patch" "$ROOT_OUTER/Core/syncthing-profile-transactions.patch" "$ROOT_OUTER/Core/syncthing-transfers.patch" "$ROOT_OUTER/Core/Transfers/lib/api/roosync_transfers.go" "$ROOT_OUTER/Core/Transfers/lib/api/roosync_offers.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync.go" "$ROOT_OUTER/Core/Transfers/lib/model/roosync_pressure.go" "$ROOT_OUTER/Core/Transfers/lib/connections/roosync.go" "$ROOT_OUTER/Scripts/prepare-transfers.sh" "$ROOT_OUTER/Scripts/build-desktop-engine.sh" | sha256sum | cut -d' ' -f1)"
+ENGINE_INPUTS="$({ find "$ROOT_OUTER/Core" -type f -print0 | LC_ALL=C sort -z; printf '%s\0%s\0' "$ROOT_OUTER/Scripts/prepare-transfers.sh" "$ROOT_OUTER/Scripts/build-desktop-engine.sh"; } | while IFS= read -r -d '' f; do printf '%s\0%s\0' "${f#"$ROOT_OUTER"/}" "$(wc -c < "$f")"; cat "$f"; done | sha256sum | cut -d' ' -f1)"
 mkdir -p "$ENGINE_CACHE"
 if [ ! -x "$ENGINE_CACHE/syncthing" ] || [ "$(cat "$ENGINE_CACHE/inputs.sha" 2>/dev/null)" != "$ENGINE_INPUTS" ]; then
 	FRESH="$ENGINE_CACHE/.build-$RANDOM-$RANDOM"

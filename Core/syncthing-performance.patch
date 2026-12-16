@@ -1,0 +1,356 @@
+diff --git a/internal/db/sqlite/db_folderdb.go b/internal/db/sqlite/db_folderdb.go
+index 97039b3..81ab0b6 100644
+--- a/internal/db/sqlite/db_folderdb.go
++++ b/internal/db/sqlite/db_folderdb.go
+@@ -88,6 +88,7 @@ func (s *DB) getFolderDB(folder string, create bool) (*folderDB, error) {
+ 	if err != nil {
+ 		return nil, wrap(err)
+ 	}
++	fdb.writeGen.Store((s.nextFolderEpoch.Add(1) << 32) | 1)
+ 	s.folderDBs[folder] = fdb
+ 	return fdb, nil
+ }
+diff --git a/internal/db/sqlite/db_open.go b/internal/db/sqlite/db_open.go
+index 000ba00..24fd87d 100644
+--- a/internal/db/sqlite/db_open.go
++++ b/internal/db/sqlite/db_open.go
+@@ -13,6 +13,7 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/syncthing/syncthing/internal/db"
+@@ -44,9 +45,10 @@ type DB struct {
+ 	pathBase        string
+ 	deleteRetention time.Duration
+ 
+-	folderDBsMut   sync.RWMutex
+-	folderDBs      map[string]*folderDB
+-	folderDBOpener func(folder, path string, deleteRetention time.Duration) (*folderDB, error)
++	folderDBsMut    sync.RWMutex
++	folderDBs       map[string]*folderDB
++	folderDBOpener  func(folder, path string, deleteRetention time.Duration) (*folderDB, error)
++	nextFolderEpoch atomic.Uint64
+ }
+ 
+ var _ db.DB = (*DB)(nil)
+@@ -83,7 +85,8 @@ func Open(path string, opts ...Option) (*DB, error) {
+ 	initTmpDir(path)
+ 
+ 	mainPath := filepath.Join(path, "main.db")
+-	mainBase, err := openBase(mainPath, maxOpenConns, maxIdleConns, pragmas, schemas, migrations)
++	openLimit, idleLimit := rooPoolLimits()
++	mainBase, err := openBase(mainPath, openLimit, idleLimit, pragmas, schemas, migrations)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/db/sqlite/db_open_cgo.go b/internal/db/sqlite/db_open_cgo.go
+index be3515f..726b6d9 100644
+--- a/internal/db/sqlite/db_open_cgo.go
++++ b/internal/db/sqlite/db_open_cgo.go
+@@ -14,5 +14,5 @@ import (
+ 
+ const (
+ 	dbDriver      = "sqlite3"
+-	commonOptions = "_fk=true&_rt=true&_sync=1&_txlock=immediate"
++	commonOptions = "_fk=true&_rt=true&_sync=1&_busy_timeout=5000&_cache_size=-4096&_txlock=immediate"
+ )
+diff --git a/internal/db/sqlite/db_open_nocgo.go b/internal/db/sqlite/db_open_nocgo.go
+index 853f9ed..fb70ca0 100644
+--- a/internal/db/sqlite/db_open_nocgo.go
++++ b/internal/db/sqlite/db_open_nocgo.go
+@@ -15,7 +15,7 @@ import (
+ 
+ const (
+ 	dbDriver      = "sqlite"
+-	commonOptions = "_pragma=foreign_keys(1)&_pragma=recursive_triggers(1)&_pragma=synchronous(1)&_txlock=immediate"
++	commonOptions = "_pragma=foreign_keys(1)&_pragma=recursive_triggers(1)&_pragma=synchronous(1)&_pragma=busy_timeout(5000)&_pragma=temp_store(2)&_pragma=cache_size(-8192)&_txlock=immediate"
+ )
+ 
+ func init() {
+diff --git a/internal/db/sqlite/db_service.go b/internal/db/sqlite/db_service.go
+index 184b633..2c9a8aa 100644
+--- a/internal/db/sqlite/db_service.go
++++ b/internal/db/sqlite/db_service.go
+@@ -226,6 +226,7 @@ func garbageCollectOldDeletedLocked(ctx context.Context, fdb *folderDB) error {
+ 	// them) and they were deleted more than MaxDeletedFileAge ago.
+ 	// Keep the local high-water mark reachable by the index sender.
+ 	l.DebugContext(ctx, "Forgetting deleted files", "retention", fdb.deleteRetention)
++	fdb.bumpWriteGen()
+ 	res, err := fdb.stmt(`
+ 		DELETE FROM files
+ 		WHERE deleted
+@@ -236,6 +237,7 @@ func garbageCollectOldDeletedLocked(ctx context.Context, fdb *folderDB) error {
+ 				SELECT sequence FROM indexids WHERE device_idx = {{.LocalDeviceIdx}}
+ 			)
+ 	`).Exec(recvEncModified, time.Now().Add(-fdb.deleteRetention).UnixNano())
++	fdb.bumpWriteGen()
+ 	if err != nil {
+ 		return wrap(err)
+ 	}
+diff --git a/internal/db/sqlite/folderdb_counts.go b/internal/db/sqlite/folderdb_counts.go
+index e7394d8..97a74fe 100644
+--- a/internal/db/sqlite/folderdb_counts.go
++++ b/internal/db/sqlite/folderdb_counts.go
+@@ -77,32 +77,7 @@ func (s *folderDB) needSizeLocal() (db.Counts, error) {
+ }
+ 
+ func (s *folderDB) needSizeRemote(device protocol.DeviceID) (db.Counts, error) {
+-	var res []countsRow
+-	// See neededGlobalFilesRemote for commentary as that is the same query without summing
+-	if err := s.stmt(`
+-		SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
+-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND NOT g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND NOT EXISTS (
+-			SELECT 1 FROM FILES f
+-			INNER JOIN devices d ON d.idx = f.device_idx
+-			WHERE f.name_idx = g.name_idx AND f.version_idx = g.version_idx AND d.device_id = ?
+-		)
+-		GROUP BY g.type, g.local_flags, g.deleted
+-
+-		UNION ALL
+-
+-		SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
+-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND EXISTS (
+-			SELECT 1 FROM FILES f
+-			INNER JOIN devices d ON d.idx = f.device_idx
+-			WHERE f.name_idx = g.name_idx AND d.device_id = ? AND NOT f.deleted AND f.local_flags & {{.LocalInvalidFlags}} = 0
+-		)
+-		GROUP BY g.type, g.local_flags, g.deleted
+-	`).Select(&res, device.String(),
+-		device.String()); err != nil {
+-		return db.Counts{}, wrap(err)
+-	}
+-
+-	return summarizeCounts(res), nil
++	return s.rooNeedSizeRemote(device)
+ }
+ 
+ func summarizeCounts(res []countsRow) db.Counts {
+diff --git a/internal/db/sqlite/folderdb_indexid.go b/internal/db/sqlite/folderdb_indexid.go
+index 1a4f693..31a2814 100644
+--- a/internal/db/sqlite/folderdb_indexid.go
++++ b/internal/db/sqlite/folderdb_indexid.go
+@@ -50,14 +50,17 @@ func (s *folderDB) GetIndexID(device protocol.DeviceID) (protocol.IndexID, error
+ 		// to find the max sequence of local files if there already exist
+ 		// any.
+ 		id := protocol.NewIndexID()
++		s.bumpWriteGen()
+ 		if _, err := s.stmt(`
+ 			INSERT INTO indexids (device_idx, index_id, sequence)
+ 				SELECT {{.LocalDeviceIdx}}, ?, COALESCE(MAX(sequence), 0) FROM files
+ 				WHERE device_idx = {{.LocalDeviceIdx}}
+ 			ON CONFLICT DO UPDATE SET index_id = ?
+ 		`).Exec(indexIDToHex(id), indexIDToHex(id)); err != nil {
++			s.bumpWriteGen()
+ 			return 0, wrap(err, "insert")
+ 		}
++		s.bumpWriteGen()
+ 		return id, nil
+ 	}
+ 
+@@ -73,18 +76,22 @@ func (s *folderDB) SetIndexID(device protocol.DeviceID, id protocol.IndexID) err
+ 		return wrap(err, "device idx")
+ 	}
+ 
++	s.bumpWriteGen()
+ 	if _, err := s.stmt(`
+ 		INSERT OR REPLACE INTO indexids (device_idx, index_id, sequence) values (?, ?, 0)
+ 	`).Exec(deviceIdx, indexIDToHex(id)); err != nil {
+ 		return wrap(err, "insert")
+ 	}
++	s.bumpWriteGen()
+ 	return nil
+ }
+ 
+ func (s *folderDB) DropAllIndexIDs() error {
+ 	s.updateLock.Lock()
+ 	defer s.updateLock.Unlock()
++	s.bumpWriteGen()
+ 	_, err := s.stmt(`DELETE FROM indexids`).Exec()
++	s.bumpWriteGen()
+ 	return wrap(err)
+ }
+ 
+diff --git a/internal/db/sqlite/folderdb_open.go b/internal/db/sqlite/folderdb_open.go
+index 6b5da57..35d30d4 100644
+--- a/internal/db/sqlite/folderdb_open.go
++++ b/internal/db/sqlite/folderdb_open.go
+@@ -8,6 +8,7 @@ package sqlite
+ 
+ import (
+ 	"fmt"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/syncthing/syncthing/lib/protocol"
+@@ -20,6 +21,7 @@ type folderDB struct {
+ 
+ 	localDeviceIdx  int64
+ 	deleteRetention time.Duration
++	writeGen        atomic.Uint64
+ }
+ 
+ func openFolderDB(folder, path string, deleteRetention time.Duration) (*folderDB, error) {
+@@ -38,7 +40,8 @@ func openFolderDB(folder, path string, deleteRetention time.Duration) (*folderDB
+ 		"sql/migrations/folder/*",
+ 	}
+ 
+-	base, err := openBase(path, maxOpenConns, maxIdleConns, pragmas, schemas, migrations)
++	openLimit, idleLimit := rooPoolLimits()
++	base, err := openBase(path, openLimit, idleLimit, pragmas, schemas, migrations)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -55,6 +58,11 @@ func openFolderDB(folder, path string, deleteRetention time.Duration) (*folderDB
+ 	// numbers, and will never change
+ 	fdb.localDeviceIdx, _ = fdb.deviceIdxLocked(protocol.LocalDeviceID)
+ 	fdb.tplInput["LocalDeviceIdx"] = fdb.localDeviceIdx
++	if err := fdb.initRooSyncIndexes(); err != nil {
++		_ = fdb.Close()
++		return nil, err
++	}
++	fdb.writeGen.Store(1)
+ 
+ 	return fdb, nil
+ }
+diff --git a/internal/db/sqlite/folderdb_update.go b/internal/db/sqlite/folderdb_update.go
+index ea95fc0..6928a70 100644
+--- a/internal/db/sqlite/folderdb_update.go
++++ b/internal/db/sqlite/folderdb_update.go
+@@ -176,9 +176,11 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
+ 		}
+ 	}
+ 
++	s.bumpWriteGen()
+ 	if err := tx.Commit(); err != nil {
+ 		return wrap(err)
+ 	}
++	s.bumpWriteGen()
+ 
+ 	s.periodicCheckpointLocked(fs)
+ 	return nil
+@@ -209,7 +211,10 @@ func (s *folderDB) DropDevice(device protocol.DeviceID) error {
+ 		return wrap(err)
+ 	}
+ 
+-	return wrap(tx.Commit())
++	s.bumpWriteGen()
++	err = tx.Commit()
++	s.bumpWriteGen()
++	return wrap(err)
+ }
+ 
+ func (s *folderDB) DropAllFiles(device protocol.DeviceID) error {
+@@ -250,7 +255,10 @@ func (s *folderDB) DropAllFiles(device protocol.DeviceID) error {
+ 	if n, err := result.RowsAffected(); err == nil && n == 0 {
+ 		// The delete affected no rows, so we don't need to redo the entire
+ 		// global/need calculation.
+-		return wrap(tx.Commit())
++		s.bumpWriteGen()
++		err = tx.Commit()
++		s.bumpWriteGen()
++		return wrap(err)
+ 	}
+ 
+ 	// Recalc global for the entire folder
+@@ -258,7 +266,10 @@ func (s *folderDB) DropAllFiles(device protocol.DeviceID) error {
+ 	if err := s.recalcGlobalForFolder(txp); err != nil {
+ 		return wrap(err)
+ 	}
+-	return wrap(tx.Commit())
++	s.bumpWriteGen()
++	err = tx.Commit()
++	s.bumpWriteGen()
++	return wrap(err)
+ }
+ 
+ func (s *folderDB) DropFilesNamed(device protocol.DeviceID, names []string) error {
+@@ -304,7 +315,10 @@ func (s *folderDB) DropFilesNamed(device protocol.DeviceID, names []string) erro
+ 		}
+ 	}
+ 
+-	return wrap(tx.Commit())
++	s.bumpWriteGen()
++	err = tx.Commit()
++	s.bumpWriteGen()
++	return wrap(err)
+ }
+ 
+ func (s *folderDB) blockIndexEmpty() (bool, error) {
+diff --git a/lib/model/model.go b/lib/model/model.go
+index 1457a2f..6bfafaf 100644
+--- a/lib/model/model.go
++++ b/lib/model/model.go
+@@ -178,6 +178,8 @@ type model struct {
+ 	indexHandlers                  *serviceMap[protocol.DeviceID, *indexHandlerRegistry]
+ 	rooNetworkMetered              bool
+ 	rooAnnouncements               map[protocol.DeviceID]map[string]*clusterConfigDeviceInfo
++	rooCompletionMut               sync.RWMutex
++	rooCompletionCache             map[rooCompletionKey]rooCompletionEntry
+ 
+ 	// for testing only
+ 	foldersRunning atomic.Int32
+@@ -256,6 +258,7 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
+ 		indexHandlers:                  newServiceMap[protocol.DeviceID, *indexHandlerRegistry](evLogger),
+ 		rooNetworkMetered:              true,
+ 		rooAnnouncements:               make(map[protocol.DeviceID]map[string]*clusterConfigDeviceInfo),
++		rooCompletionCache:             make(map[rooCompletionKey]rooCompletionEntry),
+ 	}
+ 	for devID, cfg := range cfg.Devices() {
+ 		m.deviceStatRefs[devID] = stats.NewDeviceStatisticsReference(db.NewTyped(sdb, "devicestats/"+devID.String()))
+@@ -934,7 +937,7 @@ func (m *model) folderCompletion(device protocol.DeviceID, folder string) (Folde
+ 	downloaded := m.deviceDownloads[device].BytesDownloaded(folder)
+ 	m.mut.RUnlock()
+ 
+-	need, err := m.sdb.CountNeed(folder, device)
++	need, seq, glob, err := m.rooCachedCompletionData(folder, device)
+ 	if err != nil {
+ 		return FolderCompletion{}, err
+ 	}
+@@ -943,15 +946,6 @@ func (m *model) folderCompletion(device protocol.DeviceID, folder string) (Folde
+ 	if need.Bytes < 0 {
+ 		need.Bytes = 0
+ 	}
+-
+-	seq, err := m.sdb.GetDeviceSequence(folder, device)
+-	if err != nil {
+-		return FolderCompletion{}, err
+-	}
+-	glob, err := m.sdb.CountGlobal(folder)
+-	if err != nil {
+-		return FolderCompletion{}, err
+-	}
+ 	comp := newFolderCompletion(glob, need, seq, state)
+ 
+ 	l.Debugf("%v Completion(%s, %q): %v", m, device, folder, comp.Map())
+@@ -1056,7 +1050,11 @@ func (m *model) NeedFolderFiles(folder string, page, perpage int) ([]protocol.Fi
+ 		if order == config.PullOrderRandom {
+ 			order = config.PullOrderAlphabetic
+ 		}
+-		it, errFn := m.sdb.AllNeededGlobalFiles(folder, protocol.LocalDeviceID, order, 0, 0)
++		limit := 0
++		if !cfg.IgnoreDelete {
++			limit = p.toSkip + p.get + len(seen)
++		}
++		it, errFn := m.sdb.AllNeededGlobalFiles(folder, protocol.LocalDeviceID, order, limit, 0)
+ 		for f := range it {
+ 			if cfg.IgnoreDelete && f.IsDeleted() {
+ 				continue
+@@ -3022,6 +3020,7 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
+ 		toCfg, ok := toFolders[folderID]
+ 		if !ok {
+ 			// The folder was removed.
++			m.rooInvalidateCompletionCache(folderID)
+ 			m.removeFolder(fromCfg)
+ 			clusterConfigDevices.add(fromCfg.DeviceIDs())
+ 			removedFolders[fromCfg.ID] = struct{}{}
+@@ -3035,6 +3034,7 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
+ 		// This folder exists on both sides. Settings might have changed.
+ 		// Check if anything differs that requires a restart.
+ 		if !reflect.DeepEqual(fromCfg.RequiresRestartOnly(), toCfg.RequiresRestartOnly()) {
++			m.rooInvalidateCompletionCache(folderID)
+ 			if err := m.restartFolder(fromCfg, toCfg); err != nil {
+ 				m.fatal(err)
+ 				return true

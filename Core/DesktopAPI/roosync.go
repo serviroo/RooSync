@@ -17,13 +17,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/julienschmidt/httprouter"
 	"github.com/syncthing/syncthing/internal/slogutil"
 	"github.com/syncthing/syncthing/lib/config"
-	"github.com/syncthing/syncthing/lib/model"
 	"github.com/syncthing/syncthing/lib/protocol"
 	roospairing "github.com/syncthing/syncthing/lib/roospairing"
-	"github.com/syncthing/syncthing/lib/stats"
 )
 
 const rooSyncMaxBody = 32 << 10
@@ -34,125 +31,6 @@ func (c *configMuxBuilder) registerRooSync() {
 	c.HandlerFunc(http.MethodPost, "/rest/roosync/v1/share", c.postRooSyncShare)
 	c.HandlerFunc(http.MethodPost, "/rest/roosync/v1/share-batch", c.postRooSyncShareBatch)
 	c.HandlerFunc(http.MethodPost, "/rest/roosync/v1/pause", c.postRooSyncPause)
-}
-
-func (s *service) registerRooSyncService(restMux *httprouter.Router) {
-	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/ping", s.getRooSyncPing)
-	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/snapshot", s.getRooSyncSnapshot)
-}
-
-func (s *service) getRooSyncPing(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusNoContent)
-}
-
-type rooSyncSnapshot struct {
-	MyID           string                                       `json:"myID"`
-	Devices        []rooSyncDeviceSnapshot                      `json:"devices"`
-	Folders        []rooSyncFolderSnapshot                      `json:"folders"`
-	Connections    map[string]any                               `json:"connections"`
-	DeviceStats    map[protocol.DeviceID]stats.DeviceStatistics `json:"deviceStats"`
-	PendingDevices any                                          `json:"pendingDevices"`
-	PendingFolders any                                          `json:"pendingFolders"`
-	Options        rooSyncOptionsSnapshot                       `json:"options"`
-}
-
-type rooSyncDeviceSnapshot struct {
-	DeviceID        protocol.DeviceID `json:"deviceID"`
-	Name            string            `json:"name"`
-	Untrusted       bool              `json:"untrusted"`
-	Paused          bool              `json:"paused"`
-	Addresses       []string          `json:"addresses"`
-	AllowedNetworks []string          `json:"allowedNetworks"`
-}
-
-type rooSyncFolderSnapshot struct {
-	ID           string                `json:"id"`
-	Label        string                `json:"label"`
-	Path         string                `json:"path"`
-	ResolvedPath string                `json:"resolvedPath"`
-	Type         config.FolderType     `json:"type"`
-	Paused       bool                  `json:"paused"`
-	Devices      []rooSyncFolderDevice `json:"devices"`
-	Status       *model.FolderSummary  `json:"status,omitempty"`
-}
-
-type rooSyncOptionsSnapshot struct {
-	LocalAnnounceEnabled  bool `json:"localAnnounceEnabled"`
-	GlobalAnnounceEnabled bool `json:"globalAnnounceEnabled"`
-	RelaysEnabled         bool `json:"relaysEnabled"`
-	NATEnabled            bool `json:"natEnabled"`
-	MaxSendKbps           int  `json:"maxSendKbps"`
-	MaxRecvKbps           int  `json:"maxRecvKbps"`
-}
-
-func (s *service) getRooSyncSnapshot(w http.ResponseWriter, _ *http.Request) {
-	snapshot := rooSyncSnapshot{
-		MyID:           s.id.String(),
-		Devices:        []rooSyncDeviceSnapshot{},
-		Folders:        []rooSyncFolderSnapshot{},
-		Connections:    s.model.ConnectionStats(),
-		DeviceStats:    map[protocol.DeviceID]stats.DeviceStatistics{},
-		PendingDevices: map[string]any{},
-		PendingFolders: map[string]any{},
-	}
-	for _, device := range s.cfg.Devices() {
-		row := rooSyncDeviceSnapshot{
-			DeviceID:        device.DeviceID,
-			Name:            device.Name,
-			Untrusted:       device.Untrusted,
-			Paused:          device.Paused,
-			Addresses:       device.Addresses,
-			AllowedNetworks: device.AllowedNetworks,
-		}
-		if row.Addresses == nil {
-			row.Addresses = []string{}
-		}
-		if row.AllowedNetworks == nil {
-			row.AllowedNetworks = []string{}
-		}
-		snapshot.Devices = append(snapshot.Devices, row)
-	}
-	for _, folder := range s.cfg.FolderList() {
-		row := rooSyncFolderSnapshot{
-			ID:     folder.ID,
-			Label:  folder.Label,
-			Path:   folder.Path,
-			Type:   folder.Type,
-			Paused: folder.Paused,
-		}
-		if folder.FilesystemType == config.FilesystemTypeBasic {
-			row.ResolvedPath = folder.Filesystem().URI()
-		}
-		for _, device := range folder.Devices {
-			row.Devices = append(row.Devices, rooSyncFolderDevice{DeviceID: device.DeviceID})
-		}
-		if row.Devices == nil {
-			row.Devices = []rooSyncFolderDevice{}
-		}
-		if summary, err := s.fss.Summary(folder.ID); err == nil {
-			row.Status = summary
-		}
-		snapshot.Folders = append(snapshot.Folders, row)
-	}
-	if deviceStats, err := s.model.DeviceStatistics(); err == nil && deviceStats != nil {
-		snapshot.DeviceStats = deviceStats
-	}
-	if pendingDevices, err := s.model.PendingDevices(); err == nil && pendingDevices != nil {
-		snapshot.PendingDevices = pendingDevices
-	}
-	if pendingFolders, err := s.model.PendingFolders(protocol.EmptyDeviceID); err == nil && pendingFolders != nil {
-		snapshot.PendingFolders = pendingFolders
-	}
-	options := s.cfg.Options()
-	snapshot.Options = rooSyncOptionsSnapshot{
-		LocalAnnounceEnabled:  options.LocalAnnEnabled,
-		GlobalAnnounceEnabled: options.GlobalAnnEnabled,
-		RelaysEnabled:         options.RelaysEnabled,
-		NATEnabled:            options.NATEnabled,
-		MaxSendKbps:           options.MaxSendKbps,
-		MaxRecvKbps:           options.MaxRecvKbps,
-	}
-	sendJSON(w, snapshot)
 }
 
 type rooSyncPauseRequest struct {
@@ -247,10 +125,6 @@ type rooSyncFolderRow struct {
 	ResolvedPath string                `json:"resolvedPath"`
 	Type         config.FolderType     `json:"type"`
 	Devices      []rooSyncFolderDevice `json:"devices"`
-}
-
-type rooSyncFolderDevice struct {
-	DeviceID protocol.DeviceID `json:"deviceID"`
 }
 
 func (c *configMuxBuilder) getRooSyncFolders(w http.ResponseWriter, _ *http.Request) {

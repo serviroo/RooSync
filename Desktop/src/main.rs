@@ -112,7 +112,8 @@ fn print_status() -> Result<(), String> {
     println!("Peers: {} connected{}", connected_count, if connected_names.is_empty() { String::new() } else { format!(" ({})", connected_names.join(", ")) });
     for folder in &snapshot.folders {
         let label = if folder.label.is_empty() { &folder.id } else { &folder.label };
-        if let Ok(transfers) = roosync::transfers::fetch(&client, &folder.id) {
+        let transfer_opt = folder.transfer.clone().or_else(|| roosync::transfers::fetch(&client, &folder.id).ok());
+        if let Some(transfers) = transfer_opt {
             let row_connected: Vec<(String, bool)> = snapshot.devices.iter().map(|device| {
                 let connected = conns.get(&device.device_id).and_then(|c| c.get("connected")).and_then(|v| v.as_bool()).unwrap_or(false);
                 (device.device_id.clone(), connected)

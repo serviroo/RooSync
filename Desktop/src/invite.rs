@@ -111,28 +111,39 @@ pub fn valid_node_addr(ip: &std::net::IpAddr) -> Result<(), String> {
 
 pub fn canonical_device_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.bytes().any(|b| b > 127) {
-        return Err("the device ID must be plain ASCII base32".into());
+    if is_canonical_device_id(trimmed) {
+        return Ok(trimmed.to_string());
     }
-    let compacted: String = trimmed
-        .chars()
-        .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\n' | '\r'))
-        .collect();
-    if compacted.len() != 56 {
+    let mut compacted = [0u8; 56];
+    let mut len = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b > 127 {
+            return Err("the device ID must be plain ASCII base32".into());
+        }
+        if matches!(b, b'-' | b' ' | b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        if len >= 56 {
+            return Err("the device ID must be 56 base32 characters".into());
+        }
+        let upper = if b.is_ascii_lowercase() { b - 32 } else { b };
+        if !((b'A'..=b'Z').contains(&upper) || (b'2'..=b'7').contains(&upper)) {
+            return Err("the device ID contains characters outside the base32 alphabet".into());
+        }
+        compacted[len] = upper;
+        len += 1;
+    }
+    if len != 56 {
         return Err("the device ID must be 56 base32 characters".into());
     }
-    let upper = compacted.to_uppercase();
-    if !upper.bytes().all(|c| (b'A'..=b'Z').contains(&c) || (b'2'..=b'7').contains(&c)) {
-        return Err("the device ID contains characters outside the base32 alphabet".into());
-    }
-    let mut canonical = String::new();
-    for i in 0..8 {
-        if i > 0 {
-            canonical.push('-');
+    let mut out = [0u8; 63];
+    for block in 0..8 {
+        if block > 0 {
+            out[block * 8 - 1] = b'-';
         }
-        canonical.push_str(&upper[i * 7..(i + 1) * 7]);
+        out[block * 8..block * 8 + 7].copy_from_slice(&compacted[block * 7..(block + 1) * 7]);
     }
-    Ok(canonical)
+    Ok(String::from_utf8(out.to_vec()).unwrap())
 }
 
 pub fn is_canonical_device_id(id: &str) -> bool {
