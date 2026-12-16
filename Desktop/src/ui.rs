@@ -2719,7 +2719,7 @@ impl RoosyncApp {
                     ui.horizontal(|ui| {
                         ui.set_min_height(36.0);
                         let failing = row.summary == "Error" || row.detail.contains("Couldn't");
-                        let syncing = row.status.need_bytes > 0 || row.status.syncing();
+                        let syncing = !row.paused && row.status.syncing();
                         let dot = if failing {
                             destructive_color(dark)
                         } else if syncing {
@@ -2735,7 +2735,7 @@ impl RoosyncApp {
                                 ui.label(egui::RichText::new(&row.label).size(14.0).family(semibold_family()));
                                 ui.label(egui::RichText::new(&row.summary).size(12.5).color(caption_color(dark)));
                             });
-                            if syncing && row.status.need_bytes > 0 {
+                            if !row.paused && !failing && row.status.transferring() && row.status.need_bytes > 0 {
                                 ui.add(
                                     egui::ProgressBar::new(row.status.fraction_complete())
                                         .desired_height(6.0)
