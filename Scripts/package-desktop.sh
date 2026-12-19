@@ -45,6 +45,7 @@ collect_notices_for() {
 	local os=$1 arch=$2 dest=$3
 	mkdir -p "$dest"
 	cp "$ROOT/LICENSE" "$dest/RooSync-LICENSE"
+	cp "$ROOT/LICENSE-MPL-2.0" "$dest/RooSync-LICENSE-MPL-2.0"
 	local goroot golicense=""
 	goroot="$(go env GOROOT)"
 	for candidate in "$goroot/LICENSE" "$goroot/../LICENSE" "$goroot/../../LICENSE"; do

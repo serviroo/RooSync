@@ -6,7 +6,7 @@ tracking, or cloud storage. The iOS app is SwiftUI, and the official Syncthing
 Go core is embedded as a gomobile XCFramework and controlled through its local
 REST API.
 
-**Author: Roo Industries · License: MPL-2.0 · iOS 18+**
+**Author: Roo Industries · License: MITNC-1.0 (Syncthing & patches: MPL-2.0) · iOS 18+**
 
 ## Screenshots
 
@@ -377,7 +377,7 @@ measurements don't replace a comparison on the same iPhones in TestFlight.
 
 | | RooSync | Möbius Sync |
 |---|---|---|
-| Price and source | Free, open source (MPL-2.0) | Paid, proprietary |
+| Price and source | Free, source-available (MITNC-1.0; Syncthing: MPL-2.0) | Paid, proprietary |
 | Sync protocol | Official Syncthing Go core | Syncthing-based |
 | UI | Native SwiftUI | Native iOS app |
 | Background execution | Best-effort iOS scheduled windows | Subject to iOS background limits |

@@ -1,5 +1,5 @@
 // Copyright 2026 Roo Industries
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 package roosyncmobile
 

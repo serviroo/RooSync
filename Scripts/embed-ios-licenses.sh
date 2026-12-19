@@ -13,6 +13,6 @@ LICENSES_DIR="$ROOT/.build/third-party-licenses-v2.1.7"
 	printf 'App bundle not found: %s\n' "$APP_BUNDLE" >&2
 	exit 1
 }
-cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/"
+cp "$ROOT/LICENSE" "$ROOT/LICENSE-MPL-2.0" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/"
 mkdir -p "$APP_BUNDLE/third_party_licenses"
 cp -R "$LICENSES_DIR/." "$APP_BUNDLE/third_party_licenses/"
