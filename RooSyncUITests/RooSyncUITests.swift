@@ -601,7 +601,7 @@ final class RooSyncUITests: XCTestCase {
             return
         }
         attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "RooSync")
-        vaults.tap()
+        tapCenter(of: vaults, through: app)
 
         let candidate = documentManager.cells
             .matching(NSPredicate(format: "label BEGINSWITH %@", "RooSync E2E Vault"))
@@ -612,7 +612,7 @@ final class RooSyncUITests: XCTestCase {
             return
         }
         attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Vaults")
-        candidate.tap()
+        tapCenter(of: candidate, through: app)
         let open = documentManager.buttons["Open"]
         guard open.waitForExistence(timeout: 15) else {
             attachDocumentPickerDiagnostics(in: app, picker: nil, service: documentManager, state: "Open-unavailable")
@@ -622,7 +622,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 10) { open.isEnabled },
             "The picker Open button never enabled for the vault selection.")
         Thread.sleep(forTimeInterval: 2)
-        open.tap()
+        tapCenter(of: open, through: app)
 
         XCTAssertTrue(app.alerts.staticTexts["A folder with this Syncthing ID already exists."].waitForExistence(timeout: 30))
     }
@@ -1128,7 +1128,7 @@ final class RooSyncUITests: XCTestCase {
         let rooSyncAction = activities.cells.matching(NSPredicate(
             format: "identifier == %@ AND label IN %@", "shareCell", ["RooSync", "Add to RooSync"]
         )).firstMatch
-        guard rooSyncAction.waitForExistence(timeout: 20), rooSyncAction.isHittable else {
+        guard waitUntil(timeout: 20, poll: 0.25, { rooSyncAction.exists && rooSyncAction.isHittable }) else {
             return XCTFail("Files did not offer RooSync as a share destination.")
         }
         rooSyncAction.tap()
@@ -1187,7 +1187,8 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("Files did not make Browse available.")
             return false
         }
-        if !browse.isSelected { browse.tap() }
+        let screen = host.state == .runningForeground ? host : files
+        if !browse.isSelected { tapCenter(of: browse, through: screen) }
         let local = "DOC.sidebar.item.On My iPhone"
         let container = "RooSync, Container"
         let target = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", item)).firstMatch
@@ -1268,7 +1269,7 @@ final class RooSyncUITests: XCTestCase {
             guard ready else { break }
             guard let next else { return true }
             visited.insert(location)
-            next.tap()
+            tapCenter(of: next, through: screen)
         }
         attachDocumentPickerDiagnostics(in: host, picker: nil, service: files, state: "RooSync-unavailable")
         XCTFail("Could not reach \(item) inside the RooSync container in Files.")
@@ -1287,7 +1288,7 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("Files did not enable Open for the folder containing inside.md.")
             return false
         }
-        open.tap()
+        tapCenter(of: open, through: app)
         return true
     }
 
@@ -2268,10 +2269,26 @@ final class RooSyncUITests: XCTestCase {
             previous = current
         }
         guard settled else { XCTFail("The share offer did not settle on screen.", file: file, line: line); return }
-        let origin = app.coordinate(withNormalizedOffset: .zero)
-        let frame = button.frame
-        guard frame == previous, button.isHittable else { XCTFail("The share offer moved before the tap.", file: file, line: line); return }
-        origin.withOffset(CGVector(dx: frame.midX - app.frame.minX, dy: frame.midY - app.frame.minY)).tap()
+        guard button.frame == previous, button.isHittable else { XCTFail("The share offer moved before the tap.", file: file, line: line); return }
+        tapCenter(of: button, through: app)
+    }
+
+    @MainActor
+    private func tapCenter(of element: XCUIElement, through app: XCUIApplication) {
+        let frame = element.frame
+        screenPoint(CGPoint(x: frame.midX, y: frame.midY), in: app).tap()
+    }
+
+    @MainActor
+    private func screenPoint(_ point: CGPoint, in app: XCUIApplication) -> XCUICoordinate {
+        let origin = app.frame.origin
+        return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: point.x - origin.x, dy: point.y - origin.y))
+    }
+
+    @MainActor
+    private func currentFrame(of element: XCUIElement) -> CGRect {
+        guard element.exists, let snapshot = try? element.snapshot() else { return .zero }
+        return snapshot.frame
     }
 
     @MainActor
@@ -2294,11 +2311,10 @@ final class RooSyncUITests: XCTestCase {
         var towardEnd = true
         var previousEdge = CGRect.zero
         while true {
-            let row = element.exists ? element.frame : .zero
+            let row = currentFrame(of: element)
             let candidates = container.map { [$0] } ?? lists.allElementsBoundByAccessibilityElement
             let visibleLists = candidates.compactMap { list -> (list: XCUIElement, frame: CGRect)? in
-                guard list.exists else { return nil }
-                let frame = list.frame
+                let frame = currentFrame(of: list)
                 return frame.isEmpty ? nil : (list, frame)
             }
             let containing = visibleLists.first { !row.isEmpty && $0.frame.minX <= row.midX && row.midX <= $0.frame.maxX }
@@ -2308,24 +2324,26 @@ final class RooSyncUITests: XCTestCase {
                 guard remaining > 0, (container ?? lists.firstMatch).waitForExistence(timeout: remaining) else { return false }
                 continue
             }
-            let list = selected.list
             if !row.isEmpty {
                 let frame = selected.frame.intersection(app.frame)
-                let top = container == nil && nav.exists ? max(frame.minY, nav.frame.maxY) : frame.minY
-                let bottom = container == nil && bar.exists ? min(frame.maxY, bar.frame.minY) : frame.maxY
+                let navFrame = container == nil ? currentFrame(of: nav) : .zero
+                let barFrame = container == nil ? currentFrame(of: bar) : .zero
+                let top = navFrame.isEmpty ? frame.minY : max(frame.minY, navFrame.maxY)
+                let bottom = barFrame.isEmpty ? frame.maxY : min(frame.maxY, barFrame.minY)
                 let visible = fullyVisible ? row.minY >= top && row.maxY <= bottom : row.midY > top && row.midY < bottom
                 if visible && element.isHittable { return true }
                 towardEnd = row.midY >= (top + bottom) / 2
                 previousEdge = .zero
             } else {
-                let edge = list.cells.firstMatch
-                let current = edge.exists ? edge.frame : .zero
+                let current = currentFrame(of: selected.list.cells.firstMatch)
                 if !current.isEmpty && current == previousEdge { towardEnd.toggle() }
                 previousEdge = current
             }
             guard Date() < deadline else { return false }
-            let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: towardEnd ? 0.7 : 0.32))
-            let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: towardEnd ? 0.32 : 0.7))
+            let upper = CGPoint(x: selected.frame.midX, y: selected.frame.minY + selected.frame.height * 0.32)
+            let lower = CGPoint(x: selected.frame.midX, y: selected.frame.minY + selected.frame.height * 0.7)
+            let start = screenPoint(towardEnd ? lower : upper, in: app)
+            let end = screenPoint(towardEnd ? upper : lower, in: app)
             start.press(forDuration: 0.05, thenDragTo: end)
         }
     }

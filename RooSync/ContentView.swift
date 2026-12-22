@@ -317,10 +317,10 @@ private struct FolderListView: View {
                 } header: {
                     Text("Folders")
                 } footer: {
-                    if store.uploadBytesPerSecond >= 1024 || store.downloadBytesPerSecond >= 1024 {
-                        Text("Transferring: ↑ \(HumanStatus.formatRate(store.uploadBytesPerSecond)) · ↓ \(HumanStatus.formatRate(store.downloadBytesPerSecond))")
-                            .font(.caption.monospacedDigit())
-                    }
+                    let transferring = store.uploadBytesPerSecond >= 1024 || store.downloadBytesPerSecond >= 1024
+                    Text(transferring ? "Transferring: ↑ \(HumanStatus.formatRate(store.uploadBytesPerSecond)) · ↓ \(HumanStatus.formatRate(store.downloadBytesPerSecond))" : " ")
+                        .font(.caption.monospacedDigit())
+                        .accessibilityHidden(!transferring)
                 }
                 Section("Devices") {
                     if store.devices.isEmpty {
@@ -616,12 +616,11 @@ private struct FolderRow: View {
             Text(folder.paused ? "Paused" : status?.summary ?? "Starting")
                 .font(.subheadline)
                 .foregroundStyle(!folder.paused && (status?.pullErrors ?? 0) > 0 ? .red : .secondary)
-            if let detail {
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("folder-detail-\(folder.id)")
-            }
+            Text(detail ?? " ")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(detail == nil)
+                .accessibilityIdentifier("folder-detail-\(folder.id)")
             if let status, !folder.paused, status.isTransferring, status.needBytes > 0 {
                 ProgressView(value: status.fractionComplete)
                     .accessibilityLabel("Sync progress")
