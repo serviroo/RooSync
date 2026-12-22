@@ -1182,7 +1182,7 @@ final class RooSyncUITests: XCTestCase {
         let browse = files.buttons.matching(NSPredicate(
             format: "label == %@ AND NOT (identifier IN %@)", "Browse", backButtons
         )).element
-        guard waitUntil(timeout: browseTimeout, poll: 0.25, { browse.exists && browse.isHittable }) else {
+        guard waitUntil(timeout: browseTimeout, poll: 0.25, { isTappable(browse, in: files) }) else {
             attachDocumentPickerDiagnostics(in: host, picker: nil, service: files, state: "Browse-unavailable")
             XCTFail("Files did not make Browse available.")
             return false
@@ -1262,7 +1262,7 @@ final class RooSyncUITests: XCTestCase {
                 } else {
                     return false
                 }
-                guard !visited.contains(location), let next, next.exists, next.isHittable else { return false }
+                guard !visited.contains(location), let next, isTappable(next, in: files) else { return false }
                 pending = location
                 return previous == location
             }
@@ -1283,7 +1283,7 @@ final class RooSyncUITests: XCTestCase {
             return false
         }
         let open = picker.buttons["Open"]
-        guard waitUntil(timeout: 15, poll: 0.25, { open.exists && open.isEnabled && open.isHittable }) else {
+        guard waitUntil(timeout: 15, poll: 0.25, { open.exists && open.isEnabled && isTappable(open, in: picker) }) else {
             attachDocumentPickerDiagnostics(in: app, picker: nil, service: picker, state: "Files-first-unavailable")
             XCTFail("Files did not enable Open for the folder containing inside.md.")
             return false
@@ -2289,6 +2289,22 @@ final class RooSyncUITests: XCTestCase {
     private func currentFrame(of element: XCUIElement) -> CGRect {
         guard element.exists, let snapshot = try? element.snapshot() else { return .zero }
         return snapshot.frame
+    }
+
+    @MainActor
+    private func isTappable(_ element: XCUIElement, in host: XCUIApplication) -> Bool {
+        guard element.exists, let target = try? element.snapshot(), !target.frame.isEmpty,
+              let root = try? host.snapshot() else { return false }
+        var nodes: [(node: XCUIElementSnapshot, clip: CGRect)] = [(root, .infinite)]
+        while let (node, clip) = nodes.popLast() {
+            let visible = node.frame.isEmpty ? clip : clip.intersection(node.frame)
+            if node.elementType == target.elementType, node.identifier == target.identifier,
+               node.label == target.label, node.frame == target.frame {
+                return !visible.isEmpty && element.isHittable
+            }
+            nodes.append(contentsOf: node.children.map { ($0, visible) })
+        }
+        return false
     }
 
     @MainActor
