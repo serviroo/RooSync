@@ -1128,7 +1128,7 @@ final class RooSyncUITests: XCTestCase {
         let rooSyncAction = activities.cells.matching(NSPredicate(
             format: "identifier == %@ AND label IN %@", "shareCell", ["RooSync", "Add to RooSync"]
         )).firstMatch
-        guard rooSyncAction.waitForExistence(timeout: 20), rooSyncAction.isHittable else {
+        guard waitUntil(timeout: 20, poll: 0.25, { rooSyncAction.exists && rooSyncAction.isHittable }) else {
             return XCTFail("Files did not offer RooSync as a share destination.")
         }
         rooSyncAction.tap()
