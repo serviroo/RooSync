@@ -71,13 +71,12 @@ jobs:
       - name: Install XcodeGen and QEMU Docker runtime
         run: brew install xcodegen colima qemu docker
 
-      - name: Start Docker engine with QEMU
-        run: colima start --vm-type qemu --runtime docker --cpu 2 --memory 4 --disk 30
-
       - name: Install pinned Go license scanner
         run: go install github.com/google/go-licenses@v1.6.0
 
       - name: Run simulator-to-Docker sync E2E
+        env:
+          ROOSYNC_START_COLIMA: "1"
         run: ./Scripts/e2e.sh
 
       - name: Collect Syncthing dependency notices
@@ -131,15 +130,13 @@ jobs:
       - name: Install XcodeGen and QEMU Docker runtime
         run: brew install xcodegen colima qemu docker
 
-      - name: Start Docker engine with QEMU
-        run: colima start --vm-type qemu --runtime docker --cpu 2 --memory 4 --disk 30
-
       - name: Require the iPhone Duo simulator on iOS 27.1
         run: bash Scripts/prepare-duo-simulator.sh
 
       - name: Run focused Duo layout and navigation E2E
         env:
           ROOSYNC_DUO_LAYOUT_TESTS: "1"
+          ROOSYNC_START_COLIMA: "1"
         run: ./Scripts/e2e.sh
 
       - name: Install pinned Go license scanner
