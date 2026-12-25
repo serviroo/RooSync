@@ -37,6 +37,7 @@ BUILD_SOURCE="$WORK/src"
 	go test -tags noupgrade,noassets ./lib/config -run '^TestRooDeviceNamePublicationOrders$'
 	go test -tags noupgrade,noassets ./lib/model -run '^TestRoo(PressureCompletion|CompletionSnapshot)Orders$'
 	go test -tags noupgrade,noassets ./lib/api -run '^TestRoo'
+	go test -tags noupgrade,noassets ./lib/dialer -run '^TestRoo'
 	go mod edit -require="golang.org/x/mobile@$GOMOBILE_VERSION"
 	go mod download golang.org/x/mobile
 	gomobile bind -trimpath -tags noupgrade,noassets -ldflags="-s -w" -target=ios,iossimulator -iosversion=18.0 \

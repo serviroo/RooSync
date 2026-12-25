@@ -115,6 +115,11 @@ index cd0dd70..63d3728 100644
 +			s.rooImmediateDial[dev.DeviceID] = struct{}{}
 @@ -1205,0 +1234 @@ type nextDialDevice struct {
 +	rooRetryDelay         time.Duration
+diff --git a/lib/dialer/public.go b/lib/dialer/public.go
+--- a/lib/dialer/public.go
++++ b/lib/dialer/public.go
+@@ -43,0 +44 @@ func SetTCPOptions(conn net.Conn) error {
++		rooDropDeadPeer(conn)
 diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
 index 9902dc5..2577310 100644
 --- a/lib/model/folder_sendrecv.go
