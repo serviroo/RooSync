@@ -169,13 +169,8 @@ struct FilesFirstShareView: View {
                 Section("Recipient") {
                     ForEach(store.devices) { device in
                         Button {
-                            if selectedDeviceID == device.deviceID {
-                                selectedDeviceID = nil
-                                encryptionPassword = ""
-                            } else {
-                                selectedDeviceID = device.deviceID
-                                encryptionPassword = ""
-                            }
+                            selectedDeviceID = selectedDeviceID == device.deviceID ? nil : device.deviceID
+                            encryptionPassword = ""
                         } label: {
                             HStack {
                                 Text(device.displayName)
