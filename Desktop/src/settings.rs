@@ -75,27 +75,22 @@ pub fn with_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> 
     f()
 }
 
+fn read_settings() -> Result<PersistedSettings, String> {
+    match std::fs::read_to_string(settings_path()?) {
+        Ok(data) => serde_json::from_str(&data).map_err(|e| format!("the RooSync settings file is unreadable: {}", e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedSettings::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn load_settings() -> Result<PersistedSettings, String> {
-    with_lock(|| {
-        let path = settings_path()?;
-        let data = match std::fs::read_to_string(&path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PersistedSettings::default()),
-            Err(e) => return Err(e.to_string()),
-        };
-        serde_json::from_str(&data).map_err(|e| format!("the RooSync settings file is unreadable: {}", e))
-    })
+    with_lock(read_settings)
 }
 
 pub fn mutate_settings(mutate: impl FnOnce(&mut PersistedSettings)) -> Result<PersistedSettings, String> {
     with_lock(|| {
         let path = settings_path()?;
-        let mut settings = match std::fs::read_to_string(&path) {
-            Ok(data) => serde_json::from_str(&data)
-                .map_err(|e| format!("the RooSync settings file is unreadable: {}", e))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedSettings::default(),
-            Err(e) => return Err(e.to_string()),
-        };
+        let mut settings = read_settings()?;
         mutate(&mut settings);
         let out = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
         let dir = Path::new(&path).parent().ok_or("no settings directory")?;
@@ -144,13 +139,7 @@ pub fn clock12(minutes: i64) -> String {
 }
 
 pub fn is_policy_restricted(settings: &PersistedSettings) -> bool {
-    if outside_sync_window(settings) {
-        return true;
-    }
-    if settings.wait_for_power && crate::power::on_battery() {
-        return true;
-    }
-    false
+    !policy_pause_reason(settings).is_empty()
 }
 
 pub fn policy_pause_reason(settings: &PersistedSettings) -> String {

@@ -118,11 +118,7 @@ final class ShareExtensionModel {
 
     private func loadItemFallback() {
         guard !cancelled else { return }
-        guard let provider = activeProvider,
-              provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else {
-            errorMessage = "Files did not provide a file RooSync can copy."
-            return
-        }
+        guard let provider = activeProvider else { return }
         let suggestedName = provider.suggestedName
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { [weak self] value, error in
             let prepared: PreparedShare
@@ -153,13 +149,8 @@ final class ShareExtensionModel {
             prepared.discard()
             return
         }
-        if let errorMessage = prepared.errorMessage {
-            self.errorMessage = errorMessage
-            return
-        }
         guard let url = prepared.fileURL else {
-            prepared.discard()
-            errorMessage = "Files did not provide a file RooSync can copy."
+            errorMessage = prepared.errorMessage
             return
         }
         temporaryDirectory = prepared.directory
@@ -182,10 +173,6 @@ final class ShareExtensionModel {
         working = true
         errorMessage = nil
         Task.detached {
-            let accessed = fileURL.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { fileURL.stopAccessingSecurityScopedResource() }
-            }
             do {
                 let operationID = try ShareInbox.queueFile(at: fileURL, folderID: folder.id, folderPath: folder.path)
                 await MainActor.run { [weak self] in

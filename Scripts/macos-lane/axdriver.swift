@@ -59,7 +59,7 @@ func press(_ n: Node) -> Bool {
 
 let args = CommandLine.arguments
 guard args.count >= 3, let pid = pid_t(args[1]) else {
-	fputs("usage: axdriver PID wait|click|clickprefix|value|dump NAME [timeout]\n", stderr)
+	fputs("usage: axdriver PID wait|click|clickprefix|dump NAME [timeout]\n", stderr)
 	exit(2)
 }
 let cmd = args[2]
@@ -104,17 +104,6 @@ case "click", "clickprefix":
 			if press(h) { print("clicked"); exit(0) }
 			print("press-failed")
 			exit(1)
-		}
-		usleep(400000)
-	}
-	print("not-found")
-	exit(1)
-case "value":
-	let deadline = Date().addingTimeInterval(timeout)
-	while Date() < deadline {
-		if let h = findExact(tree(app), name) {
-			print(h.value)
-			exit(0)
 		}
 		usleep(400000)
 	}

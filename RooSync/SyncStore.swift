@@ -129,7 +129,6 @@ final class SyncStore {
     private var policyPausedFolders = Set<String>()
     @ObservationIgnored private var bookmarksRestored = false
     @ObservationIgnored private var foldersLoaded = false
-    @ObservationIgnored private var lastConflictScan: Date?
     @ObservationIgnored private var lastConflictScanAt: [String: Date] = [:]
     @ObservationIgnored private var lastConflictScanSequences: [String: Int64] = [:]
     @ObservationIgnored private var conflictScanning = false
@@ -1696,7 +1695,6 @@ final class SyncStore {
         }
         guard !scanTargets.isEmpty else {
             conflictScanFolderIDs = currentIDs
-            lastConflictScan = Date()
             return
         }
         conflictScanning = true
@@ -1712,7 +1710,6 @@ final class SyncStore {
             }.value
             guard let self else { return }
             self.conflictScanning = false
-            self.lastConflictScan = Date()
             var counts = self.conflictCounts
             var conflicts = self.cachedConflicts
             for entry in scanned {
@@ -2305,7 +2302,6 @@ final class SyncStore {
 
     func savePreferences(_ value: NetworkPreferences) async {
         await networkGate.acquire()
-        let previousPreferences = preferences
         do {
             defer { networkGate.release() }
             try await ensureCoreRunning()
@@ -2317,14 +2313,9 @@ final class SyncStore {
                 maxSendKbps: value.maxSendKbps,
                 maxRecvKbps: value.maxReceiveKbps
             )
+            try await api.saveOptions(patch)
+            try await applyLANRestrictionCore(value.lanOnly)
             preferences = value
-            do {
-                try await api.saveOptions(patch)
-                try await applyLANRestrictionCore(value.lanOnly)
-            } catch {
-                preferences = previousPreferences
-                throw error
-            }
             UserDefaults.standard.set(value.discoveryEnabled, forKey: "discoveryEnabled")
             UserDefaults.standard.set(value.relaysEnabled, forKey: "relaysEnabled")
             UserDefaults.standard.set(value.lanOnly, forKey: "lanOnly")

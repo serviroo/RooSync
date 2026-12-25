@@ -291,7 +291,6 @@ struct UiState {
     setup_detail: String,
     rows: Vec<DeviceRow>,
     peers: Vec<(String, bool, String)>,
-    unshared: Vec<(String, String)>,
     agent_registered: bool,
     settings: roosync::settings::PersistedSettings,
     status_line: String,
@@ -301,8 +300,6 @@ struct UiState {
     recv_kbps: i64,
     local_announce: bool,
     relays: bool,
-    gui_address: String,
-    gui_tls: bool,
     has_battery: bool,
     firewall_blocked: bool,
     folders: Vec<FolderCardRow>,
@@ -687,22 +684,10 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             presence,
         });
     }
-    for row in &state.rows {
-        let shared_any = snapshot.folders.iter().any(|f| {
-            f.devices.iter().any(|d| roosync::pair::canonical_of(&d.device_id) == row.id)
-        });
-        if !shared_any {
-            state.unshared.push((row.id.clone(), row.name.clone()));
-        }
-    }
     state.send_kbps = snapshot.options.max_send_kbps;
     state.recv_kbps = snapshot.options.max_recv_kbps;
     state.local_announce = snapshot.options.local_announce_enabled;
     state.relays = snapshot.options.relays_enabled;
-    if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
-        state.gui_address = config.address.clone();
-        state.gui_tls = config.tls;
-    }
     let pause_reason = roosync::settings::policy_pause_reason(&state.settings);
     let device_configs: Vec<roosync::pair::DeviceConfig> = snapshot
         .devices
@@ -713,7 +698,6 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             addresses: d.addresses.clone(),
             allowed_networks: d.allowed_networks.clone(),
             untrusted: d.untrusted,
-            raw: serde_json::Value::Null,
         })
         .collect();
     let device_name: HashMap<String, String> = snapshot
@@ -730,20 +714,7 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             folder_type: folder.folder_type.clone(),
             devices: folder.devices.iter().map(|d| d.device_id.clone()).collect(),
         };
-        let status = folder
-            .status
-            .as_ref()
-            .map(|st| roosync::status::FolderStatus {
-                state: st.state.clone(),
-                need_files: st.need_files,
-                need_bytes: st.need_bytes,
-                pull_errors: st.pull_errors,
-                state_changed: st.state_changed.clone(),
-                global_bytes: st.global_bytes,
-                in_sync_bytes: st.in_sync_bytes,
-                sequence: st.sequence,
-            })
-            .unwrap_or_default();
+        let status = folder.status.clone().unwrap_or_default();
         let paused = folder.paused || status.state == "paused";
         let detail = roosync::status::folder_detail(paused, &entry, &status, &device_configs, &connected, &pause_reason, now, &snapshot.my_id);
         let label = if folder.label.is_empty() { folder.id.clone() } else { folder.label.clone() };
@@ -1163,17 +1134,20 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
         let _ = tx.send(event);
         ctx.request_repaint();
     };
+    let trim_activities = |caches: &mut WorkerCaches| {
+        if caches.activities.len() > 30 {
+            for old in caches.activities.split_off(30) {
+                caches.activity_ids.remove(&old.id);
+            }
+        }
+    };
     let merge_activities = |caches: &mut WorkerCaches, items: Vec<ActivityItem>| {
         for item in items {
             if caches.activity_ids.insert(item.id.clone()) {
                 caches.activities.insert(0, item);
             }
         }
-        if caches.activities.len() > 30 {
-            for old in caches.activities.split_off(30) {
-                caches.activity_ids.remove(&old.id);
-            }
-        }
+        trim_activities(caches);
     };
     let mut pending_cmd: Option<Command> = None;
     loop {
@@ -1258,11 +1232,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                     }
                     *known = current;
                 }
-                if caches.activities.len() > 30 {
-                    for old in caches.activities.split_off(30) {
-                        caches.activity_ids.remove(&old.id);
-                    }
-                }
+                trim_activities(&mut caches);
                 send(&tx, Event::ConflictCounts(map, caches.activities.clone()));
             }
             Command::StartSync => {
@@ -1468,12 +1438,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 }
             }
             Command::Rename { canonical, name } => {
-                let outcome = (|| -> Result<(), String> {
-                    let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let body = serde_json::json!({ "name": name });
-                    client.do_request("PATCH", &roosync::pair::device_config_path(&canonical), Some(body.to_string().as_bytes()))?;
-                    Ok(())
-                })();
+                let outcome = request("PATCH", &roosync::pair::device_config_path(&canonical), Some(serde_json::json!({ "name": name })));
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::SetMyName(name) => {
@@ -1490,13 +1455,8 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::SetSpeed { upload, kbps } => {
-                let outcome = (|| -> Result<(), String> {
-                    let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let key = if upload { "maxSendKbps" } else { "maxRecvKbps" };
-                    let body = serde_json::json!({ key: kbps });
-                    client.do_request("PATCH", "/rest/config/options", Some(body.to_string().as_bytes()))?;
-                    Ok(())
-                })();
+                let key = if upload { "maxSendKbps" } else { "maxRecvKbps" };
+                let outcome = patch_options(serde_json::json!({ key: kbps }));
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::ToggleSchedule(enabled) => {
@@ -1523,7 +1483,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::ToggleLocalAnnounce(on) => {
-                let outcome = patch_options(&serde_json::json!({ "localAnnounceEnabled": on }));
+                let outcome = patch_options(serde_json::json!({ "localAnnounceEnabled": on }));
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::ToggleRelays(on) => {
@@ -1531,7 +1491,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                     if on && roosync::settings::load_settings()?.lan_only {
                         return Err("relays stay off while Only sync on this network is on".into());
                     }
-                    patch_options(&serde_json::json!({ "relaysEnabled": on }))
+                    patch_options(serde_json::json!({ "relaysEnabled": on }))
                 });
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
@@ -1593,11 +1553,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::RescanFolder(id) => {
-                let outcome = (|| -> Result<(), String> {
-                    let client = roosync::syncconfig::open_cached_syncthing()?;
-                    client.do_request("POST", &format!("/rest/roosync/v1/scan?folder={}", roosync::status::url_escape(&id)), None)?;
-                    Ok(())
-                })();
+                let outcome = request("POST", &format!("/rest/roosync/v1/scan?folder={}", roosync::status::url_escape(&id)), None);
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::OpenFolder(path) => {
@@ -1701,29 +1657,15 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 emit_state(&mut caches, &tx, &ctx, &self_tx, false, false);
             }
             Command::SetOrder { id, order } => {
-                let outcome = (|| -> Result<(), String> {
-                    let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let body = serde_json::json!({ "order": order });
-                    client.do_request("PATCH", &format!("/rest/roosync/v1/folder?folder={}", roosync::status::url_escape(&id)), Some(body.to_string().as_bytes()))?;
-                    Ok(())
-                })();
+                let outcome = request("PATCH", &format!("/rest/roosync/v1/folder?folder={}", roosync::status::url_escape(&id)), Some(serde_json::json!({ "order": order })));
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::SetSaver { id, enabled } => {
-                let outcome = (|| -> Result<(), String> {
-                    let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let body = serde_json::json!({ "rooDataSaver": enabled });
-                    client.do_request("PATCH", &format!("/rest/roosync/v1/folder?folder={}", roosync::status::url_escape(&id)), Some(body.to_string().as_bytes()))?;
-                    Ok(())
-                })();
+                let outcome = request("PATCH", &format!("/rest/roosync/v1/folder?folder={}", roosync::status::url_escape(&id)), Some(serde_json::json!({ "rooDataSaver": enabled })));
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::Prioritize { id, file } => {
-                let outcome = (|| -> Result<(), String> {
-                    let client = roosync::syncconfig::open_cached_syncthing()?;
-                    client.do_request("POST", &format!("/rest/db/prio?folder={}&file={}", roosync::status::url_escape(&id), roosync::status::url_escape(&file)), None)?;
-                    Ok(())
-                })();
+                let outcome = request("POST", &format!("/rest/db/prio?folder={}&file={}", roosync::status::url_escape(&id), roosync::status::url_escape(&file)), None);
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::SetConnectionMetered(value) => {
@@ -1780,11 +1722,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::DismissDevice(id) => {
-                let outcome = (|| -> Result<(), String> {
-                    let client = roosync::syncconfig::open_cached_syncthing()?;
-                    client.do_request("DELETE", &format!("/rest/cluster/pending/devices?device={}", roosync::status::url_escape(&id)), None)?;
-                    Ok(())
-                })();
+                let outcome = request("DELETE", &format!("/rest/cluster/pending/devices?device={}", roosync::status::url_escape(&id)), None);
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
             Command::AcceptFolder { id, label, offered_by, expected_path } => {
@@ -1896,10 +1834,14 @@ fn uuid_like() -> String {
     format!("{:x}-{:x}", now, std::process::id())
 }
 
-fn patch_options(body: &serde_json::Value) -> Result<(), String> {
+fn request(method: &str, path: &str, body: Option<serde_json::Value>) -> Result<(), String> {
     let client = roosync::syncconfig::open_cached_syncthing()?;
-    client.do_request("PATCH", "/rest/config/options", Some(body.to_string().as_bytes()))?;
+    client.do_request(method, path, body.map(|b| b.to_string()).as_deref().map(str::as_bytes))?;
     Ok(())
+}
+
+fn patch_options(body: serde_json::Value) -> Result<(), String> {
+    request("PATCH", "/rest/config/options", Some(body))
 }
 
 enum Modal {
@@ -2359,8 +2301,7 @@ fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let dark = ui.visuals().dark_mode;
-    ui.add(egui::Button::new(egui::RichText::new(text).size(14.0).color(egui::Color32::WHITE)).fill(accent(dark)))
+    primary_button_enabled(ui, text, true)
 }
 
 fn primary_button_enabled(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
@@ -2434,6 +2375,15 @@ fn switch_widget(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
+}
+
+fn switch_row(ui: &mut egui::Ui, text: &str, on: bool, label: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.set_min_height(36.0);
+        ui.label(egui::RichText::new(text).size(14.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| switch_widget(ui, on, label).clicked()).inner
+    })
+    .inner
 }
 
 fn dots_button(ui: &mut egui::Ui, id: egui::Id, label: &str) -> egui::Response {
@@ -3117,17 +3067,9 @@ impl RoosyncApp {
             if self.state.has_battery {
                 card_separator(ui);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.set_min_height(36.0);
-                    ui.label(egui::RichText::new("Wait until plugged in").size(14.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let on = self.state.settings.wait_for_power;
-                        let response = switch_widget(ui, on, "Toggle wait until plugged in");
-                        if response.clicked() {
-                            actions.push(Command::TogglePower(!on));
-                        }
-                    });
-                });
+                if switch_row(ui, "Wait until plugged in", self.state.settings.wait_for_power, "Toggle wait until plugged in") {
+                    actions.push(Command::TogglePower(!self.state.settings.wait_for_power));
+                }
                 ui.add_space(4.0);
             }
         });
@@ -3184,31 +3126,16 @@ impl RoosyncApp {
         section_header(ui, "Finding your devices");
         card(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.set_min_height(36.0);
-                ui.label(egui::RichText::new("Find devices on this network").size(14.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let on = self.state.local_announce;
-                    let response = switch_widget(ui, on, "Toggle find devices on this network");
-                    if response.clicked() {
-                        actions.push(Command::ToggleLocalAnnounce(!on));
-                    }
-                });
-            });
+            if switch_row(ui, "Find devices on this network", self.state.local_announce, "Toggle find devices on this network") {
+                actions.push(Command::ToggleLocalAnnounce(!self.state.local_announce));
+            }
             ui.add_space(4.0);
             card_separator(ui);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.set_min_height(36.0);
-                ui.label(egui::RichText::new("Use relays when a direct link fails").size(14.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let on = self.state.relays;
-                    let response = switch_widget(ui, on, "Toggle use relays");
-                    if response.clicked() && !(!on && self.state.settings.lan_only) {
-                        actions.push(Command::ToggleRelays(!on));
-                    }
-                });
-            });
+            let on = self.state.relays;
+            if switch_row(ui, "Use relays when a direct link fails", on, "Toggle use relays") && !(!on && self.state.settings.lan_only) {
+                actions.push(Command::ToggleRelays(!on));
+            }
             ui.add_space(4.0);
             card_separator(ui);
             ui.add_space(4.0);
@@ -3301,37 +3228,27 @@ impl RoosyncApp {
             ui.add_space(4.0);
             card_separator(ui);
             ui.add_space(4.0);
+            if switch_row(ui, "Start at sign-in", self.state.agent_registered, "Toggle start at sign-in") {
+                actions.push(Command::ToggleRegister(!self.state.agent_registered));
+            }
+            ui.add_space(4.0);
+            card_separator(ui);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(36.0);
-                ui.label(egui::RichText::new("Start at sign-in").size(14.0));
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Invite links").size(14.0));
+                    ui.label(egui::RichText::new("Open roosync:// pairing invites with this app.").size(12.5).color(caption_color(dark)));
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let registered = self.state.agent_registered;
-                    let response = switch_widget(ui, registered, "Toggle start at sign-in");
-                    if response.clicked() {
-                        actions.push(Command::ToggleRegister(!registered));
+                    let button = secondary_button(ui, "Set up");
+                    access_label(ui.ctx(), button.id, "Open invite links with RooSync");
+                    if button.clicked() {
+                        actions.push(Command::RegisterLinks);
                     }
                 });
             });
             ui.add_space(4.0);
-            if cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
-                card_separator(ui);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.set_min_height(36.0);
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Invite links").size(14.0));
-                        ui.label(egui::RichText::new("Open roosync:// pairing invites with this app.").size(12.5).color(caption_color(dark)));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button = secondary_button(ui, "Set up");
-                        access_label(ui.ctx(), button.id, "Open invite links with RooSync");
-                        if button.clicked() {
-                            actions.push(Command::RegisterLinks);
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            }
         });
         ui.add_space(16.0);
 
@@ -3478,10 +3395,8 @@ impl RoosyncApp {
                     });
                 });
             }
-            Modal::ChooseFolders { canonical, display } => {
+            Modal::ChooseFolders { display, .. } => {
                 let display = display.clone();
-                let canonical_owned = canonical.clone();
-                let _ = canonical_owned;
                 egui::Modal::new(egui::Id::new("modal-folders")).show(ctx, |ui| {
                     ui.set_max_width(480.0);
                     ui.set_min_width(420.0);
@@ -4056,14 +3971,6 @@ impl RoosyncApp {
 
     fn handle_modal_outcome(&mut self, outcome: Option<String>) {
         if let Some(o) = outcome.clone() {
-            if let Some(rest) = o.strip_prefix("speed:") {
-                let mut parts = rest.split(':');
-                let upload = parts.next() == Some("true");
-                let value: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                self.modal = Modal::None;
-                self.send(Command::SetSpeed { upload, kbps: value });
-                return;
-            }
             if o == "speed-custom" {
                 if let Modal::Speed { custom, upload } = std::mem::replace(&mut self.modal, Modal::None) {
                     match custom.trim().parse::<i64>() {

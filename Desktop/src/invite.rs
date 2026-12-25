@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const SCHEME: &str = "roosync";
@@ -8,23 +7,13 @@ pub const PATH: &str = "/v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invite {
     pub id: String,
-    pub endpoint_v4: Option<std::net::IpAddr>,
+    pub endpoint_ip: std::net::IpAddr,
     pub endpoint_port: u16,
-    pub endpoint_is_v6: bool,
 }
 
 impl Invite {
     pub fn endpoint(&self) -> String {
-        match &self.endpoint_v4 {
-            Some(ip) => {
-                if ip.is_ipv6() {
-                    format!("[{}]:{}", ip, self.endpoint_port)
-                } else {
-                    format!("{}:{}", ip, self.endpoint_port)
-                }
-            }
-            None => String::new(),
-        }
+        std::net::SocketAddr::new(self.endpoint_ip, self.endpoint_port).to_string()
     }
 
     pub fn address(&self) -> String {
@@ -32,13 +21,7 @@ impl Invite {
     }
 
     pub fn network(&self) -> String {
-        match &self.endpoint_v4 {
-            Some(ip) => match ip {
-                std::net::IpAddr::V4(_) => format!("{}/32", ip),
-                std::net::IpAddr::V6(_) => format!("{}/128", ip),
-            },
-            None => String::new(),
-        }
+        format!("{}/{}", self.endpoint_ip, if self.endpoint_ip.is_ipv4() { 32 } else { 128 })
     }
 
     pub fn fingerprint(&self) -> String {
@@ -53,22 +36,9 @@ impl Invite {
             AUTHORITY,
             PATH,
             self.id,
-            percent_encode_endpoint(&self.endpoint())
+            crate::status::url_escape(&self.endpoint())
         )
     }
-}
-
-fn percent_encode_endpoint(raw: &str) -> String {
-    let mut out = String::new();
-    for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
-            _ => {
-                let _ = write!(out, "%{:02X}", b);
-            }
-        }
-    }
-    out
 }
 
 pub fn valid_node_addr(ip: &std::net::IpAddr) -> Result<(), String> {
@@ -97,9 +67,6 @@ pub fn valid_node_addr(ip: &std::net::IpAddr) -> Result<(), String> {
             let in_range = segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0;
             if !in_range {
                 return Err(format!("{} is not inside the Tailscale IPv6 range fd7a:115c:a1e0::/48", ip));
-            }
-            if *v6 == "::1".parse::<Ipv6Addr>().unwrap() {
-                return Err(format!("{} is not a routable tailnet device address", ip));
             }
             if v6.segments()[3] == 0 && v6.segments()[4] == 0 && v6.segments()[5] == 0 && v6.segments()[6] == 0 && v6.segments()[7] == 0x53 {
                 return Err(format!("{} is a Tailscale service address, not a device", ip));
@@ -247,9 +214,8 @@ pub fn parse_invite(raw: &str) -> Result<Invite, String> {
     let (addr, port) = parse_endpoint(&endpoint.ok_or("the invite must contain exactly an id and an endpoint")?)?;
     Ok(Invite {
         id,
-        endpoint_v4: Some(addr),
+        endpoint_ip: addr,
         endpoint_port: port,
-        endpoint_is_v6: addr.is_ipv6(),
     })
 }
 
@@ -276,17 +242,6 @@ fn percent_decode(raw: &str) -> Result<String, String> {
     }
     String::from_utf8(out).map_err(|_| "the invite query is malformed".to_string())
 }
-
-pub const LAN_ONLY_RANGES: [&str; 8] = [
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "169.254.0.0/16",
-    "127.0.0.0/8",
-    "fc00::/7",
-    "fe80::/10",
-    "::1/128",
-];
 
 pub const TAILSCALE_ULA_DENY: &str = "!fd7a:115c:a1e0::/48";
 
@@ -377,14 +332,6 @@ fn narrower_if_overlapping(rule: &Prefix, lan: &Prefix) -> Option<String> {
 
 pub fn intersect_for_lan_only(rules: &[String]) -> Result<Vec<String>, String> {
     intersect_with_prefixes(rules, &LAN_ONLY_PREFIXES, &[TAILSCALE_ULA_DENY])
-}
-
-pub fn intersect_with_ranges(rules: &[String], ranges: &[&str], extra_deny: &[&str]) -> Result<Vec<String>, String> {
-    let mut prefixes = Vec::with_capacity(ranges.len());
-    for lan in ranges {
-        prefixes.push(parse_prefix(lan)?);
-    }
-    intersect_with_prefixes(rules, &prefixes, extra_deny)
 }
 
 fn intersect_with_prefixes(rules: &[String], ranges: &[Prefix], extra_deny: &[&str]) -> Result<Vec<String>, String> {
