@@ -2308,16 +2308,14 @@ final class SyncStore {
         do {
             defer { networkGate.release() }
             try await ensureCoreRunning()
-            let patch = SyncthingOptionsPatch(
-                localAnnounceEnabled: value.discoveryEnabled,
-                globalAnnounceEnabled: value.discoveryEnabled && !value.lanOnly,
-                relaysEnabled: value.relaysEnabled && !value.lanOnly,
-                natEnabled: !value.lanOnly,
-                maxSendKbps: value.maxSendKbps,
-                maxRecvKbps: value.maxReceiveKbps
-            )
-            try await api.saveOptions(patch)
-            try await applyLANRestrictionCore(value.lanOnly)
+            do {
+                try await api.saveOptions(optionsPatch(for: value))
+                try await applyLANRestrictionCore(value.lanOnly)
+            } catch {
+                try? await api.saveOptions(optionsPatch(for: preferences))
+                try? await applyLANRestrictionCore(preferences.lanOnly)
+                throw error
+            }
             preferences = value
             UserDefaults.standard.set(value.discoveryEnabled, forKey: "discoveryEnabled")
             UserDefaults.standard.set(value.relaysEnabled, forKey: "relaysEnabled")
@@ -2340,6 +2338,17 @@ final class SyncStore {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func optionsPatch(for value: NetworkPreferences) -> SyncthingOptionsPatch {
+        SyncthingOptionsPatch(
+            localAnnounceEnabled: value.discoveryEnabled,
+            globalAnnounceEnabled: value.discoveryEnabled && !value.lanOnly,
+            relaysEnabled: value.relaysEnabled && !value.lanOnly,
+            natEnabled: !value.lanOnly,
+            maxSendKbps: value.maxSendKbps,
+            maxRecvKbps: value.maxReceiveKbps
+        )
     }
 
     func updateSceneActivity(_ active: Bool) {
@@ -2577,7 +2586,7 @@ final class SyncStore {
             if enabled {
                 if originalNetworks[key] == nil {
                     originalNetworks[key] = configuredNetworks
-                    networksDirty = true
+                    UserDefaults.standard.set(originalNetworks, forKey: "originalAllowedNetworks")
                 }
                 let intended = originalNetworks[key] ?? configuredNetworks
                 let restricted = try intersectNetworksForLANOnly(intended)
