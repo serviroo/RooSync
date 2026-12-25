@@ -129,7 +129,6 @@ pub fn generate_invite() -> Result<crate::invite::Invite, String> {
         id,
         endpoint_v4: Some(addr),
         endpoint_port: port,
-        endpoint_is_v6: addr.is_ipv6(),
     })
 }
 
@@ -140,7 +139,6 @@ pub struct DeviceConfig {
     pub addresses: Vec<String>,
     pub allowed_networks: Vec<String>,
     pub untrusted: bool,
-    pub raw: serde_json::Value,
 }
 
 pub fn device_config_path(id: &str) -> String {
@@ -157,7 +155,6 @@ pub fn get_device_config(client: &crate::syncconfig::RestClient, canonical: &str
         addresses: value.get("addresses").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
         allowed_networks: value.get("allowedNetworks").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
         untrusted: value.get("untrusted").and_then(|v| v.as_bool()).unwrap_or(false),
-        raw: value,
     })
 }
 
@@ -386,13 +383,7 @@ fn probe_bep_endpoint(endpoint: std::net::SocketAddr) -> Result<crate::invite::I
         id,
         endpoint_v4: Some(endpoint.ip()),
         endpoint_port: endpoint.port(),
-        endpoint_is_v6: endpoint.ip().is_ipv6(),
     })
-}
-
-pub fn resolve_tailnet_peer(client: &crate::syncconfig::RestClient, endpoint: std::net::SocketAddr) -> Result<crate::invite::Invite, String> {
-    let _ = client;
-    probe_bep_endpoint(endpoint)
 }
 
 #[derive(Clone, Debug)]
@@ -709,20 +700,6 @@ pub struct SnapshotOptions {
     pub max_send_kbps: i64,
     #[serde(rename = "maxRecvKbps", default)]
     pub max_recv_kbps: i64,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-pub struct SnapshotConnection {
-    #[serde(default)]
-    pub connected: bool,
-    #[serde(default)]
-    pub paused: bool,
-    #[serde(rename = "type", default)]
-    pub conn_type: String,
-    #[serde(rename = "inBytesTotal", default)]
-    pub in_bytes_total: i64,
-    #[serde(rename = "outBytesTotal", default)]
-    pub out_bytes_total: i64,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]

@@ -46,7 +46,7 @@ enum ConflictChoice: String, Equatable, Sendable {
     case both
 }
 
-enum JSONEventValue: Codable, Equatable, Sendable {
+enum JSONEventValue: Decodable, Equatable, Sendable {
     case string(String)
     case number(Double)
     case bool(Bool)
@@ -70,18 +70,6 @@ enum JSONEventValue: Codable, Equatable, Sendable {
             self = .array(value)
         } else {
             self = .null
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .string(let value): try container.encode(value)
-        case .number(let value): try container.encode(value)
-        case .bool(let value): try container.encode(value)
-        case .object(let value): try container.encode(value)
-        case .array(let value): try container.encode(value)
-        case .null: try container.encodeNil()
         }
     }
 
