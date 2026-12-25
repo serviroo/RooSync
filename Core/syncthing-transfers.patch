@@ -334,18 +334,36 @@ diff --git a/lib/model/folder_sendrecv_test.go b/lib/model/folder_sendrecv_test.
 diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.go
 --- a/lib/watchaggregator/aggregator.go
 +++ b/lib/watchaggregator/aggregator.go
-@@ -101 +101,2 @@
--	notifyDelay time.Duration
-+	notifyDelay    time.Duration
-+	rooQuietPeriod time.Duration
-@@ -308 +309,2 @@
+@@ -105,0 +106 @@
++	rooLastScans          map[string]time.Time
+@@ -133,0 +135 @@
++		rooLastScans:          make(map[string]time.Time),
+@@ -308 +310 @@
 -		a.resetNotifyTimer(a.notifyDelay)
-+		a.rooQuietPeriod = min(a.notifyDelay, time.Second)
-+		a.resetNotifyTimer(a.rooQuietPeriod)
++		a.resetNotifyTimer(a.rooTick())
 @@ -320,0 +323 @@
-+	defer func() { a.rooQuietPeriod = a.notifyDelay }()
-@@ -409 +412 @@
++	a.rooForgetScans(time.Now())
+@@ -335 +338 @@
+-		a.resetNotifyTimer(a.notifyDelay)
++		a.resetNotifyTimer(a.rooTick())
+@@ -368,3 +371,3 @@
+-	case duration < a.notifyDelay/10:
+-		nextDelay = a.notifyDelay
+-	case duration+buffer > a.notifyDelay:
++	case duration < a.rooTick()/10:
++		nextDelay = a.rooTick()
++	case duration+buffer > a.rooTick():
+@@ -373 +376 @@
+-		nextDelay = a.notifyDelay - duration
++		nextDelay = a.rooTick() - duration
+@@ -392 +395 @@
+-		if a.isOld(event, currTime, delayRem) {
++		if a.isOld(filepath.Join(dirPath, name), event, currTime, delayRem) {
+@@ -393,0 +397 @@
++			a.rooLastScans[filepath.Join(dirPath, name)] = currTime
+@@ -400 +404 @@
+-func (a *aggregator) isOld(ev *aggregatedEvent, currTime time.Time, delayRem bool) bool {
++func (a *aggregator) isOld(path string, ev *aggregatedEvent, currTime time.Time, delayRem bool) bool {
+@@ -409 +413 @@
 -	if (!delayRem || ev.evType == fs.NonRemove) && 2*currTime.Sub(ev.lastModTime) > a.notifyDelay {
-+	if (!delayRem || ev.evType == fs.NonRemove) && 2*currTime.Sub(ev.lastModTime) > a.rooQuietPeriod {
-@@ -439,0 +443 @@
-+	a.rooQuietPeriod = a.notifyDelay
++	if (!delayRem || ev.evType == fs.NonRemove) && a.rooSettled(path, ev, currTime) {

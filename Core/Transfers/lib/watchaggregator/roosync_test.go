@@ -10,7 +10,7 @@ import (
 	"github.com/syncthing/syncthing/lib/fs"
 )
 
-func TestRooFirstChangeIsQuick(t *testing.T) {
+func TestRooOnlyRepeatedChangesWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -20,20 +20,30 @@ func TestRooFirstChangeIsQuick(t *testing.T) {
 		Aggregate(ctx, in, out, folder, defaultCfg, events.NoopLogger)
 		time.Sleep(20 * time.Second)
 
-		start := time.Now()
-		in <- fs.Event{Name: "note", Type: fs.NonRemove}
-		<-out
-		if waited := time.Since(start); waited != time.Second {
-			t.Fatalf("first change waited %v", waited)
+		change := func(name string) time.Time {
+			in <- fs.Event{Name: name, Type: fs.NonRemove}
+			return time.Now()
+		}
+		for _, name := range []string{"first", "second", "busy"} {
+			start := change(name)
+			if <-out; time.Since(start) > 2*time.Second {
+				t.Fatalf("%s waited %v", name, time.Since(start))
+			}
 		}
 
-		for range 15 {
+		start := change("busy")
+		if <-out; time.Since(start) < 9*time.Second {
+			t.Fatalf("a repeated change was scanned after %v", time.Since(start))
+		}
+
+		start = change("busy")
+		for time.Since(start) < 55*time.Second {
 			select {
 			case <-out:
-				t.Fatalf("busy file scanned again after %v", time.Since(start))
+				t.Fatalf("a file that keeps changing was scanned after %v", time.Since(start))
 			case <-time.After(3 * time.Second):
+				change("busy")
 			}
-			in <- fs.Event{Name: "note", Type: fs.NonRemove}
 		}
 		<-out
 	})
