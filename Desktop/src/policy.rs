@@ -51,16 +51,18 @@ fn apply_power_policy_inner(client: &crate::syncconfig::RestClient) -> Result<()
     let mut changed = false;
     let mut outcome = Ok(());
     if restricted {
-        for folder in &folders {
-            if folder.paused || policy_paused.contains(&folder.id) {
-                continue;
-            }
-            if let Err(e) = pause_folder(client, &folder.id, true) {
+        let running: Vec<String> = folders.iter().filter(|f| !f.paused).map(|f| f.id.clone()).collect();
+        if !running.iter().all(|id| policy_paused.contains(id)) {
+            policy_paused.extend(running.iter().cloned());
+            crate::settings::mutate_settings(|settings| {
+                settings.policy_paused_folders = policy_paused.iter().cloned().collect();
+            })?;
+        }
+        for id in &running {
+            if let Err(e) = pause_folder(client, id, true) {
                 outcome = Err(e);
                 break;
             }
-            policy_paused.insert(folder.id.clone());
-            changed = true;
         }
     } else {
         for folder in &folders {
