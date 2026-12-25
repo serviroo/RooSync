@@ -657,10 +657,8 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
     if let Some(obj) = snapshot.device_stats.as_object() {
         for (k, val) in obj {
             if let Some(raw) = val.get("lastSeen").and_then(|x| x.as_str()) {
-                if !raw.starts_with("1970-01-01") {
-                    if let Ok(secs) = roosync::status::parse_rfc3339_seconds(raw) {
-                        last_seen.insert(k.clone(), secs);
-                    }
+                if let Some(secs) = roosync::status::parse_rfc3339_seconds(raw).ok().filter(|secs| *secs > 0) {
+                    last_seen.insert(k.clone(), secs);
                 }
             }
         }
@@ -1543,12 +1541,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                         }
                     }
                     let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let body = serde_json::json!({ "folder": id, "paused": paused });
-                    client.do_request("POST", "/rest/roosync/v1/pause", Some(body.to_string().as_bytes()))?;
-                    if !paused {
-                        roosync::settings::mutate_settings(|s| s.policy_paused_folders.retain(|f| f != &id))?;
-                    }
-                    Ok(())
+                    roosync::policy::pause_folder_by_hand(&client, &id, paused)
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
