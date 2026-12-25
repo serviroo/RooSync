@@ -2308,7 +2308,7 @@ final class SyncStore {
         do {
             defer { networkGate.release() }
             try await ensureCoreRunning()
-            let previous = preferences
+            let previous = mergeNetworkPreferences(from: try await api.options())
             do {
                 try await api.saveOptions(optionsPatch(for: value))
                 try await applyLANRestrictionCore(value.lanOnly)
