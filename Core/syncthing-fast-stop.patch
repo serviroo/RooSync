@@ -1,0 +1,176 @@
+diff --git a/lib/connections/connections_test.go b/lib/connections/connections_test.go
+index 7488157..a37c189 100644
+--- a/lib/connections/connections_test.go
++++ b/lib/connections/connections_test.go
+@@ -19,6 +19,7 @@ import (
+ 	"strings"
+ 	"sync"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	"github.com/thejerf/suture/v4"
+@@ -28,6 +29,7 @@ import (
+ 	"github.com/syncthing/syncthing/lib/events"
+ 	"github.com/syncthing/syncthing/lib/nat"
+ 	"github.com/syncthing/syncthing/lib/protocol"
++	"github.com/syncthing/syncthing/lib/protocol/mocks"
+ 	"github.com/syncthing/syncthing/lib/tlsutil"
+ )
+ 
+@@ -501,3 +503,23 @@ func mustGetCert(b interface{ Fatal(...any) }) tls.Certificate {
+ 	}
+ 	return cert
+ }
++
++func TestAddedConnectionClosesOnlyOlderConnections(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		older, added := new(mocks.Connection), new(mocks.Connection)
++		older.PriorityReturns(20)
++		added.PriorityReturns(10)
++
++		var c deviceConnectionTracker
++		c.accountAddedConnection(older, protocol.Hello{}, 5)
++		c.accountAddedConnection(added, protocol.Hello{}, 5)
++		synctest.Wait()
++
++		if n := older.CloseCallCount(); n != 1 {
++			t.Errorf("worse older connection closed %d times, want 1", n)
++		}
++		if n := added.CloseCallCount(); n != 0 {
++			t.Errorf("new connection closed %d times, want 0", n)
++		}
++	})
++}
+diff --git a/lib/connections/relay_dial.go b/lib/connections/relay_dial.go
+index d21d956..de5800b 100644
+--- a/lib/connections/relay_dial.go
++++ b/lib/connections/relay_dial.go
+@@ -56,7 +56,7 @@ func (d *relayDialer) Dial(ctx context.Context, id protocol.DeviceID, uri *url.U
+ 		tc = tls.Client(conn, d.tlsCfg)
+ 	}
+ 
+-	err = tlsTimedHandshake(tc)
++	err = tlsTimedHandshake(ctx, tc)
+ 	if err != nil {
+ 		tc.Close()
+ 		return internalConn{}, err
+diff --git a/lib/connections/relay_listen.go b/lib/connections/relay_listen.go
+index 6e45b3c..f1c220f 100644
+--- a/lib/connections/relay_listen.go
++++ b/lib/connections/relay_listen.go
+@@ -101,7 +101,7 @@ func (t *relayListener) handleInvitations(ctx context.Context, clnt client.Relay
+ 				tc = tls.Client(conn, t.tlsCfg)
+ 			}
+ 
+-			err = tlsTimedHandshake(tc)
++			err = tlsTimedHandshake(ctx, tc)
+ 			if err != nil {
+ 				tc.Close()
+ 				slog.WarnContext(ctx, "Failed TLS handshake", slogutil.Error(err))
+diff --git a/lib/connections/service.go b/lib/connections/service.go
+index 63d3728..ae2dc19 100644
+--- a/lib/connections/service.go
++++ b/lib/connections/service.go
+@@ -1089,10 +1089,10 @@ func urlsToStrings(urls []*url.URL) []string {
+ 	return strings
+ }
+ 
+-func tlsTimedHandshake(tc *tls.Conn) error {
++func tlsTimedHandshake(ctx context.Context, tc *tls.Conn) error {
+ 	tc.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
+ 	defer tc.SetDeadline(time.Time{})
+-	return tc.Handshake()
++	return tc.HandshakeContext(ctx)
+ }
+ 
+ // IsAllowedNetwork returns true if the given host (IP or resolvable
+@@ -1363,18 +1363,19 @@ func (c *deviceConnectionTracker) accountAddedConnection(conn protocol.Connectio
+ 		c.connections = make(map[protocol.DeviceID][]protocol.Connection)
+ 		c.wantConnections = make(map[protocol.DeviceID]int)
+ 	}
++	d := conn.DeviceID()
++
++	// Close any connections we no longer want to retain.
++	c.closeWorsePriorityConnectionsLocked(d, conn.Priority()-upgradeThreshold)
++
+ 	// Add the connection to the list of current connections and remember
+ 	// how many total connections they want
+-	d := conn.DeviceID()
+ 	c.connections[d] = append(c.connections[d], conn)
+ 	c.wantConnections[d] = h.NumConnections
+ 	l.Debugf("Added connection for %s (now %d), they want %d connections", d.Short(), len(c.connections[d]), h.NumConnections)
+ 
+ 	// Update active connections metric
+ 	metricDeviceActiveConnections.WithLabelValues(d.String()).Inc()
+-
+-	// Close any connections we no longer want to retain.
+-	c.closeWorsePriorityConnectionsLocked(d, conn.Priority()-upgradeThreshold)
+ }
+ 
+ func (c *deviceConnectionTracker) accountRemovedConnection(conn protocol.Connection) {
+diff --git a/lib/connections/tcp_dial.go b/lib/connections/tcp_dial.go
+index 22d4621..285551f 100644
+--- a/lib/connections/tcp_dial.go
++++ b/lib/connections/tcp_dial.go
+@@ -52,7 +52,7 @@ func (d *tcpDialer) Dial(ctx context.Context, _ protocol.DeviceID, uri *url.URL)
+ 	}
+ 
+ 	tc := tls.Client(conn, d.tlsCfg)
+-	err = tlsTimedHandshake(tc)
++	err = tlsTimedHandshake(ctx, tc)
+ 	if err != nil {
+ 		tc.Close()
+ 		return internalConn{}, err
+diff --git a/lib/connections/tcp_listen.go b/lib/connections/tcp_listen.go
+index 91908d0..f12f0a7 100644
+--- a/lib/connections/tcp_listen.go
++++ b/lib/connections/tcp_listen.go
+@@ -157,7 +157,7 @@ func (t *tcpListener) serve(ctx context.Context) error {
+ 		}
+ 
+ 		tc := tls.Server(conn, t.tlsCfg)
+-		if err := tlsTimedHandshake(tc); err != nil {
++		if err := tlsTimedHandshake(ctx, tc); err != nil {
+ 			slog.WarnContext(ctx, "Failed TLS handshake", slogutil.Address(tc.RemoteAddr()), slogutil.Error(err))
+ 			tc.Close()
+ 			continue
+diff --git a/lib/protocol/protocol.go b/lib/protocol/protocol.go
+index ef416cd..1ede83d 100644
+--- a/lib/protocol/protocol.go
++++ b/lib/protocol/protocol.go
+@@ -970,6 +970,11 @@ func (c *rawConnection) shouldCompressMessage(msg proto.Message) bool {
+ // argument specifies the reason for closing the connection.
+ func (c *rawConnection) Close(err error) {
+ 	c.sendCloseOnce.Do(func() {
++		select {
++		case <-c.started:
++		default:
++			return
++		}
+ 		done := make(chan struct{})
+ 		timeout := time.NewTimer(CloseTimeout)
+ 		select {
+diff --git a/lib/protocol/protocol_test.go b/lib/protocol/protocol_test.go
+index 2c57f89..574e601 100644
+--- a/lib/protocol/protocol_test.go
++++ b/lib/protocol/protocol_test.go
+@@ -741,3 +741,18 @@ func getRawConnection(c Connection) *rawConnection {
+ 	}
+ 	return raw
+ }
++
++func TestCloseBeforeStart(t *testing.T) {
++	m := newTestModel()
++	rw := testutil.NewBlockingRW()
++	c := getRawConnection(NewConnection(c0ID, rw, rw, testutil.NoopCloser{}, m, new(mockedConnectionInfo), CompressionAlways, testKeyGen))
++
++	start := time.Now()
++	c.Close(errManual)
++	if d := time.Since(start); d > CloseTimeout/2 {
++		t.Fatalf("closing a connection that was never started took %v", d)
++	}
++	if err := m.closedError(); err != errManual {
++		t.Fatalf("got close error %v, want %v", err, errManual)
++	}
++}

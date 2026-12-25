@@ -2282,7 +2282,6 @@ final class SyncStore {
 
     func savePreferences(_ value: NetworkPreferences) async {
         await networkGate.acquire()
-        let previousPreferences = preferences
         do {
             defer { networkGate.release() }
             try await ensureCoreRunning()
@@ -2294,14 +2293,9 @@ final class SyncStore {
                 maxSendKbps: value.maxSendKbps,
                 maxRecvKbps: value.maxReceiveKbps
             )
+            try await api.saveOptions(patch)
+            try await applyLANRestrictionCore(value.lanOnly)
             preferences = value
-            do {
-                try await api.saveOptions(patch)
-                try await applyLANRestrictionCore(value.lanOnly)
-            } catch {
-                preferences = previousPreferences
-                throw error
-            }
             UserDefaults.standard.set(value.discoveryEnabled, forKey: "discoveryEnabled")
             UserDefaults.standard.set(value.relaysEnabled, forKey: "relaysEnabled")
             UserDefaults.standard.set(value.lanOnly, forKey: "lanOnly")

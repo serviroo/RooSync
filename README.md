@@ -164,7 +164,7 @@ in Obsidian before relying on that layout. Cloud-backed Files providers can
 also require coordinated access; RooSync's Syncthing core operates on file
 paths, so use a local folder for the most predictable behavior.
 
-**Validation gap:** The simulator-to-Docker test does not launch Obsidian or
+**Validation gap:** The simulator end-to-end test does not launch Obsidian or
 exercise the Files picker and security-scoped bookmark flow. No physical iPhone
 test has confirmed that Obsidian can open a RooSync-owned or bookmark-granted
 vault; verify that workflow on the intended device before relying on it.
@@ -389,7 +389,7 @@ not a promise of always-on iPhone synchronization.
 ## Build and end-to-end checks
 
 GitHub Actions builds the iOS app on macOS and runs simulator end-to-end checks
-against a desktop Syncthing peer in Docker. The test asserts files arriving in
+against a desktop Syncthing peer. The test asserts files arriving in
 both directions and verifies conflict-file handling.
 
 ```sh
@@ -412,12 +412,9 @@ and garbage links change nothing, self-invites fail, and a sentinel file
 arrives in both directions. It is a simulator result, not physical-iPhone
 proof; the pairing flow has not yet been exercised on a physical iPhone.
 
-The end-to-end script requires Xcode, an iOS Simulator runtime, and a working
-Docker engine. On a macOS host without nested virtualization, start Colima with
-its QEMU backend (`colima start --vm-type qemu --runtime docker`); the script
-uses Lima SSH forwarding for the Docker peer. The GitHub Actions `macos-15`
-Apple Silicon runner also uses QEMU rather than Apple's nested virtualization.
-The script pairs the simulator app's embedded core with a Docker Syncthing peer,
+The end-to-end script requires Xcode and an iOS Simulator runtime. It downloads
+the official Syncthing 2.1.7 for macOS, checks its SHA-256, and runs it as the
+desktop peer. The script pairs the simulator app's embedded core with that peer,
 checks a sample vault in both directions, creates a concurrent-edit conflict,
 and exercises **Keep copy** and **Delete** in the app's UI tests. Screenshot and
 accessibility evidence is stored in the XCUITest result bundle; the script does

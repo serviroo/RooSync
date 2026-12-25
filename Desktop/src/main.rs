@@ -129,18 +129,8 @@ fn print_status() -> Result<(), String> {
         }
         match &folder.status {
             Some(status) => {
-                let fs = roosync::status::FolderStatus {
-                    state: status.state.clone(),
-                    need_files: status.need_files,
-                    need_bytes: status.need_bytes,
-                    pull_errors: status.pull_errors,
-                    state_changed: status.state_changed.clone(),
-                    global_bytes: status.global_bytes,
-                    in_sync_bytes: status.in_sync_bytes,
-                    sequence: status.sequence,
-                };
                 let paused_note = if folder.paused { " (paused)" } else { "" };
-                println!("Folder {}: {}{} — {}", label, fs.summary(), paused_note, folder.path);
+                println!("Folder {}: {}{} — {}", label, status.summary(), paused_note, folder.path);
             }
             None => println!("Folder {}: status unknown — {}", label, folder.path),
         }
