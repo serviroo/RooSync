@@ -35,6 +35,7 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
             changed = true;
         }
     } else {
+        let existing: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
         for folder in &folders {
             if !policy_paused.contains(&folder.id) || !folder.paused {
                 continue;
@@ -43,11 +44,21 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
             policy_paused.remove(&folder.id);
             changed = true;
         }
+        let stale: Vec<String> = policy_paused.iter().filter(|id| !existing.contains(*id)).cloned().collect();
+        for id in stale {
+            policy_paused.remove(&id);
+            changed = true;
+        }
     }
-    let tracked = policy_paused.len();
-    policy_paused.retain(|id| folders.iter().any(|f| &f.id == id));
-    if !changed && policy_paused.len() == tracked {
-        return Ok(());
+    if !changed {
+        let current: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
+        let stale: Vec<String> = policy_paused.iter().filter(|id| !current.contains(*id)).cloned().collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        for id in stale {
+            policy_paused.remove(&id);
+        }
     }
     let list: Vec<String> = policy_paused.iter().cloned().collect();
     crate::settings::mutate_settings(|settings| {
