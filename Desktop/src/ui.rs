@@ -657,10 +657,8 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
     if let Some(obj) = snapshot.device_stats.as_object() {
         for (k, val) in obj {
             if let Some(raw) = val.get("lastSeen").and_then(|x| x.as_str()) {
-                if !raw.starts_with("1970-01-01") {
-                    if let Ok(secs) = roosync::status::parse_rfc3339_seconds(raw) {
-                        last_seen.insert(k.clone(), secs);
-                    }
+                if let Some(secs) = roosync::status::parse_rfc3339_seconds(raw).ok().filter(|secs| *secs > 0) {
+                    last_seen.insert(k.clone(), secs);
                 }
             }
         }

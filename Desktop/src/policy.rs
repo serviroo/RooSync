@@ -25,6 +25,7 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
     let restricted = crate::settings::is_policy_restricted(&settings);
     let mut policy_paused: HashSet<String> = settings.policy_paused_folders.iter().cloned().collect();
     let mut changed = false;
+    let mut newly_paused = Vec::new();
     let mut outcome = Ok(());
     if restricted {
         for folder in &folders {
@@ -35,17 +36,19 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
                 outcome = Err(e);
                 break;
             }
-            policy_paused.insert(folder.id.clone());
+            newly_paused.push(folder.id.clone());
             changed = true;
         }
     } else {
         for folder in &folders {
-            if !policy_paused.contains(&folder.id) || !folder.paused {
+            if !policy_paused.contains(&folder.id) {
                 continue;
             }
-            if let Err(e) = pause_folder(client, &folder.id, false) {
-                outcome = Err(e);
-                break;
+            if folder.paused {
+                if let Err(e) = pause_folder(client, &folder.id, false) {
+                    outcome = Err(e);
+                    break;
+                }
             }
             policy_paused.remove(&folder.id);
             changed = true;
@@ -56,9 +59,9 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
     if !changed && policy_paused.len() == tracked {
         return outcome;
     }
-    let list: Vec<String> = policy_paused.iter().cloned().collect();
     crate::settings::mutate_settings(|settings| {
-        settings.policy_paused_folders = list;
+        settings.policy_paused_folders.retain(|id| policy_paused.contains(id));
+        settings.policy_paused_folders.extend(newly_paused);
     })?;
     outcome
 }
