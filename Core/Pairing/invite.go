@@ -188,24 +188,6 @@ func CanonicalDeviceID(raw string) (string, error) {
 	return canonical.String(), nil
 }
 
-func IsCanonicalDeviceID(id string) bool {
-	if len(id) != 63 {
-		return false
-	}
-	for block := 0; block < 8; block++ {
-		for i := 0; i < 7; i++ {
-			c := id[block*8+i]
-			if !(c >= 'A' && c <= 'Z' || c >= '2' && c <= '7') {
-				return false
-			}
-		}
-		if block < 7 && id[block*8+7] != '-' {
-			return false
-		}
-	}
-	return true
-}
-
 func (i Invite) URL() string {
 	return Scheme + "://" + Authority + Path + "?id=" + i.ID + "&endpoint=" + url.QueryEscape(i.Endpoint.String())
 }
@@ -248,11 +230,6 @@ func RuleAllows(rules []string, addr netip.Addr) bool {
 	return len(rules) == 0
 }
 
-var lanOnlyRanges = []string{
-	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
-	"fc00::/7", "fe80::/10", "::1/128",
-}
-
 var lanOnlyPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("172.16.0.0/12"),
@@ -266,24 +243,8 @@ var lanOnlyPrefixes = []netip.Prefix{
 
 const tailscaleULADeny = "!fd7a:115c:a1e0::/48"
 
-func LANOnlyRanges() []string {
-	return append([]string(nil), lanOnlyRanges...)
-}
-
 func IntersectForLANOnly(rules []string) ([]string, error) {
 	return intersectWithPrefixes(rules, lanOnlyPrefixes, tailscaleULADeny)
-}
-
-func IntersectWithRanges(rules []string, ranges []string, extraDeny ...string) ([]string, error) {
-	prefixes := make([]netip.Prefix, 0, len(ranges))
-	for _, lan := range ranges {
-		lanPrefix, err := netip.ParsePrefix(lan)
-		if err != nil {
-			return nil, fmt.Errorf("the LAN range %q is not a valid prefix: %w", lan, err)
-		}
-		prefixes = append(prefixes, lanPrefix)
-	}
-	return intersectWithPrefixes(rules, prefixes, extraDeny...)
 }
 
 func intersectWithPrefixes(rules []string, ranges []netip.Prefix, extraDeny ...string) ([]string, error) {

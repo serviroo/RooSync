@@ -12,16 +12,9 @@ class UiaDriver {
     [DllImport("user32.dll")] static extern bool ShowWindow(System.IntPtr hwnd, int cmd);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(System.IntPtr hwnd);
 
-    [DllImport("user32.dll")] static extern System.IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint pid);
-    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint attachTo, bool attachIt);
-    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
 
     static void Foreground(AutomationElement win) {
-        // SetForegroundWindow silently fails unless this process owns the foreground:
-        // the bridge process never does. AttachThreadInput to the foreground thread
-        // temporarily shares its input state, which makes the foreground call stick,
-        // so the first click reaches the control instead of only activating the window.
         try {
             var hwnd = new System.IntPtr(win.Current.NativeWindowHandle);
             ShowWindow(hwnd, 9);
@@ -32,47 +25,6 @@ class UiaDriver {
     }
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, int data, int extra);
     const uint MOUSEEVENTF_LEFTDOWN = 0x02, MOUSEEVENTF_LEFTUP = 0x04;
-
-    [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] inputs, int size);
-    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
-    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
-    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk; public ushort scan; public uint flags; public uint time; public System.IntPtr extra; }
-    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
-    const uint INPUT_KEYBOARD = 1, KEYEVENTF_UNICODE = 0x0004, KEYEVENTF_KEYUP = 0x0002;
-
-    [DllImport("user32.dll")] static extern short VkKeyScan(char ch);
-    static bool KeyInput(ushort vk, ushort scan, uint flags) {
-        var input = new INPUT();
-        input.type = INPUT_KEYBOARD;
-        input.u.ki.vk = vk;
-        input.u.ki.scan = scan;
-        input.u.ki.flags = flags;
-        input.u.ki.time = 0;
-        input.u.ki.extra = System.IntPtr.Zero;
-        return SendInput(1, new INPUT[]{input}, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT))) == 1;
-    }
-    static bool TypeUnicode(string text) {
-        const ushort VK_SHIFT = 0x10;
-        foreach (var ch in text) {
-            if (ch < 128) {
-                short scan = VkKeyScan(ch);
-                if (scan != -1) {
-                    ushort vk = (ushort)(scan & 0xff);
-                    bool shift = (scan >> 8 & 1) != 0;
-                    bool ok = true;
-                    if (shift) ok = KeyInput(VK_SHIFT, 0, 0);
-                    ok = KeyInput(vk, 0, 0) && ok;
-                    ok = KeyInput(vk, 0, KEYEVENTF_KEYUP) && ok;
-                    if (shift) ok = KeyInput(VK_SHIFT, 0, KEYEVENTF_KEYUP) && ok;
-                    if (!ok) return false;
-                    continue;
-                }
-            }
-            if (!KeyInput(0, ch, KEYEVENTF_UNICODE)) return false;
-            if (!KeyInput(0, ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)) return false;
-        }
-        return true;
-    }
 
     static string BaseDir() { return AppDomain.CurrentDomain.BaseDirectory; }
 
@@ -245,13 +197,6 @@ class UiaDriver {
                     Console.WriteLine("no-window");
                     return 1;
                 }
-                case "dump": {
-                    var win = FindWindow(titlePart);
-                    if (win == null) { Console.WriteLine("no-window"); return 1; }
-                    foreach (var w in Widgets(win))
-                        Console.WriteLine("DUMP: " + w.Role + " '" + w.Name + "'");
-                    return 0;
-                }
                 case "click":
                 case "clickprefix": {
                     bool prefix = cmd == "clickprefix";
@@ -269,12 +214,10 @@ class UiaDriver {
                     Console.WriteLine("nothing clickable named " + args[1]);
                     return 1;
                 }
-                case "invoke":
                 case "invokeprefix": {
-                    bool prefix = cmd == "invokeprefix";
                     var win2 = FindWindow(titlePart);
                     if (win2 == null) { Console.WriteLine("no-window"); return 1; }
-                    var el2 = Find(win2, args[1], prefix);
+                    var el2 = Find(win2, args[1], true);
                     if (el2 == null) { Console.WriteLine("no element named " + args[1]); return 1; }
                     object ipat;
                     try {
@@ -286,54 +229,6 @@ class UiaDriver {
                     } catch (Exception ex) { Console.WriteLine("invoke failed: " + ex.Message); return 1; }
                     Console.WriteLine("no invoke pattern on " + args[1]);
                     return 1;
-                }
-                case "getvalue": {
-                    var win = FindWindow(titlePart);
-                    if (win == null) { Console.WriteLine("no-window"); return 1; }
-                    var el = Find(win, args[1], false) ?? Find(win, args[1], true);
-                    if (el == null) { Console.WriteLine("nothing named " + args[1]); return 1; }
-                    object vp;
-                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) {
-                        Console.WriteLine("VALUE: " + ((ValuePattern)vp).Current.Value);
-                        return 0;
-                    }
-                    Console.WriteLine("no value pattern");
-                    return 1;
-                }
-                case "typeinput": {
-                    var win = FindWindow(titlePart);
-                    if (win == null) { Console.WriteLine("no-window"); return 1; }
-                    int pinned = TargetPid();
-                    if (pinned == 0) { Console.WriteLine("no pinned fixture pid; refusing to type"); return 1; }
-                    var fgBefore = GetForegroundWindow();
-                    uint fgPidBefore;
-                    GetWindowThreadProcessId(fgBefore, out fgPidBefore);
-                    if ((int)fgPidBefore != pinned) { Console.WriteLine("foreground window belongs to pid " + fgPidBefore + ", not the pinned " + pinned + "; refusing to type"); return 1; }
-                    Foreground(win);
-                    var el = Find(win, args[1], false) ?? Find(win, args[1], true);
-                    if (el == null) { Console.WriteLine("no entry named " + args[1]); return 1; }
-                    try {
-                        var r = el.Current.BoundingRectangle;
-                        if (r.Width > 0 && r.Height > 0) {
-                            SetCursorPos((int)(r.X + r.Width / 2), (int)(r.Y + r.Height / 2));
-                            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-                            Thread.Sleep(60);
-                            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-                            Thread.Sleep(300);
-                        }
-                    } catch { }
-                    try { el.SetFocus(); Thread.Sleep(300); } catch (System.Exception ex) { Console.WriteLine("setfocus err: " + ex.Message); return 1; }
-                    var fg = GetForegroundWindow();
-                    uint fgPid;
-                    GetWindowThreadProcessId(fg, out fgPid);
-                    if ((int)fgPid != pinned) { Console.WriteLine("foreground window belongs to pid " + fgPid + ", not the pinned " + pinned + "; refusing to type"); return 1; }
-                    try {
-                        var focused = AutomationElement.FocusedElement;
-                        if (focused == null || !focused.Equals(el)) { Console.WriteLine("target field does not hold focus; refusing to type"); return 1; }
-                    } catch (System.Exception exf) { Console.WriteLine("focus check err: " + exf.Message); return 1; }
-                    if (!TypeUnicode(args[2])) { Console.WriteLine("SendInput did not accept every input"); return 1; }
-                    Thread.Sleep(200);
-                    return 0;
                 }
                 case "type": {
                     var win = FindWindow(titlePart);
@@ -367,18 +262,6 @@ class UiaDriver {
                         Thread.Sleep(500);
                     }
                     Console.WriteLine("text never appeared: " + args[1]);
-                    return 1;
-                }
-                case "close": {
-                    var win = FindWindow(titlePart);
-                    if (win == null) return 1;
-                    try {
-                        object wp;
-                        if (win.TryGetCurrentPattern(WindowPattern.Pattern, out wp)) {
-                            ((WindowPattern)wp).Close();
-                            return 0;
-                        }
-                    } catch { }
                     return 1;
                 }
             }

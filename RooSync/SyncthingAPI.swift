@@ -607,79 +607,6 @@ final class SyncthingAPI: Sendable {
         )
     }
 
-    func pinDevice(_ deviceID: String, address: String, networks: [String]) async throws {
-        try await send(try deviceConfigPath(deviceID), method: "PATCH", json: [
-            "addresses": [address],
-            "allowedNetworks": networks
-        ])
-    }
-
-    func addPairedDevice(id: String, address: String, allowedNetworks: [String]) async throws {
-        var value = try await json("/rest/config/defaults/device") as? [String: Any] ?? [:]
-        value["deviceID"] = id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        value["name"] = ""
-        value["addresses"] = [address]
-        value["allowedNetworks"] = allowedNetworks
-        value["autoAcceptFolders"] = false
-        value["introducer"] = false
-        try await send("/rest/config/devices", method: "POST", json: value)
-    }
-
-    func devices() async throws -> [SyncthingDevice] {
-        try await decoded("/rest/config/devices")
-    }
-
-    func connectionsSnapshot() async throws -> ConnectionsSnapshot {
-        struct TotalPayload: Decodable {
-            let inBytesTotal: Int64?
-            let outBytesTotal: Int64?
-        }
-        struct EntryPayload: Decodable {
-            let connected: Bool?
-            let type: String?
-            let inBytesTotal: Int64?
-            let outBytesTotal: Int64?
-        }
-        struct ResponsePayload: Decodable {
-            let connections: [String: EntryPayload]?
-            let total: TotalPayload?
-        }
-        let data = try await request("/rest/system/connections")
-        let payload = try JSONDecoder().decode(ResponsePayload.self, from: data)
-        var devices: [String: ConnectionEntry] = [:]
-        for (id, entry) in payload.connections ?? [:] {
-            devices[id] = ConnectionEntry(
-                connected: entry.connected ?? false,
-                type: entry.type ?? "",
-                inBytesTotal: entry.inBytesTotal ?? 0,
-                outBytesTotal: entry.outBytesTotal ?? 0
-            )
-        }
-        return ConnectionsSnapshot(
-            devices: devices,
-            totalInBytes: payload.total?.inBytesTotal ?? 0,
-            totalOutBytes: payload.total?.outBytesTotal ?? 0
-        )
-    }
-
-    func connections() async throws -> Set<String> {
-        let snapshot = try await connectionsSnapshot()
-        return Set(snapshot.devices.filter { $0.value.connected }.map(\.key))
-    }
-
-    func deviceStats() async throws -> [String: Date] {
-        let value = try await json("/rest/stats/device") as? [String: Any] ?? [:]
-        var seen: [String: Date] = [:]
-        for (id, entry) in value {
-            guard let record = entry as? [String: Any],
-                  let raw = record["lastSeen"] as? String,
-                  let date = parseSyncthingDate(raw),
-                  date.timeIntervalSince1970 > 0 else { continue }
-            seen[id] = date
-        }
-        return seen
-    }
-
     func renameDevice(_ id: String, name: String) async throws {
         try await send(try deviceConfigPath(id), method: "PATCH", json: ["name": name])
     }
@@ -735,17 +662,6 @@ final class SyncthingAPI: Sendable {
         try await send("/rest/config/devices", method: "POST", json: value)
     }
 
-    func discovery() async throws -> [String: [String]] {
-        let value = try await json("/rest/system/discovery") as? [String: Any] ?? [:]
-        var out: [String: [String]] = [:]
-        for (key, entry) in value {
-            guard let record = entry as? [String: Any],
-                  let addresses = record["addresses"] as? [String] else { continue }
-            out[key] = addresses
-        }
-        return out
-    }
-
     func deviceDefaultNetworks() async throws -> [String] {
         let value = try await json("/rest/config/defaults/device") as? [String: Any] ?? [:]
         return value["allowedNetworks"] as? [String] ?? []
@@ -785,13 +701,6 @@ final class SyncthingAPI: Sendable {
         try await send(try folderConfigPath(folderID), method: "PATCH", json: ["path": path])
     }
 
-    func setFolderSharing(_ folderID: String, deviceIDs: [String]) async throws {
-        let route = try folderConfigPath(folderID)
-        var value = try await json(route) as? [String: Any] ?? [:]
-        value["devices"] = deviceIDs.map { ["deviceID": $0] }
-        try await send(route, method: "PUT", json: value)
-    }
-
     func setPaused(_ paused: Bool, folderID: String) async throws {
         try await send(try folderConfigPath(folderID), method: "PATCH", json: ["paused": paused])
     }
@@ -816,16 +725,6 @@ final class SyncthingAPI: Sendable {
     func setIgnores(_ content: String, folderID: String) async throws {
         let patterns = content.components(separatedBy: .newlines)
         try await send("/rest/db/ignores", query: [URLQueryItem(name: "folder", value: folderID)], method: "POST", json: ["ignore": patterns])
-    }
-
-    func pendingDevices() async throws -> [PendingDevice] {
-        let value = try await json("/rest/cluster/pending/devices") as? [String: [String: Any]] ?? [:]
-        return value.map { key, info in
-            PendingDevice(id: key, name: info["name"] as? String ?? info["deviceName"] as? String ?? key, address: info["address"] as? String ?? "")
-        }.sorted {
-            let order = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
-            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-        }
     }
 
     func dismissPendingDevice(_ deviceID: String) async throws {
