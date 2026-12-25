@@ -553,7 +553,7 @@ final class SyncStore {
             let refreshedConnected = Set(connSnapshot.devices.filter { $0.value.connected }.map(\.key))
             let refreshedLastSeen = snap.deviceLastSeen
             let optionValues = snap.options
-            try await applyLANRestrictionIfNeeded(devices: snap.devices)
+            try await applyLANRestrictionIfNeeded()
             let reauthorizationWarning = foldersNeedingReauthorization.isEmpty
                 ? nil
                 : "RooSync needs folder access again. Open each affected folder and choose its location."
@@ -2308,12 +2308,13 @@ final class SyncStore {
         do {
             defer { networkGate.release() }
             try await ensureCoreRunning()
+            let previous = preferences
             do {
                 try await api.saveOptions(optionsPatch(for: value))
                 try await applyLANRestrictionCore(value.lanOnly)
             } catch {
-                try? await api.saveOptions(optionsPatch(for: preferences))
-                try? await applyLANRestrictionCore(preferences.lanOnly)
+                try? await api.saveOptions(optionsPatch(for: previous))
+                try? await applyLANRestrictionCore(previous.lanOnly)
                 throw error
             }
             preferences = value
@@ -2539,7 +2540,7 @@ final class SyncStore {
         try await applyLANRestrictionCore(enabled)
     }
 
-    private func applyLANRestrictionIfNeeded(devices: [SyncthingDevice]) async throws {
+    private func applyLANRestrictionIfNeeded() async throws {
         let enabled = UserDefaults.standard.object(forKey: "lanOnly") as? Bool ?? false
         if !enabled {
             let stored = UserDefaults.standard.dictionary(forKey: "originalAllowedNetworks") as? [String: [String]]
@@ -2547,34 +2548,11 @@ final class SyncStore {
                 return
             }
         }
-        let records = devices.map {
-            DeviceConfigurationRecord(
-                deviceID: $0.deviceID,
-                name: $0.name,
-                addresses: $0.addresses ?? [],
-                allowedNetworks: $0.allowedNetworks ?? [],
-                autoAcceptFolders: false,
-                introducer: false,
-                untrusted: $0.isUntrusted
-            )
-        }
-        try await applyLANRestriction(configurations: records)
+        try await applyLANRestriction()
     }
 
-    func applyLANRestriction(configurations: [DeviceConfigurationRecord]) async throws {
-        await networkGate.acquire()
-        defer { networkGate.release() }
-        let enabled = UserDefaults.standard.object(forKey: "lanOnly") as? Bool ?? false
-        try await applyLANRestrictionCore(enabled, configurations: configurations)
-    }
-
-    func applyLANRestrictionCore(_ enabled: Bool, configurations: [DeviceConfigurationRecord]? = nil) async throws {
-        let records: [DeviceConfigurationRecord]
-        if let configurations {
-            records = configurations
-        } else {
-            records = try await api.deviceConfigurations()
-        }
+    func applyLANRestrictionCore(_ enabled: Bool) async throws {
+        let records = try await api.deviceConfigurations()
         var originalNetworks = UserDefaults.standard.dictionary(forKey: "originalAllowedNetworks") as? [String: [String]] ?? [:]
         let persisted = originalNetworks
         var networksDirty = false
