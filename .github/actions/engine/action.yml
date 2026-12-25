@@ -1,0 +1,37 @@
+name: engine
+description: Restore the iOS engine built from these exact files and tools, or build and save it
+runs:
+  using: composite
+  steps:
+    - id: tools
+      shell: bash
+      run: |
+        {
+          go version
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-build-version
+          xcrun --sdk iphonesimulator --show-sdk-build-version
+          sw_vers
+          uname -m
+        } | tee "$RUNNER_TEMP/engine-tools"
+        echo "hash=$(shasum -a 256 < "$RUNNER_TEMP/engine-tools" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+    - id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          Frameworks/RooSyncCore.xcframework
+          .build/syncthing-v2.1.7
+        key: engine-${{ steps.tools.outputs.hash }}-${{ hashFiles('Core/**', 'Scripts/build-core.sh', 'Scripts/prepare-transfers.sh') }}
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: ./Scripts/build-core.sh
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          Frameworks/RooSyncCore.xcframework
+          .build/syncthing-v2.1.7
+        key: ${{ steps.cache.outputs.cache-primary-key }}

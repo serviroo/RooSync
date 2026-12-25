@@ -1,0 +1,37 @@
+name: engine cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Core/**"
+      - "Scripts/build-core.sh"
+      - "Scripts/prepare-transfers.sh"
+      - ".github/actions/engine/**"
+  schedule:
+    - cron: "0 3 */5 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fill:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.27.4
+          cache: false
+
+      - if: matrix.os == 'xcode-27'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/engine
