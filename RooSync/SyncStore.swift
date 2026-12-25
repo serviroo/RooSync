@@ -3098,11 +3098,11 @@ struct ConflictFile: Identifiable, Equatable, Sendable {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
+        while autoreleasepool(invoking: {
             let data = handle.readData(ofLength: 1024 * 1024)
-            if data.isEmpty { break }
             hasher.update(data: data)
-        }
+            return !data.isEmpty
+        }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
