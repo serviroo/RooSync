@@ -20,13 +20,20 @@ func (a *aggregator) rooTick() time.Duration {
 	return min(a.notifyDelay, time.Second)
 }
 
+func (a *aggregator) rooStartWait(now time.Time) bool {
+	if now.Before(a.rooWait.fullTick) {
+		return false
+	}
+	a.rooWait.fullTick = now.Add(a.notifyDelay)
+	return true
+}
+
 func (a *aggregator) rooStartTick(now time.Time) {
 	if a.root.childCount() == 0 {
 		a.counts = eventCounter{}
+		return
 	}
-	if a.rooWait.full = !now.Before(a.rooWait.fullTick); a.rooWait.full {
-		a.rooWait.fullTick = now.Add(a.notifyDelay)
-	}
+	a.rooWait.full = a.rooStartWait(now)
 	if a.rooWait.scanned == nil {
 		a.rooWait.scanned = make(map[string]time.Time)
 	}

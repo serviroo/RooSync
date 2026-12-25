@@ -39,8 +39,13 @@ func TestRooOnlyRepeatedChangesWait(t *testing.T) {
 		}
 
 		mustWait(change("busy"))
+		time.Sleep(3 * time.Second)
+		start := change("busy")
+		if <-out; time.Since(start) > 9*time.Second {
+			t.Fatalf("a later repeated change waited %v", time.Since(start))
+		}
 
-		start := send("replaced", fs.Remove)
+		start = send("replaced", fs.Remove)
 		time.Sleep(2 * time.Second)
 		change("replaced")
 		mustWait(start)

@@ -338,7 +338,7 @@ diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.
 +	rooWait               rooWait
 @@ -308 +309,2 @@
 -		a.resetNotifyTimer(a.notifyDelay)
-+		a.rooWait.fullTick = time.Now().Add(a.notifyDelay)
++		a.rooStartWait(time.Now())
 +		a.resetNotifyTimer(a.rooTick())
 @@ -320,0 +323 @@
 +	a.rooStartTick(time.Now())
