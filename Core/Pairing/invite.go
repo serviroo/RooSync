@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -139,9 +140,6 @@ func validNodeAddrErr(addr netip.Addr) error {
 	default:
 		return fmt.Errorf("%s is not a valid Tailscale address", addr)
 	}
-	if addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() {
-		return fmt.Errorf("%s is not a routable tailnet device address", addr)
-	}
 	for _, reserved := range reservedRanges {
 		if reserved.Contains(addr) {
 			return fmt.Errorf("%s is inside the Tailscale service range %s, not a device", addr, reserved)
@@ -274,7 +272,7 @@ func intersectWithPrefixes(rules []string, ranges []netip.Prefix, extraDeny ...s
 			}
 			if narrower, ok := narrowerIfOverlapping(rulePrefix, lanPrefix); ok {
 				text := narrower.String()
-				if !contains(out, text) {
+				if !slices.Contains(out, text) {
 					out = append(out, text)
 				}
 				anyPositive = true
@@ -288,9 +286,6 @@ func intersectWithPrefixes(rules []string, ranges []netip.Prefix, extraDeny ...s
 }
 
 func narrowerIfOverlapping(a, b netip.Prefix) (netip.Prefix, bool) {
-	if a.Addr().Is4() != b.Addr().Is4() {
-		return netip.Prefix{}, false
-	}
 	if a.Bits() >= b.Bits() {
 		if b.Contains(a.Addr()) {
 			return a, true
@@ -301,15 +296,6 @@ func narrowerIfOverlapping(a, b netip.Prefix) (netip.Prefix, bool) {
 		return b, true
 	}
 	return netip.Prefix{}, false
-}
-
-func contains(list []string, value string) bool {
-	for _, entry := range list {
-		if entry == value {
-			return true
-		}
-	}
-	return false
 }
 
 type ListenerStatus struct {

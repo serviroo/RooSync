@@ -49,16 +49,15 @@ func (s *DB) RooFolderWriteGen(folder string) uint64 {
 	return fdb.writeGen.Load()
 }
 
-func (s *DB) RooCompletionSnapshot(folder string, device protocol.DeviceID) (db.Counts, int64, db.Counts, uint64, bool, error) {
+func (s *DB) RooCompletionSnapshot(folder string, device protocol.DeviceID) (db.Counts, int64, db.Counts, uint64, error) {
 	fdb, err := s.getFolderDB(folder, false)
 	if errors.Is(err, errNoSuchFolder) {
-		return db.Counts{}, 0, db.Counts{}, 0, true, nil
+		return db.Counts{}, 0, db.Counts{}, 0, nil
 	}
 	if err != nil {
-		return db.Counts{}, 0, db.Counts{}, 0, true, err
+		return db.Counts{}, 0, db.Counts{}, 0, err
 	}
-	need, seq, glob, gen, err := fdb.rooCompletionSnapshot(device)
-	return need, seq, glob, gen, true, err
+	return fdb.rooCompletionSnapshot(device)
 }
 
 func (s *folderDB) rooCompletionSnapshot(device protocol.DeviceID) (db.Counts, int64, db.Counts, uint64, error) {

@@ -3297,25 +3297,23 @@ impl RoosyncApp {
                 });
             });
             ui.add_space(4.0);
-            if cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
-                card_separator(ui);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.set_min_height(36.0);
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Invite links").size(14.0));
-                        ui.label(egui::RichText::new("Open roosync:// pairing invites with this app.").size(12.5).color(caption_color(dark)));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button = secondary_button(ui, "Set up");
-                        access_label(ui.ctx(), button.id, "Open invite links with RooSync");
-                        if button.clicked() {
-                            actions.push(Command::RegisterLinks);
-                        }
-                    });
+            card_separator(ui);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Invite links").size(14.0));
+                    ui.label(egui::RichText::new("Open roosync:// pairing invites with this app.").size(12.5).color(caption_color(dark)));
                 });
-                ui.add_space(4.0);
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button = secondary_button(ui, "Set up");
+                    access_label(ui.ctx(), button.id, "Open invite links with RooSync");
+                    if button.clicked() {
+                        actions.push(Command::RegisterLinks);
+                    }
+                });
+            });
+            ui.add_space(4.0);
         });
         ui.add_space(16.0);
 
