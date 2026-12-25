@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub fn pause_folder(client: &crate::syncconfig::RestClient, id: &str, paused: bool) -> Result<(), String> {
     let body = serde_json::json!({"folder": id, "paused": paused}).to_string();
@@ -303,4 +303,3 @@ fn restrict_new_devices_inner(client: &crate::syncconfig::RestClient) -> Result<
     Ok(())
 }
 
-pub type NetworkMap = HashMap<String, Vec<String>>;

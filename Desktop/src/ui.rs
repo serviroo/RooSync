@@ -291,7 +291,6 @@ struct UiState {
     setup_detail: String,
     rows: Vec<DeviceRow>,
     peers: Vec<(String, bool, String)>,
-    unshared: Vec<(String, String)>,
     agent_registered: bool,
     settings: roosync::settings::PersistedSettings,
     status_line: String,
@@ -301,8 +300,6 @@ struct UiState {
     recv_kbps: i64,
     local_announce: bool,
     relays: bool,
-    gui_address: String,
-    gui_tls: bool,
     has_battery: bool,
     firewall_blocked: bool,
     folders: Vec<FolderCardRow>,
@@ -687,22 +684,10 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             presence,
         });
     }
-    for row in &state.rows {
-        let shared_any = snapshot.folders.iter().any(|f| {
-            f.devices.iter().any(|d| roosync::pair::canonical_of(&d.device_id) == row.id)
-        });
-        if !shared_any {
-            state.unshared.push((row.id.clone(), row.name.clone()));
-        }
-    }
     state.send_kbps = snapshot.options.max_send_kbps;
     state.recv_kbps = snapshot.options.max_recv_kbps;
     state.local_announce = snapshot.options.local_announce_enabled;
     state.relays = snapshot.options.relays_enabled;
-    if let Ok(config) = roosync::syncconfig::load_local_gui_config() {
-        state.gui_address = config.address.clone();
-        state.gui_tls = config.tls;
-    }
     let pause_reason = roosync::settings::policy_pause_reason(&state.settings);
     let device_configs: Vec<roosync::pair::DeviceConfig> = snapshot
         .devices
@@ -713,7 +698,6 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             addresses: d.addresses.clone(),
             allowed_networks: d.allowed_networks.clone(),
             untrusted: d.untrusted,
-            raw: serde_json::Value::Null,
         })
         .collect();
     let device_name: HashMap<String, String> = snapshot
@@ -3478,10 +3462,8 @@ impl RoosyncApp {
                     });
                 });
             }
-            Modal::ChooseFolders { canonical, display } => {
+            Modal::ChooseFolders { display, .. } => {
                 let display = display.clone();
-                let canonical_owned = canonical.clone();
-                let _ = canonical_owned;
                 egui::Modal::new(egui::Id::new("modal-folders")).show(ctx, |ui| {
                     ui.set_max_width(480.0);
                     ui.set_min_width(420.0);
@@ -4056,14 +4038,6 @@ impl RoosyncApp {
 
     fn handle_modal_outcome(&mut self, outcome: Option<String>) {
         if let Some(o) = outcome.clone() {
-            if let Some(rest) = o.strip_prefix("speed:") {
-                let mut parts = rest.split(':');
-                let upload = parts.next() == Some("true");
-                let value: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                self.modal = Modal::None;
-                self.send(Command::SetSpeed { upload, kbps: value });
-                return;
-            }
             if o == "speed-custom" {
                 if let Modal::Speed { custom, upload } = std::mem::replace(&mut self.modal, Modal::None) {
                     match custom.trim().parse::<i64>() {

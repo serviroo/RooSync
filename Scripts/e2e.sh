@@ -598,7 +598,6 @@ printf 'Files-first picker fixture
 printf 'Share extension fixture bytes
 ' > "$APP_DATA/Documents/Share extension fixture.txt"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-APP_INSTALLED=1
 TEST_RUNNER_ROOSYNC_E2E_PEER_ID="$PEER_ID" \
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
@@ -799,7 +798,6 @@ fi
 
 if [[ "${ROOSYNC_DUO_LAYOUT_TESTS:-0}" == 1 ]]; then
 	xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-	APP_INSTALLED=1
 	xctestrun_file="$(find "$DERIVED_DATA/Build/Products" -maxdepth 1 -type f -name '*.xctestrun' -print -quit)"
 	[[ -n "$xctestrun_file" ]] || fail "Duo tests require the generated Xcode test run specification."
 	python3 - "$xctestrun_file" <<'PY' || fail "Could not configure Duo variables in the Xcode test run specification."
@@ -899,7 +897,6 @@ fi
 
 if [[ "${ROOSYNC_FOCUSED_UI_TESTS:-0}" == 1 ]]; then
 	xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-	APP_INSTALLED=1
 	xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 		-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 		-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
@@ -971,7 +968,6 @@ cmp "$ROOT/docs/fixtures/ObsidianVault/Conflict-iPhone.md" "$APP_FOLDER/Conflict
 set_device_paused "$APP_REST" "$APP_API_KEY" "$PEER_ID" false
 wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" false false
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-APP_INSTALLED=1
 TEST_RUNNER_ROOSYNC_E2E_PEER_ID="$PEER_ID" \
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
@@ -1002,7 +998,6 @@ done
 grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_CONFLICT" || fail "The simulator conflict copy has unexpected contents."
 
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-APP_INSTALLED=1
 TEST_RUNNER_ROOSYNC_E2E_PEER_ID="$PEER_ID" \
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
@@ -1027,7 +1022,6 @@ mkdir -p "$APP_FOLDER/.stversions"
 printf '%s\n' "Archived conflict copy kept by versioning" > "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME"
 ARCHIVED_CONFLICT_SUM="$(shasum -a 256 "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME" | cut -d' ' -f1)"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
@@ -1358,7 +1352,6 @@ cp "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" "
 api_request "$APP_REST" "$APP_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null 2>&1 || true
 
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-APP_INSTALLED=1
 TEST_RUNNER_ROOSYNC_E2E_UNNAMED_PEER_ID="$UNNAMED_PEER_ID" \
 TEST_RUNNER_ROOSYNC_E2E_ANNOUNCED_PEER_ID="$ANNOUNCED_PEER_ID" \
 TEST_RUNNER_ROOSYNC_E2E_SPACED_PEER_ID="$SPACED_PEER_ID" \
@@ -1384,7 +1377,6 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	fail "Real-core conflict or folder and device name UI tests failed; see $E2E_DIR/keep-original-conflict-test.log."
 }
 kill "$NAME_PEERS_PID" >/dev/null 2>&1 || true
-APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
 relaunch_app_and_rebase_vault "conflict-choice UI tests"
 cmp "$E2E_DIR/choice-mine-original-before.bin" "$APP_FOLDER/Choice mine fixture.md" || fail "Keep mine did not preserve the original bytes."
 cmp "$E2E_DIR/choice-theirs-original-before.bin" "$APP_FOLDER/Choice theirs fixture.md" || fail "Keep theirs did not preserve the original bytes."
@@ -1406,9 +1398,6 @@ python3 -c 'import sys,xml.etree.ElementTree as ET; labels={f.get("id"): f.get("
 printf '%s\n' 'PASS: unnamed devices were saved with an empty name and unlabeled folders with their folder ID.'
 
 
-APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
-EXISTING_OFFER_PATH="$APP_DATA/Documents/Vaults/Existing E2E Offer"
-UNICODE_EXISTING_PATH="$APP_DATA/Documents/Vaults/$UNICODE_EXISTING_LABEL"
 [[ -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" ]] || fail "The keep-original action removed the original file on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "The simulator's original keep-original fixture bytes changed during resolution."
 DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
@@ -1468,7 +1457,6 @@ filter_fixture_snapshot "before the UI test"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
 sleep 5
 filter_fixture_snapshot "after the app was stopped"
-APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
@@ -1498,7 +1486,6 @@ printf '%s\n' 'PASS: conflict listing ignored directories and unparseable names 
 printf 'Share extension fixture bytes\n' > "$APP_DATA/Documents/Share extension fixture.txt"
 cp "$APP_DATA/Documents/Share extension fixture.txt" "$E2E_DIR/share-extension-source-before.bin"
 xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-APP_INSTALLED=1
 xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 	-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \

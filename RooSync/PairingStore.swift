@@ -37,7 +37,6 @@ enum PairingError: LocalizedError {
     case tailscaleNotFound
     case noTCPListener
     case selfInvite
-    case duplicateDevice
     case pairingNotSaved
     case restrictionConflict(String)
 
@@ -47,7 +46,6 @@ enum PairingError: LocalizedError {
         case .tailscaleNotFound: "No active Tailscale connection was found. Open the Tailscale app and connect to your tailnet first."
         case .noTCPListener: "Syncthing has no healthy TCP listener for the tailnet address. Enable a TCP listener in the connection settings first."
         case .selfInvite: "This invite belongs to this device itself; open it on the other device instead."
-        case .duplicateDevice: "This device is already added."
         case .pairingNotSaved: "The pairing was not saved with the invited endpoint."
         case let .restrictionConflict(networks): "This device is restricted to \(networks), which excludes the invited tailnet address. Adjust the device entry yourself if you really want this pairing."
         }
@@ -151,14 +149,6 @@ func intersectNetworksForLANOnly(_ rules: [String]) throws -> [String] {
     let result = RoosyncmobileIntersectNetworksForLANOnly(joined, &error)
     if let error { throw error }
     return result.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-}
-
-func networkRulesAllow(_ rules: [String], host: String) -> Bool {
-    var error: NSError?
-    var allowed = ObjCBool(false)
-    RoosyncmobilePairingRuleAllows(rules.joined(separator: "\n"), host, &allowed, &error)
-    if error != nil { return false }
-    return allowed.boolValue
 }
 
 @MainActor
