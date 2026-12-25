@@ -5,21 +5,41 @@ import (
 	"time"
 )
 
+const rooLongestQuickDelay = 10 * time.Second
+
+type rooWait struct {
+	fullTick time.Time
+	full     bool
+	scanned  map[string]time.Time
+}
+
 func (a *aggregator) rooTick() time.Duration {
+	if a.notifyDelay > rooLongestQuickDelay {
+		return a.notifyDelay
+	}
 	return min(a.notifyDelay, time.Second)
+}
+
+func (a *aggregator) rooStartTick(now time.Time) {
+	if a.root.childCount() == 0 {
+		a.counts = eventCounter{}
+	}
+	if a.rooWait.full = !now.Before(a.rooWait.fullTick); a.rooWait.full {
+		a.rooWait.fullTick = now.Add(a.notifyDelay)
+	}
+	if a.rooWait.scanned == nil {
+		a.rooWait.scanned = make(map[string]time.Time)
+	}
+	maps.DeleteFunc(a.rooWait.scanned, func(_ string, last time.Time) bool {
+		return now.Sub(last) > a.notifyDelay+a.notifyTimeout
+	})
 }
 
 func (a *aggregator) rooSettled(path string, ev *aggregatedEvent, now time.Time) bool {
 	quiet := 2 * now.Sub(ev.lastModTime)
-	last, scanned := a.rooLastScans[path]
-	if !scanned || ev.firstModTime.Sub(last) >= a.notifyDelay {
-		return quiet > a.rooTick()
+	if a.rooWait.full && quiet > a.notifyDelay {
+		return true
 	}
-	return quiet > a.notifyDelay && now.Sub(last) >= a.notifyDelay
-}
-
-func (a *aggregator) rooForgetScans(now time.Time) {
-	maps.DeleteFunc(a.rooLastScans, func(_ string, last time.Time) bool {
-		return now.Sub(last) > a.notifyDelay+a.notifyTimeout
-	})
+	last, scanned := a.rooWait.scanned[path]
+	return a.counts.removes == 0 && quiet > a.rooTick() && (!scanned || ev.firstModTime.Sub(last) >= a.notifyDelay)
 }

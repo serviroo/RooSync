@@ -335,14 +335,13 @@ diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.
 --- a/lib/watchaggregator/aggregator.go
 +++ b/lib/watchaggregator/aggregator.go
 @@ -105,0 +106 @@
-+	rooLastScans          map[string]time.Time
-@@ -133,0 +135 @@
-+		rooLastScans:          make(map[string]time.Time),
-@@ -308 +310 @@
++	rooWait               rooWait
+@@ -308 +309,2 @@
 -		a.resetNotifyTimer(a.notifyDelay)
++		a.rooWait.fullTick = time.Now().Add(a.notifyDelay)
 +		a.resetNotifyTimer(a.rooTick())
 @@ -320,0 +323 @@
-+	a.rooForgetScans(time.Now())
++	a.rooStartTick(time.Now())
 @@ -335 +338 @@
 -		a.resetNotifyTimer(a.notifyDelay)
 +		a.resetNotifyTimer(a.rooTick())
@@ -360,7 +359,7 @@ diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.
 -		if a.isOld(event, currTime, delayRem) {
 +		if a.isOld(filepath.Join(dirPath, name), event, currTime, delayRem) {
 @@ -393,0 +397 @@
-+			a.rooLastScans[filepath.Join(dirPath, name)] = currTime
++			a.rooWait.scanned[filepath.Join(dirPath, name)] = currTime
 @@ -400 +404 @@
 -func (a *aggregator) isOld(ev *aggregatedEvent, currTime time.Time, delayRem bool) bool {
 +func (a *aggregator) isOld(path string, ev *aggregatedEvent, currTime time.Time, delayRem bool) bool {

@@ -20,9 +20,16 @@ func TestRooOnlyRepeatedChangesWait(t *testing.T) {
 		Aggregate(ctx, in, out, folder, defaultCfg, events.NoopLogger)
 		time.Sleep(20 * time.Second)
 
-		change := func(name string) time.Time {
-			in <- fs.Event{Name: name, Type: fs.NonRemove}
+		send := func(name string, kind fs.EventType) time.Time {
+			in <- fs.Event{Name: name, Type: kind}
 			return time.Now()
+		}
+		change := func(name string) time.Time { return send(name, fs.NonRemove) }
+		mustWait := func(start time.Time) {
+			t.Helper()
+			if <-out; time.Since(start) < 5*time.Second {
+				t.Fatalf("scanned after %v", time.Since(start))
+			}
 		}
 		for _, name := range []string{"first", "second", "busy"} {
 			start := change(name)
@@ -31,11 +38,23 @@ func TestRooOnlyRepeatedChangesWait(t *testing.T) {
 			}
 		}
 
-		start := change("busy")
-		if <-out; time.Since(start) < 9*time.Second {
-			t.Fatalf("a repeated change was scanned after %v", time.Since(start))
+		mustWait(change("busy"))
+
+		start := send("replaced", fs.Remove)
+		time.Sleep(2 * time.Second)
+		change("replaced")
+		mustWait(start)
+
+		change("folder/file")
+		mustWait(send("folder", fs.Remove))
+		time.Sleep(20 * time.Second)
+		start = change("after the folder")
+		if <-out; time.Since(start) > 2*time.Second {
+			t.Fatalf("waited %v after a deleted folder", time.Since(start))
 		}
 
+		change("busy")
+		<-out
 		start = change("busy")
 		for time.Since(start) < 55*time.Second {
 			select {
