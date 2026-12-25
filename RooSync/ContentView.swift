@@ -1377,19 +1377,28 @@ private struct ConflictListView: View {
                 .padding(.vertical, 24)
             }
             ForEach(conflicts) { conflict in
-                ConflictResolutionRow(conflict: conflict, folder: folder, onResolved: reload)
+                ConflictResolutionRow(conflict: conflict, folder: folder) { reload(rehashing: conflict.id) }
             }
         }
         .navigationTitle("Conflicts")
-        .onAppear(perform: reload)
+        .onAppear { reload() }
     }
 
-    private func reload() {
+    private func reload(rehashing changedID: String? = nil) {
         Task {
             scanning = true
             let scanned = await store.scanConflicts(in: folder)
-            conflicts = await store.reviewConflicts(scanned)
+            let reviewed = Dictionary(conflicts.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+            conflicts = scanned.map { file in
+                guard file.id != changedID, let known = reviewed[file.id], known.hasSameFiles(as: file) else { return file }
+                return known
+            }
             scanning = false
+            for file in conflicts where file.conflictSignature == nil {
+                guard let result = await store.reviewConflicts([file]).first,
+                      let index = conflicts.firstIndex(where: { $0.id == file.id }) else { continue }
+                conflicts[index] = result
+            }
         }
     }
 }
@@ -1457,6 +1466,7 @@ private struct ConflictResolutionRow: View {
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("conflict-keep-both-\(conflict.url.lastPathComponent)")
             }
+            .disabled(conflict.conflictSignature == nil)
             .font(.subheadline)
         }
         .padding(.vertical, 8)
