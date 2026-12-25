@@ -349,15 +349,10 @@ print(f"folders shared with peer: {shared_with_peer}")
 ids = [f["id"] for f in folders]
 assert "picker-test-folder" in ids, f"picker-test-folder missing from config: {ids}"
 assert "picker-test-private" in ids, f"picker-test-private missing from config: {ids}"
-if "picker-test-folder" not in shared_with_peer:
-    print("picker-test-folder missing peer share", file=sys.stderr)
-    raise SystemExit(1)
 for folder in folders:
     devices = [d.get("deviceID") for d in folder.get("devices", [])]
     if folder["id"] == "picker-test-folder":
         assert devices.count(peer_id) == 1, f"picker-test-folder must contain the peer exactly once: {devices}"
-    if folder["id"] == "picker-test-private":
-        assert peer_id not in devices, f"picker-test-private must never gain the peer: {devices}"
 unexpected = [f for f in shared_with_peer if f not in ("picker-test-folder", vault)]
 if unexpected:
     print(f"peer unexpectedly also in: {unexpected}", file=sys.stderr)
