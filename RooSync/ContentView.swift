@@ -1682,12 +1682,13 @@ private struct NetworkSettingsView: View {
             }
             .navigationTitle("Settings")
             .onAppear {
+                guard !isSaving else { return }
                 draft = store.preferences
                 uploadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxSendKbps }
                 downloadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxReceiveKbps }
             }
             .task {
-                if let configurations = try? await store.existingDeviceConfigurations() {
+                if let configurations = try? await store.existingDeviceConfigurations(), !isSaving {
                     let mine = configurations.first { configuration in
                         !store.deviceID.isEmpty && configuration.deviceID.uppercased() == store.deviceID.uppercased()
                     }
