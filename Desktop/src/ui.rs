@@ -1541,12 +1541,7 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                         }
                     }
                     let client = roosync::syncconfig::open_cached_syncthing()?;
-                    let body = serde_json::json!({ "folder": id, "paused": paused });
-                    client.do_request("POST", "/rest/roosync/v1/pause", Some(body.to_string().as_bytes()))?;
-                    if !paused {
-                        roosync::settings::mutate_settings(|s| s.policy_paused_folders.retain(|f| f != &id))?;
-                    }
-                    Ok(())
+                    roosync::policy::pause_folder_by_hand(&client, &id, paused)
                 })();
                 emit_action_state(&mut caches, &tx, &ctx, &self_tx, outcome.err());
             }
