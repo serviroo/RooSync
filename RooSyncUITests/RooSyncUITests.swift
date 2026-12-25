@@ -1124,23 +1124,13 @@ final class RooSyncUITests: XCTestCase {
         let row = fixture.frame
         screenPoint(CGPoint(x: row.midX, y: row.midY), in: springboard).press(forDuration: 1.2)
         let share = files.buttons["Share"]
-        var previous = CGRect.null
-        guard waitUntil(timeout: 10, poll: 0.25, {
-            let frame = currentFrame(of: share)
-            defer { previous = frame }
-            return !frame.isEmpty && frame == previous && isTappable(share, in: files)
-        }) else {
-            return XCTFail("Files did not show Share in the file menu.")
-        }
-        tapCenter(of: share, through: springboard)
+        XCTAssertTrue(share.waitForExistence(timeout: 10))
+        share.tap()
         let activities = files.collectionViews["activityCollectionView"]
-        guard activities.waitForExistence(timeout: 20) else {
-            return XCTFail("Files did not open the share sheet.")
-        }
         let rooSyncAction = activities.cells.matching(NSPredicate(
             format: "identifier == %@ AND label IN %@", "shareCell", ["RooSync", "Add to RooSync"]
         )).firstMatch
-        guard waitUntil(timeout: 20, poll: 0.25, { isTappable(rooSyncAction, in: files) }) else {
+        guard waitUntil(timeout: 20, poll: 0.25, { rooSyncAction.exists && rooSyncAction.isHittable }) else {
             return XCTFail("Files did not offer RooSync as a share destination.")
         }
         rooSyncAction.tap()
