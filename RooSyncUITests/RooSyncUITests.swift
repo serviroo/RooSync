@@ -1088,6 +1088,7 @@ final class RooSyncUITests: XCTestCase {
         let button = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", buttonPrefix)).firstMatch
         XCTAssertTrue(scrollToReveal(button, in: app, timeout: 20))
         XCTAssertEqual(button.label, expectedLabel)
+        XCTAssertTrue(waitUntil(timeout: 20) { button.isEnabled })
         button.tap()
         XCTAssertTrue(title.waitForNonExistence(timeout: 20))
     }
@@ -1731,7 +1732,7 @@ final class RooSyncUITests: XCTestCase {
             "A file with an unparseable conflict name was listed.")
 
         let keepOriginal = app.buttons["conflict-keep-current-Filter note.sync-conflict-20260101-120000-ABCDEFG.md"]
-        guard scrollToReveal(keepOriginal, in: app, timeout: 20), keepOriginal.isEnabled else {
+        guard scrollToReveal(keepOriginal, in: app, timeout: 20), waitUntil(timeout: 20, { keepOriginal.isEnabled }) else {
             return XCTFail("The filter note needs an original to keep.")
         }
         keepOriginal.tap()
