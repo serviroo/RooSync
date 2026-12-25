@@ -283,25 +283,24 @@ pub struct RestClient {
 }
 
 pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
-    let agent = build_agent(10);
-    let long_poll_agent = build_agent(35);
+    let scheme = if config.tls { "https" } else { "http" };
+    let client = |base: String, unix_socket: Option<String>| RestClient {
+        base,
+        api_key: config.api_key.clone(),
+        config_dir: config.config_dir.clone(),
+        unix_socket,
+        agent: build_agent(10),
+        long_poll_agent: build_agent(35),
+        tls_cache: Mutex::new(None),
+        tls_pool: Mutex::new(None),
+        tls_gen: std::sync::atomic::AtomicU64::new(0),
+    };
     if config.address.starts_with('/') || config.address.starts_with("unix://") {
         let socket = config.address.trim_start_matches("unix://");
         if !Path::new(socket).is_absolute() {
             return Err(format!("the Syncthing GUI socket {:?} is not an absolute path", socket));
         }
-        let scheme = if config.tls { "https" } else { "http" };
-        return Ok(RestClient {
-            base: format!("{}://localhost", scheme),
-            api_key: config.api_key.clone(),
-            config_dir: config.config_dir.clone(),
-            unix_socket: Some(socket.to_string()),
-            agent,
-            long_poll_agent,
-            tls_cache: Mutex::new(None),
-            tls_pool: Mutex::new(None),
-            tls_gen: std::sync::atomic::AtomicU64::new(0),
-        });
+        return Ok(client(format!("{}://localhost", scheme), Some(socket.to_string())));
     }
     let (host_raw, port) = match config.address.rsplit_once(':') {
         Some((h, p)) => (h, p),
@@ -319,23 +318,12 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
     if !ip.is_loopback() {
         return Err(format!("the Syncthing GUI listens on {:?}, not a numeric loopback or wildcard address; roosync only manages a loopback GUI for safety", config.address));
     }
-    let scheme = if config.tls { "https" } else { "http" };
     let hostport = if ip.is_ipv6() {
         format!("[{}]:{}", ip, port)
     } else {
         format!("{}:{}", ip, port)
     };
-    Ok(RestClient {
-        base: format!("{}://{}", scheme, hostport),
-        api_key: config.api_key.clone(),
-        config_dir: config.config_dir.clone(),
-        unix_socket: None,
-        agent,
-        long_poll_agent,
-        tls_cache: Mutex::new(None),
-        tls_pool: Mutex::new(None),
-        tls_gen: std::sync::atomic::AtomicU64::new(0),
-    })
+    Ok(client(format!("{}://{}", scheme, hostport), None))
 }
 
 pub struct RestStatusError {

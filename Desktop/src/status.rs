@@ -29,7 +29,8 @@ pub fn relative_past(now: i64, then: i64) -> String {
     format!("{} days ago", days)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct FolderStatus {
     pub state: String,
     pub need_files: i64,
@@ -378,12 +379,6 @@ fn move_file_without_overwrite(source: &std::path::Path, target: &std::path::Pat
     std::fs::remove_file(source).map_err(|e| format!("could not remove the conflict copy after publishing it: {}", e))
 }
 
-#[cfg(unix)]
-fn replace_file_atomic(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
-    std::fs::rename(source, target).map_err(|e| format!("could not replace the original atomically: {}", e))
-}
-
-#[cfg(windows)]
 fn replace_file_atomic(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
     std::fs::rename(source, target).map_err(|e| format!("could not replace the original atomically: {}", e))
 }
