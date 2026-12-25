@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const SCHEME: &str = "roosync";
@@ -37,22 +36,9 @@ impl Invite {
             AUTHORITY,
             PATH,
             self.id,
-            percent_encode_endpoint(&self.endpoint())
+            crate::status::url_escape(&self.endpoint())
         )
     }
-}
-
-fn percent_encode_endpoint(raw: &str) -> String {
-    let mut out = String::new();
-    for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
-            _ => {
-                let _ = write!(out, "%{:02X}", b);
-            }
-        }
-    }
-    out
 }
 
 pub fn valid_node_addr(ip: &std::net::IpAddr) -> Result<(), String> {

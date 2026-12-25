@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use crate::pair::{canonical_of, device_config_path};
 use std::collections::HashSet;
 
 pub fn pause_folder(client: &crate::syncconfig::RestClient, id: &str, paused: bool) -> Result<(), String> {
@@ -34,7 +35,6 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
             changed = true;
         }
     } else {
-        let existing: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
         for folder in &folders {
             if !policy_paused.contains(&folder.id) || !folder.paused {
                 continue;
@@ -43,21 +43,11 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
             policy_paused.remove(&folder.id);
             changed = true;
         }
-        let stale: Vec<String> = policy_paused.iter().filter(|id| !existing.contains(*id)).cloned().collect();
-        for id in stale {
-            policy_paused.remove(&id);
-            changed = true;
-        }
     }
-    if !changed {
-        let current: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
-        let stale: Vec<String> = policy_paused.iter().filter(|id| !current.contains(*id)).cloned().collect();
-        if stale.is_empty() {
-            return Ok(());
-        }
-        for id in stale {
-            policy_paused.remove(&id);
-        }
+    let tracked = policy_paused.len();
+    policy_paused.retain(|id| folders.iter().any(|f| &f.id == id));
+    if !changed && policy_paused.len() == tracked {
+        return Ok(());
     }
     let list: Vec<String> = policy_paused.iter().cloned().collect();
     crate::settings::mutate_settings(|settings| {
@@ -66,7 +56,7 @@ pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), 
     Ok(())
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct OptionsConfig {
     #[serde(rename = "localAnnounceEnabled", default)]
     pub local_announce_enabled: bool,
@@ -99,18 +89,6 @@ struct DeviceNetworksEntry {
     device_id: String,
     #[serde(rename = "allowedNetworks", default)]
     allowed_networks: Vec<String>,
-}
-
-pub fn canonical_of(raw: &str) -> String {
-    crate::invite::canonical_device_id(raw).unwrap_or_default()
-}
-
-pub fn device_config_path(id: &str) -> String {
-    format!("/rest/config/devices/{}", id.replace('%', "%25"))
-}
-
-fn same_networks(a: &[String], b: &[String]) -> bool {
-    a == b
 }
 
 pub fn apply_lan_restriction(client: &crate::syncconfig::RestClient, enabled: bool) -> Result<(), String> {
@@ -155,7 +133,7 @@ pub fn apply_lan_restriction(client: &crate::syncconfig::RestClient, enabled: bo
                 }
                 let intended = originals[&canonical].clone();
                 let restricted = crate::invite::intersect_for_lan_only(&intended)?;
-                if !same_networks(&device.allowed_networks, &restricted) {
+                if device.allowed_networks != restricted {
                     let body = serde_json::json!({"allowedNetworks": restricted}).to_string();
                     if let Err(e) = client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes())) {
                         if first_error.is_none() {
@@ -190,7 +168,7 @@ pub fn apply_lan_restriction(client: &crate::syncconfig::RestClient, enabled: bo
                 }
                 device_ids.insert(canonical.clone());
                 if let Some(previous) = originals.get(&canonical).cloned() {
-                    if !same_networks(&device.allowed_networks, &previous) {
+                    if device.allowed_networks != previous {
                         let body = serde_json::json!({"allowedNetworks": previous}).to_string();
                         match client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes())) {
                             Ok(_) => {
@@ -279,17 +257,17 @@ fn restrict_new_devices_inner(client: &crate::syncconfig::RestClient) -> Result<
         }
         if let Some(original) = settings.original_networks.get(&canonical) {
             let target = crate::invite::intersect_for_lan_only(original)?;
-            if same_networks(&device.allowed_networks, &target) {
+            if device.allowed_networks == target {
                 continue;
             }
-            if same_networks(&device.allowed_networks, original) {
+            if &device.allowed_networks == original {
                 let body = serde_json::json!({"allowedNetworks": target}).to_string();
                 client.do_request("PATCH", &device_config_path(&canonical), Some(body.as_bytes()))?;
             }
             continue;
         }
         let restricted = crate::invite::intersect_for_lan_only(&device.allowed_networks)?;
-        if same_networks(&device.allowed_networks, &restricted) {
+        if device.allowed_networks == restricted {
             continue;
         }
         let original = device.allowed_networks.clone();
