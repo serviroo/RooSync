@@ -746,6 +746,7 @@ final class RooSyncUITests: XCTestCase {
             XCTAssertTrue(scrollToReveal(keepCopy, in: app, timeout: 30))
             let identifier = keepCopy.identifier
             XCTAssertFalse(identifier.isEmpty)
+            XCTAssertTrue(waitUntil(timeout: 20) { keepCopy.isEnabled })
             keepCopy.tap()
             XCTAssertTrue(waitUntil(timeout: 15) { !app.buttons[identifier].exists })
         }
@@ -782,6 +783,7 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("The keep-original action for the isolated conflict fixture was not hittable.")
             return
         }
+        XCTAssertTrue(waitUntil(timeout: 20) { delete.isEnabled })
         delete.tap()
         XCTAssertTrue(conflict.waitForNonExistence(timeout: 15))
     }
@@ -1088,6 +1090,7 @@ final class RooSyncUITests: XCTestCase {
         let button = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", buttonPrefix)).firstMatch
         XCTAssertTrue(scrollToReveal(button, in: app, timeout: 20))
         XCTAssertEqual(button.label, expectedLabel)
+        XCTAssertTrue(waitUntil(timeout: 20) { button.isEnabled })
         button.tap()
         XCTAssertTrue(title.waitForNonExistence(timeout: 20))
     }
@@ -1731,7 +1734,7 @@ final class RooSyncUITests: XCTestCase {
             "A file with an unparseable conflict name was listed.")
 
         let keepOriginal = app.buttons["conflict-keep-current-Filter note.sync-conflict-20260101-120000-ABCDEFG.md"]
-        guard scrollToReveal(keepOriginal, in: app, timeout: 20), keepOriginal.isEnabled else {
+        guard scrollToReveal(keepOriginal, in: app, timeout: 20), waitUntil(timeout: 20, { keepOriginal.isEnabled }) else {
             return XCTFail("The filter note needs an original to keep.")
         }
         keepOriginal.tap()

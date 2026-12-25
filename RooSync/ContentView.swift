@@ -1350,6 +1350,7 @@ private struct ConflictListView: View {
     private var store: SyncStore { SyncStore.shared }
     @State private var conflicts: [ConflictFile] = []
     @State private var scanning = true
+    @State private var comparing: Set<ConflictFile.ID> = []
     let folder: SyncthingFolder
 
     var body: some View {
@@ -1377,19 +1378,32 @@ private struct ConflictListView: View {
                 .padding(.vertical, 24)
             }
             ForEach(conflicts) { conflict in
-                ConflictResolutionRow(conflict: conflict, folder: folder, onResolved: reload)
+                ConflictResolutionRow(conflict: conflict, folder: folder) { reload(afterChanging: conflict.originalURL) }
+                    .disabled(comparing.contains(conflict.id))
             }
         }
         .navigationTitle("Conflicts")
-        .onAppear(perform: reload)
+        .onAppear { reload() }
     }
 
-    private func reload() {
+    private func reload(afterChanging original: URL? = nil) {
         Task {
             scanning = true
             let scanned = await store.scanConflicts(in: folder)
-            conflicts = await store.reviewConflicts(scanned)
+            let reviewed = Dictionary(conflicts.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+            conflicts = scanned.map { file in
+                guard file.originalURL != original, let known = reviewed[file.id], known.hasSameFiles(as: file) else { return file }
+                return known
+            }
             scanning = false
+            let unread = conflicts.filter { $0.conflictSignature == nil }
+            comparing = Set(unread.map(\.id))
+            for file in unread {
+                let result = await store.reviewConflicts([file]).first
+                comparing.remove(file.id)
+                guard let result, let index = conflicts.firstIndex(where: { $0.id == file.id }) else { continue }
+                conflicts[index] = result
+            }
         }
     }
 }
