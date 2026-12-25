@@ -279,6 +279,38 @@ index ea95fc0..6928a70 100644
  }
  
  func (s *folderDB) blockIndexEmpty() (bool, error) {
+diff --git a/lib/discover/manager.go b/lib/discover/manager.go
+index 4fe9e83..647a30b 100644
+--- a/lib/discover/manager.go
++++ b/lib/discover/manager.go
+@@ -13,6 +13,7 @@ import (
+ 	"crypto/tls"
+ 	"fmt"
+ 	"log/slog"
++	"maps"
+ 	"slices"
+ 	"sync"
+ 	"time"
+@@ -112,7 +113,10 @@ func (m *manager) removeLocked(identity string) {
+ // while obeying the cache settings.
+ func (m *manager) Lookup(ctx context.Context, deviceID protocol.DeviceID) (addresses []string, err error) {
+ 	m.mut.RLock()
+-	for _, finder := range m.finders {
++	finders := slices.Collect(maps.Values(m.finders))
++	m.mut.RUnlock()
++
++	for _, finder := range finders {
+ 		if cacheEntry, ok := finder.cache.Get(deviceID); ok {
+ 			// We have a cache entry. Lets see what it says.
+ 
+@@ -155,7 +159,6 @@ func (m *manager) Lookup(ctx context.Context, deviceID protocol.DeviceID) (addre
+ 			finder.cache.Set(deviceID, entry)
+ 		}
+ 	}
+-	m.mut.RUnlock()
+ 
+ 	addresses = stringutil.UniqueTrimmedStrings(addresses)
+ 	slices.Sort(addresses)
 diff --git a/lib/model/model.go b/lib/model/model.go
 index 1457a2f..6bfafaf 100644
 --- a/lib/model/model.go
