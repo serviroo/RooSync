@@ -1169,7 +1169,7 @@ final class RooSyncUITests: XCTestCase {
         openE2EFolder(in: app)
         XCTAssertTrue(app.tabBars.buttons["Activity"].waitForExistence(timeout: 15))
         app.tabBars.buttons["Activity"].tap()
-        XCTAssertTrue(app.staticTexts["Added Share extension fixture.txt"].waitForExistence(timeout: 30))
+        XCTAssertTrue(scrollToReveal(app.staticTexts["Added Share extension fixture.txt"], in: app))
     }
 
     @MainActor
