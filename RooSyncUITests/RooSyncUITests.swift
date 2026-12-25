@@ -185,40 +185,6 @@ final class RooSyncUITests: XCTestCase {
     }
 
     @MainActor
-    private func attachPairedDeviceFailureDiagnostics(
-        in app: XCUIApplication,
-        folderList: XCUIElement,
-        pairedDevice: XCUIElement
-    ) {
-        let hierarchy = XCTAttachment(string: app.debugDescription)
-        hierarchy.name = "Docker peer row failure accessibility hierarchy"
-        hierarchy.lifetime = .keepAlways
-        add(hierarchy)
-        attachScreenshot(named: "Docker peer row failure")
-
-        let state: String
-        if pairedDevice.exists {
-            state = """
-            pairedDeviceExists=true
-            pairedDeviceFrame=\(pairedDevice.frame)
-            pairedDeviceHittable=\(pairedDevice.isHittable)
-            folderListFrame=\(folderList.frame)
-            """
-        } else {
-            state = """
-            pairedDeviceExists=false
-            pairedDeviceFrame=unavailable
-            pairedDeviceHittable=unavailable
-            folderListFrame=\(folderList.frame)
-            """
-        }
-        let stateAttachment = XCTAttachment(string: state)
-        stateAttachment.name = "Docker peer row failure state"
-        stateAttachment.lifetime = .keepAlways
-        add(stateAttachment)
-    }
-
-    @MainActor
     func testEmbeddedRESTRejectsRequestsWithoutAPIKey() async throws {
         let app = appWithTestGUIAddress()
         app.launch()
@@ -284,74 +250,14 @@ final class RooSyncUITests: XCTestCase {
         tapOffer(accept, in: app, timeout: 60)
         XCTAssertTrue(accept.waitForNonExistence(timeout: 30))
 
-        let folderList = app.collectionViews.firstMatch
-        XCTAssertTrue(folderList.waitForExistence(timeout: 15))
-        let foldersTab = app.buttons["Folders"]
-        XCTAssertTrue(foldersTab.waitForExistence(timeout: 15))
         let pairedDevice = app.descendants(matching: .any)
             .matching(identifier: "paired-device-name-Docker Syncthing E2E")
             .firstMatch
-        let isVisiblePeerFrame: (CGRect, CGRect, CGRect) -> Bool = { peerFrame, appFrame, folderListFrame in
-            !peerFrame.isEmpty &&
-                peerFrame.minX.isFinite &&
-                peerFrame.minY.isFinite &&
-                peerFrame.maxX.isFinite &&
-                peerFrame.maxY.isFinite &&
-                appFrame.width > 0 &&
-                appFrame.height > 0 &&
-                folderListFrame.width > 0 &&
-                folderListFrame.height > 0 &&
-                appFrame.contains(peerFrame) &&
-                folderListFrame.contains(peerFrame)
-        }
-        let isInSafeViewport: (CGRect, CGRect, CGRect) -> Bool = { peerFrame, appFrame, folderListFrame in
-            guard isVisiblePeerFrame(peerFrame, appFrame, folderListFrame) else { return false }
-            let navBar = app.navigationBars.firstMatch
-            let topLimit: CGFloat
-            if navBar.exists {
-                let navMaxY = navBar.frame.maxY
-                topLimit = navMaxY.isFinite ? max(folderListFrame.minY, navMaxY + 4) : folderListFrame.minY + min(100, folderListFrame.height * 0.15)
-            } else {
-                topLimit = folderListFrame.minY + min(100, folderListFrame.height * 0.15)
-            }
-            let bottomLimit = folderListFrame.maxY - min(50, folderListFrame.height * 0.08)
-            return peerFrame.minY >= topLimit && peerFrame.maxY <= bottomLimit
-        }
-        var pairedDeviceTapped = false
-        let scrollStart = folderList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-        let scrollEnd = folderList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
-        for attempt in 0..<24 {
-            if attempt > 0 {
-                scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
-                RunLoop.current.run(until: Date().addingTimeInterval(0.35))
-            }
-            guard pairedDevice.exists else { continue }
-            let peerFrame = pairedDevice.frame
-            let appFrame = app.frame
-            let folderListFrame = folderList.frame
-            guard isInSafeViewport(peerFrame, appFrame, folderListFrame) else { continue }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-            guard pairedDevice.exists else { continue }
-            let tapFrame = pairedDevice.frame
-            let tapAppFrame = app.frame
-            let tapFolderListFrame = folderList.frame
-            guard tapFrame == peerFrame,
-                  tapAppFrame == appFrame,
-                  isInSafeViewport(tapFrame, tapAppFrame, tapFolderListFrame),
-                  pairedDevice.isHittable else { continue }
-            let peerTapOffset = CGVector(
-                dx: (tapFrame.midX - tapAppFrame.minX) / tapAppFrame.width,
-                dy: (tapFrame.midY - tapAppFrame.minY) / tapAppFrame.height
-            )
-            app.coordinate(withNormalizedOffset: peerTapOffset).tap()
-            pairedDeviceTapped = true
-            break
-        }
-        guard pairedDeviceTapped else {
-            attachPairedDeviceFailureDiagnostics(in: app, folderList: folderList, pairedDevice: pairedDevice)
-            XCTFail("The Docker Syncthing device did not remain visible and hittable after scrolling the folder list.")
-            return
-        }
+        XCTAssertTrue(
+            scrollToReveal(pairedDevice, in: app, fullyVisible: true),
+            "The Docker Syncthing device did not scroll into view."
+        )
+        tapCenter(of: pairedDevice, through: app)
         XCTAssertFalse(
             app.staticTexts["Folder unavailable"].waitForExistence(timeout: 2),
             "Tapping a paired device must not select a folder detail."
@@ -1397,25 +1303,16 @@ final class RooSyncUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(waitForLoadedHome(in: app))
 
-        let addMenu = app.buttons["Add"]
-        XCTAssertTrue(addMenu.waitForExistence(timeout: 15))
-        addMenu.tap()
-        app.buttons["Add app folder"].tap()
-        let nameField = app.textFields["Name"]
-        XCTAssertTrue(nameField.waitForExistence(timeout: 10))
-        nameField.tap()
-        nameField.typeText("Picker Test Folder")
-        app.buttons["Create in RooSync Documents"].tap()
-        XCTAssertTrue(app.staticTexts["Picker Test Folder"].waitForExistence(timeout: 20))
-
-        addMenu.tap()
-        app.buttons["Add app folder"].tap()
-        let privateNameField = app.textFields["Name"]
-        XCTAssertTrue(privateNameField.waitForExistence(timeout: 10))
-        privateNameField.tap()
-        privateNameField.typeText("Picker Test Private")
-        app.buttons["Create in RooSync Documents"].tap()
-        XCTAssertTrue(app.staticTexts["Picker Test Private"].waitForExistence(timeout: 20))
+        for name in ["Picker Test Folder", "Picker Test Private"] {
+            tapAddMenu(in: app)
+            app.buttons["Add app folder"].tap()
+            let nameField = app.textFields["Name"]
+            XCTAssertTrue(nameField.waitForExistence(timeout: 10))
+            nameField.tap()
+            nameField.typeText(name)
+            app.buttons["Create in RooSync Documents"].tap()
+            XCTAssertTrue(app.staticTexts[name].waitForExistence(timeout: 20))
+        }
 
         let chooser = app.buttons["choose-folders-\(peerID)"]
         XCTAssertTrue(scrollToReveal(chooser, in: app), "The paired peer must offer a choose-folders row.")
@@ -1779,18 +1676,7 @@ final class RooSyncUITests: XCTestCase {
         XCTAssertTrue(windowStart.waitForExistence(timeout: 10), "The window pickers did not appear after choosing set hours.")
         attachScreenshot(named: "settings-scheduled-hours")
 
-        let save = app.buttons["settings-save"]
-        let list = app.collectionViews.firstMatch
-        for _ in 0..<8 where !(save.exists && save.isHittable) {
-            list.swipeUp()
-        }
-        XCTAssertTrue(save.waitForExistence(timeout: 10))
-        save.tap()
-        XCTAssertTrue(
-            waitUntil(timeout: 30) { save.label == "Save settings" && save.isEnabled },
-            "Saving settings never finished."
-        )
-        XCTAssertFalse(app.alerts.firstMatch.exists, "Saving the schedule surfaced an error.")
+        saveSettings(in: app)
 
         app.tabBars.buttons["Folders"].tap()
         XCTAssertTrue(app.staticTexts["Paused"].firstMatch.waitForExistence(timeout: 40),
@@ -1818,16 +1704,7 @@ final class RooSyncUITests: XCTestCase {
         let anytime = app.buttons["Anytime"]
         XCTAssertTrue(anytime.waitForExistence(timeout: 10))
         anytime.tap()
-        let saveAgain = app.buttons["settings-save"]
-        for _ in 0..<8 where !(saveAgain.exists && saveAgain.isHittable) {
-            list.swipeUp()
-        }
-        XCTAssertTrue(saveAgain.waitForExistence(timeout: 10))
-        saveAgain.tap()
-        XCTAssertTrue(
-            waitUntil(timeout: 30) { saveAgain.label == "Save settings" && saveAgain.isEnabled },
-            "Saving Anytime never finished."
-        )
+        saveSettings(in: app)
         app.tabBars.buttons["Folders"].tap()
         XCTAssertTrue(
             waitUntil(timeout: 40) { !app.staticTexts["Paused"].firstMatch.exists },
@@ -1842,38 +1719,7 @@ final class RooSyncUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(waitForLoadedHome(in: app))
 
-        let anyChooser = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "choose-folders-")).firstMatch
-        XCTAssertTrue(
-            scrollToReveal(anyChooser, in: app, timeout: 30),
-            "No paired device row appeared."
-        )
-        XCTAssertTrue(anyChooser.isHittable, "The paired device row never scrolled into view.")
-        let cell = app.cells.containing(.any, identifier: anyChooser.identifier).firstMatch
-        let target = cell.exists ? cell : anyChooser
-        target.press(forDuration: 1.2)
-        let rename = app.buttons["Rename"]
-        XCTAssertTrue(rename.waitForExistence(timeout: 10), "The context menu Rename action did not appear.")
-        rename.tap()
-
-        let renameAlert = app.alerts.firstMatch
-        XCTAssertTrue(renameAlert.waitForExistence(timeout: 10), "The rename alert did not appear.")
-        let field = renameAlert.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 10), "The rename field did not appear in the alert.")
-        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
-        let originalName = (field.value as? String) ?? ""
-        if !originalName.isEmpty {
-            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: originalName.count + 5))
-        }
-        field.typeText("Studio Mac")
-        XCTAssertEqual(field.value as? String, "Studio Mac",
-            "The rename field did not end up with exactly the new name, got: \(String(describing: field.value))")
-        attachScreenshot(named: "rename-device-alert")
-        let saveButton = renameAlert.buttons["Save"].firstMatch
-        XCTAssertTrue(saveButton.waitForExistence(timeout: 5), "The rename Save button is missing.")
-        saveButton.tap()
-
-        XCTAssertTrue(app.staticTexts["paired-device-name-Studio Mac"].waitForExistence(timeout: 30),
-            "The renamed device never showed its new name.")
+        let originalName = renamePairedDevice(to: "Studio Mac", in: app)
         let presence = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH %@", "device-presence-")).firstMatch
         XCTAssertTrue(
             scrollToReveal(presence, in: app, timeout: 15),
@@ -1886,27 +1732,40 @@ final class RooSyncUITests: XCTestCase {
         )
 
         guard !originalName.isEmpty else { return }
-        let restoreChooser = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "choose-folders-")).firstMatch
-        XCTAssertTrue(scrollToReveal(restoreChooser, in: app, timeout: 20))
-        let restoreCell = app.cells.containing(.any, identifier: restoreChooser.identifier).firstMatch
-        let restoreTarget = restoreCell.exists ? restoreCell : restoreChooser
-        restoreTarget.press(forDuration: 1.2)
-        let renameAgain = app.buttons["Rename"]
-        XCTAssertTrue(renameAgain.waitForExistence(timeout: 10), "The context menu Rename action did not appear for the restore.")
-        renameAgain.tap()
-        let restoreAlert = app.alerts.firstMatch
-        XCTAssertTrue(restoreAlert.waitForExistence(timeout: 10), "The restore rename alert did not appear.")
-        let restoreField = restoreAlert.textFields.firstMatch
-        restoreField.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
-        if let current = restoreField.value as? String, !current.isEmpty {
-            restoreField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count + 5))
+        renamePairedDevice(to: originalName, in: app)
+    }
+
+    @MainActor
+    @discardableResult
+    private func renamePairedDevice(to name: String, in app: XCUIApplication) -> String {
+        let chooser = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "choose-folders-")).firstMatch
+        XCTAssertTrue(scrollToReveal(chooser, in: app, timeout: 30), "No paired device row appeared.")
+        XCTAssertTrue(chooser.isHittable, "The paired device row never scrolled into view.")
+        let cell = app.cells.containing(.any, identifier: chooser.identifier).firstMatch
+        (cell.exists ? cell : chooser).press(forDuration: 1.2)
+        let rename = app.buttons["Rename"]
+        XCTAssertTrue(rename.waitForExistence(timeout: 10), "The context menu Rename action did not appear.")
+        rename.tap()
+
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 10), "The rename alert did not appear.")
+        let field = alert.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10), "The rename field did not appear in the alert.")
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+        let previousName = (field.value as? String) ?? ""
+        if !previousName.isEmpty {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previousName.count + 5))
         }
-        restoreField.typeText(originalName)
-        XCTAssertEqual(restoreField.value as? String, originalName,
-            "The restore field did not end up with the original name, got: \(String(describing: restoreField.value))")
-        restoreAlert.buttons["Save"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["paired-device-name-\(originalName)"].waitForExistence(timeout: 30),
-            "The device name never restored to \(originalName).")
+        field.typeText(name)
+        XCTAssertEqual(field.value as? String, name,
+            "The rename field did not end up with exactly the new name, got: \(String(describing: field.value))")
+        attachScreenshot(named: "rename-device-alert-\(name)")
+        let save = alert.buttons["Save"].firstMatch
+        XCTAssertTrue(save.waitForExistence(timeout: 5), "The rename Save button is missing.")
+        save.tap()
+        XCTAssertTrue(app.staticTexts["paired-device-name-\(name)"].waitForExistence(timeout: 30),
+            "The device never showed the name \(name).")
+        return previousName
     }
 
     @MainActor
@@ -1935,18 +1794,7 @@ final class RooSyncUITests: XCTestCase {
         }
         attachScreenshot(named: "settings-speed-section")
 
-        let save = app.buttons["settings-save"]
-        let list = app.collectionViews.firstMatch
-        for _ in 0..<8 where !(save.exists && save.isHittable) {
-            list.swipeUp()
-        }
-        XCTAssertTrue(save.waitForExistence(timeout: 10))
-        save.tap()
-        XCTAssertTrue(
-            waitUntil(timeout: 30) { save.label == "Save settings" && save.isEnabled },
-            "Saving settings never finished."
-        )
-        XCTAssertFalse(app.alerts.firstMatch.exists, "Saving the speed preset surfaced an error.")
+        saveSettings(in: app)
 
         app.tabBars.buttons["Folders"].tap()
         settingsTab.tap()
@@ -1982,19 +1830,24 @@ final class RooSyncUITests: XCTestCase {
             .completed,
             "The LAN only switch did not change."
         )
+        saveSettings(in: app)
+        app.collectionViews.firstMatch.swipeDown()
+    }
+
+    @MainActor
+    private func saveSettings(in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         let save = app.buttons["settings-save"]
-        let list = app.collectionViews.firstMatch
         for _ in 0..<8 where !(save.exists && save.isHittable) {
-            list.swipeUp()
+            app.collectionViews.firstMatch.swipeUp()
         }
-        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        XCTAssertTrue(save.waitForExistence(timeout: 10), file: file, line: line)
         save.tap()
         XCTAssertTrue(
             waitUntil(timeout: 30) { save.label == "Save settings" && save.isEnabled },
-            "Saving settings never finished."
+            "Saving settings never finished.",
+            file: file, line: line
         )
-        XCTAssertFalse(app.alerts.firstMatch.exists, "Saving LAN only surfaced an error.")
-        list.swipeDown()
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Saving settings surfaced an error.", file: file, line: line)
     }
 
     @MainActor
@@ -2070,19 +1923,6 @@ final class RooSyncUITests: XCTestCase {
         if alert.waitForExistence(timeout: 10) {
             alert.buttons["OK"].tap()
         }
-    }
-
-    @MainActor
-    private func openAddDeviceAndPaste(_ text: String, in app: XCUIApplication) {
-        tapAddMenu(in: app)
-        app.buttons["Add device"].tap()
-        let idField = app.descendants(matching: .any).matching(identifier: "device-id-entry").firstMatch
-        XCTAssertTrue(idField.waitForExistence(timeout: 15))
-        paste(text, into: idField, in: app)
-        let addButton = app.buttons["add-device-confirmation"]
-        XCTAssertTrue(addButton.waitForExistence(timeout: 10))
-        XCTAssertTrue(addButton.isEnabled)
-        addButton.tap()
     }
 
     @MainActor
