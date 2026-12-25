@@ -43,21 +43,6 @@ func IntersectNetworksForLANOnly(rulesCSV string) (string, error) {
 	return strings.Join(out, "\n"), nil
 }
 
-func PairingRuleAllows(rulesCSV string, host string) (bool, error) {
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return false, fmt.Errorf("the host %q is not a numeric address: %w", host, err)
-	}
-	var rules []string
-	for _, rule := range strings.Split(rulesCSV, "\n") {
-		rule = strings.TrimSpace(rule)
-		if rule != "" {
-			rules = append(rules, rule)
-		}
-	}
-	return roospairing.RuleAllows(rules, addr), nil
-}
-
 func ParsePairingInvite(raw string) (string, error) {
 	invite, err := roospairing.Parse(raw)
 	if err != nil {
@@ -92,27 +77,6 @@ func ValidatePairingDeviceID(id string) (string, error) {
 		return "", fmt.Errorf("the device ID is not in canonical form")
 	}
 	return canonical, nil
-}
-
-func NormalizeDeviceID(id string) (string, error) {
-	deviceID, err := protocol.DeviceIDFromString(id)
-	if err != nil {
-		return "", fmt.Errorf("the device ID is invalid: %w", err)
-	}
-	if deviceID == (protocol.DeviceID{}) {
-		return "", fmt.Errorf("the device ID is invalid: zero value")
-	}
-	return deviceID.String(), nil
-}
-
-func LocalDeviceID() (string, error) {
-	mu.Lock()
-	active := current
-	mu.Unlock()
-	if active == nil {
-		return "", fmt.Errorf("Syncthing is not running")
-	}
-	return protocol.NewDeviceID(active.cert.Certificate[0]).String(), nil
 }
 
 func PairingBoundEndpoint(hostsCSV string, statusJSON string) (string, error) {

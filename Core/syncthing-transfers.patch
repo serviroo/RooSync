@@ -115,6 +115,11 @@ index cd0dd70..63d3728 100644
 +			s.rooImmediateDial[dev.DeviceID] = struct{}{}
 @@ -1205,0 +1234 @@ type nextDialDevice struct {
 +	rooRetryDelay         time.Duration
+diff --git a/lib/dialer/public.go b/lib/dialer/public.go
+--- a/lib/dialer/public.go
++++ b/lib/dialer/public.go
+@@ -43,0 +44 @@ func SetTCPOptions(conn net.Conn) error {
++		rooDropDeadPeer(conn)
 diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
 index 9902dc5..2577310 100644
 --- a/lib/model/folder_sendrecv.go
@@ -331,3 +336,44 @@ diff --git a/lib/model/folder_sendrecv_test.go b/lib/model/folder_sendrecv_test.
 @@ -1001 +1001 @@
 -			f.pullBlock(t.Context(), state, out)
 +			f.pullBlock(t.Context(), state, out, newRooAdaptivePressure())
+diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.go
+--- a/lib/watchaggregator/aggregator.go
++++ b/lib/watchaggregator/aggregator.go
+@@ -105,0 +106 @@
++	rooWait               rooWait
+@@ -308 +309,2 @@
+-		a.resetNotifyTimer(a.notifyDelay)
++		a.rooStartWait(time.Now())
++		a.resetNotifyTimer(a.rooTick())
+@@ -317 +319 @@
+-	a.notifyTimer.Reset(duration)
++	a.notifyTimer.Reset(a.rooUntilTick(duration))
+@@ -320,0 +323 @@
++	a.rooStartTick(time.Now())
+@@ -335 +338 @@
+-		a.resetNotifyTimer(a.notifyDelay)
++		a.resetNotifyTimer(a.rooTick())
+@@ -368,3 +371,3 @@
+-	case duration < a.notifyDelay/10:
+-		nextDelay = a.notifyDelay
+-	case duration+buffer > a.notifyDelay:
++	case duration < a.rooTick()/10:
++		nextDelay = a.rooTick()
++	case duration+buffer > a.rooTick():
+@@ -373 +376 @@
+-		nextDelay = a.notifyDelay - duration
++		nextDelay = a.rooTick() - duration
+@@ -392 +395 @@
+-		if a.isOld(event, currTime, delayRem) {
++		if a.isOld(filepath.Join(dirPath, name), event, currTime, delayRem) {
+@@ -393,0 +397 @@
++			a.rooWait.scanned[filepath.Join(dirPath, name)] = currTime
+@@ -400 +404 @@
+-func (a *aggregator) isOld(ev *aggregatedEvent, currTime time.Time, delayRem bool) bool {
++func (a *aggregator) isOld(path string, ev *aggregatedEvent, currTime time.Time, delayRem bool) bool {
+@@ -409 +413 @@
+-	if (!delayRem || ev.evType == fs.NonRemove) && 2*currTime.Sub(ev.lastModTime) > a.notifyDelay {
++	if (!delayRem || ev.evType == fs.NonRemove) && a.rooSettled(path, ev, currTime) {
+@@ -417 +421 @@
+-	return currTime.Sub(ev.firstModTime) > a.notifyTimeout
++	return a.rooWait.full && currTime.Sub(ev.firstModTime) > a.notifyTimeout

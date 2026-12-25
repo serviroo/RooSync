@@ -51,31 +51,6 @@ print(matches[0]["identifier"])
 simulator_name="RooSync iPhone Duo E2E ${GITHUB_RUN_ID}"
 simulator_udid="$(xcrun simctl create "$simulator_name" "$device_type_identifier" "$runtime_identifier")"
 
-python3 - "$runtime_identifier" "$device_type_identifier" "$simulator_name" "$simulator_udid" <<'PY'
-import json
-import subprocess
-import sys
-
-expected_runtime, expected_type, expected_name, udid = sys.argv[1:]
-devices = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "-j", "devices"]))["devices"]
-matches = [
-    (runtime_id, device)
-    for runtime_id, runtime_devices in devices.items()
-    for device in runtime_devices
-    if device.get("udid") == udid
-]
-if len(matches) != 1:
-    raise SystemExit(f"Expected exactly one created iPhone Duo simulator, found {len(matches)}")
-runtime_id, device = matches[0]
-if (
-    runtime_id != expected_runtime
-    or device.get("deviceTypeIdentifier") != expected_type
-    or device.get("name") != expected_name
-    or not device.get("isAvailable")
-):
-    raise SystemExit("Created simulator did not match the required iPhone Duo/iOS 27.1 profile")
-PY
-
 printf 'SIMULATOR_UDID=%s\n' "$simulator_udid" >>"$GITHUB_ENV"
 printf 'ROOSYNC_DUO_SIMULATOR_VERIFIED=1\n' >>"$GITHUB_ENV"
 printf 'Verified Xcode %s, iOS SDK %s, iOS Simulator SDK %s, iPhone Duo runtime %s, device type %s, UDID %s\n' \

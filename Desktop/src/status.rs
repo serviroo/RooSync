@@ -29,17 +29,8 @@ pub fn relative_past(now: i64, then: i64) -> String {
     format!("{} days ago", days)
 }
 
-pub fn device_presence(device_id: &str, connected: &HashMap<String, bool>, last_seen: &HashMap<String, i64>, now: i64) -> String {
-    if connected.get(device_id).copied().unwrap_or(false) {
-        return "Connected".into();
-    }
-    if let Some(seen) = last_seen.get(device_id) {
-        return format!("Last seen {}", relative_past(now, *seen));
-    }
-    "Never connected".into()
-}
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct FolderStatus {
     pub state: String,
     pub need_files: i64,
@@ -107,26 +98,6 @@ impl FolderStatus {
         let mut chars = self.state.chars();
         let first = chars.next().unwrap().to_uppercase().collect::<String>();
         format!("{}{}", first, chars.as_str())
-    }
-}
-
-pub fn fetch_folder_status(client: &crate::syncconfig::RestClient, folder_id: &str) -> Result<FolderStatus, String> {
-    let data = client.do_request("GET", &format!("/rest/db/status?folder={}", url_escape(folder_id)), None)?;
-    let value: serde_json::Value = serde_json::from_slice(&data)
-        .map_err(|_| "the Syncthing GUI returned an unexpected folder status".to_string())?;
-    Ok(folder_status_from_json(&value))
-}
-
-pub fn folder_status_from_json(value: &serde_json::Value) -> FolderStatus {
-    FolderStatus {
-        state: value.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        need_files: value.get("needFiles").and_then(|v| v.as_i64()).unwrap_or(0),
-        need_bytes: value.get("needBytes").and_then(|v| v.as_i64()).unwrap_or(0),
-        pull_errors: value.get("pullErrors").and_then(|v| v.as_i64()).unwrap_or(0),
-        state_changed: value.get("stateChanged").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        global_bytes: value.get("globalBytes").and_then(|v| v.as_i64()).unwrap_or(0),
-        in_sync_bytes: value.get("inSyncBytes").and_then(|v| v.as_i64()).unwrap_or(0),
-        sequence: value.get("sequence").and_then(|v| v.as_i64()).unwrap_or(0),
     }
 }
 
@@ -408,12 +379,6 @@ fn move_file_without_overwrite(source: &std::path::Path, target: &std::path::Pat
     std::fs::remove_file(source).map_err(|e| format!("could not remove the conflict copy after publishing it: {}", e))
 }
 
-#[cfg(unix)]
-fn replace_file_atomic(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
-    std::fs::rename(source, target).map_err(|e| format!("could not replace the original atomically: {}", e))
-}
-
-#[cfg(windows)]
 fn replace_file_atomic(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
     std::fs::rename(source, target).map_err(|e| format!("could not replace the original atomically: {}", e))
 }
@@ -633,7 +598,6 @@ mod tests {
             addresses: vec![],
             allowed_networks: vec![],
             untrusted: false,
-            raw: serde_json::Value::Null,
         }];
         let connected = HashMap::from([(peer_id.to_string(), false)]);
 

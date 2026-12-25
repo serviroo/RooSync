@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --manifest-path Desktop/Cargo.toml --locked
+      - run: cargo test --manifest-path Desktop/Cargo.toml --locked
+        if: runner.os == 'Linux'
       - run: ./Desktop/target/debug/roosync help
         if: runner.os != 'Windows'
       - run: ./Desktop/target/debug/roosync.exe help

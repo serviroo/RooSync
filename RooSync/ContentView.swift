@@ -58,11 +58,8 @@ enum HumanStatus {
             if type.contains("tcp") || type.contains("quic") { return "Connected · Direct" }
             return "Connected"
         }
-        if let seen = lastSeen[key] ?? lastSeen[deviceID] {
+        if let seen = lastSeen[key] {
             return "Last seen \(relativeFormatter.localizedString(for: seen, relativeTo: now))"
-        }
-        if let entry = lastSeen.first(where: { $0.key.uppercased() == key }) {
-            return "Last seen \(relativeFormatter.localizedString(for: entry.value, relativeTo: now))"
         }
         return "Never connected"
     }
@@ -1682,12 +1679,13 @@ private struct NetworkSettingsView: View {
             }
             .navigationTitle("Settings")
             .onAppear {
+                guard !isSaving else { return }
                 draft = store.preferences
                 uploadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxSendKbps }
                 downloadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxReceiveKbps }
             }
             .task {
-                if let configurations = try? await store.existingDeviceConfigurations() {
+                if let configurations = try? await store.existingDeviceConfigurations(), !isSaving {
                     let mine = configurations.first { configuration in
                         !store.deviceID.isEmpty && configuration.deviceID.uppercased() == store.deviceID.uppercased()
                     }
