@@ -414,8 +414,7 @@ proof; the pairing flow has not yet been exercised on a physical iPhone.
 
 The end-to-end script requires Xcode, an iOS Simulator runtime, and a working
 Docker engine. On a macOS host without nested virtualization, start Colima with
-its QEMU backend (`colima start --vm-type qemu --runtime docker`), or set
-`ROOSYNC_START_COLIMA=1` to have the script start it during the builds; the script
+its QEMU backend (`colima start --vm-type qemu --runtime docker`); the script
 uses Lima SSH forwarding for the Docker peer. The GitHub Actions `macos-15`
 Apple Silicon runner also uses QEMU rather than Apple's nested virtualization.
 The script pairs the simulator app's embedded core with a Docker Syncthing peer,

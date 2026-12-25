@@ -31,7 +31,6 @@ SIMULATOR_UDID="${SIMULATOR_UDID:-}"
 SIMULATOR_CREATED=0
 APP_INSTALLED=0
 TUNNEL_PID=""
-COLIMA_PID=""
 SIMULATOR_RECORDING_PID=""
 DOCKER=()
 
@@ -377,43 +376,32 @@ if [[ "${ROOSYNC_DUO_LAYOUT_TESTS:-0}" == 1 ]]; then
 		fail "Duo layout tests require a simulator verified by the exact Duo preflight."
 fi
 
-connect_docker() {
-	if [[ -f "$HOME/.colima/_lima/colima/ssh.config" ]] && command -v limactl >/dev/null 2>&1; then
-		export LIMA_HOME="$HOME/.colima/_lima"
-		DOCKER=(limactl shell colima -- sudo -n docker)
-		"${DOCKER[@]}" info >/dev/null
-		ssh -F "$LIMA_HOME/colima/ssh.config" -N -o ExitOnForwardFailure=yes \
-			-L 127.0.0.1:8385:127.0.0.1:8385 \
-			-L "127.0.0.1:$UNNAMED_PEER_REST_PORT:127.0.0.1:$UNNAMED_PEER_REST_PORT" \
-			-L "127.0.0.1:$ANNOUNCED_PEER_REST_PORT:127.0.0.1:$ANNOUNCED_PEER_REST_PORT" \
-			-L "127.0.0.1:$SPACED_PEER_REST_PORT:127.0.0.1:$SPACED_PEER_REST_PORT" \
-			-L "127.0.0.1:$PEER_SYNC_PORT:127.0.0.1:$PEER_SYNC_PORT" \
-			lima-colima >"$E2E_DIR/lima-forward.log" 2>&1 &
-		TUNNEL_PID=$!
-	elif command -v docker >/dev/null 2>&1; then
-		DOCKER=(docker)
-		if ! "${DOCKER[@]}" info >/dev/null 2>&1; then
-			if [[ -d /Applications/Docker.app ]]; then
-				open --background -a Docker
-			fi
-			for _ in $(seq 1 60); do
-				"${DOCKER[@]}" info >/dev/null 2>&1 && break
-				sleep 2
-			done
-			"${DOCKER[@]}" info >/dev/null 2>&1 || fail "Docker Desktop is not running; use a macOS runner with virtualization support."
+if [[ -f "$HOME/.colima/_lima/colima/ssh.config" ]] && command -v limactl >/dev/null 2>&1; then
+	export LIMA_HOME="$HOME/.colima/_lima"
+	DOCKER=(limactl shell colima -- sudo -n docker)
+	"${DOCKER[@]}" info >/dev/null
+	ssh -F "$LIMA_HOME/colima/ssh.config" -N -o ExitOnForwardFailure=yes \
+		-L 127.0.0.1:8385:127.0.0.1:8385 \
+		-L "127.0.0.1:$UNNAMED_PEER_REST_PORT:127.0.0.1:$UNNAMED_PEER_REST_PORT" \
+		-L "127.0.0.1:$ANNOUNCED_PEER_REST_PORT:127.0.0.1:$ANNOUNCED_PEER_REST_PORT" \
+		-L "127.0.0.1:$SPACED_PEER_REST_PORT:127.0.0.1:$SPACED_PEER_REST_PORT" \
+		-L "127.0.0.1:$PEER_SYNC_PORT:127.0.0.1:$PEER_SYNC_PORT" \
+		lima-colima >"$E2E_DIR/lima-forward.log" 2>&1 &
+	TUNNEL_PID=$!
+elif command -v docker >/dev/null 2>&1; then
+	DOCKER=(docker)
+	if ! "${DOCKER[@]}" info >/dev/null 2>&1; then
+		if [[ -d /Applications/Docker.app ]]; then
+			open --background -a Docker
 		fi
-	else
-		fail "Docker CLI is not installed."
+		for _ in $(seq 1 60); do
+			"${DOCKER[@]}" info >/dev/null 2>&1 && break
+			sleep 2
+		done
+		"${DOCKER[@]}" info >/dev/null 2>&1 || fail "Docker Desktop is not running; use a macOS runner with virtualization support."
 	fi
-}
-
-if [[ "${ROOSYNC_START_COLIMA:-0}" == 1 ]]; then
-	colima start --vm-type qemu --runtime docker --cpu 2 --memory 4 --disk 30 \
-		</dev/null >"$E2E_DIR/colima.log" 2>&1 &
-	COLIMA_PID=$!
-	COLIMA_DEADLINE=$((SECONDS + 1800))
 else
-	connect_docker
+	fail "Docker CLI is not installed."
 fi
 
 ./Scripts/build-core.sh
@@ -435,22 +423,6 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	grep -nE 'error:|warning:|BUILD FAILED|TEST BUILD FAILED' "$E2E_DIR/build.log" | tail -80 >&2 || true
 	fail "Simulator app and UI-test build failed; see $E2E_DIR/build.log."
 }
-
-if [[ -n "$COLIMA_PID" ]]; then
-	while kill -0 "$COLIMA_PID" 2>/dev/null; do
-		if ((SECONDS >= COLIMA_DEADLINE)); then
-			tail -50 "$E2E_DIR/colima.log" >&2
-			fail "The Docker VM for the test peer was still starting after 30 minutes."
-		fi
-		sleep 2
-	done
-	wait "$COLIMA_PID" || {
-		tail -50 "$E2E_DIR/colima.log" >&2
-		fail "The Docker VM for the test peer did not start; see $E2E_DIR/colima.log."
-	}
-	COLIMA_PID=""
-	connect_docker
-fi
 
 xcrun simctl boot "$SIMULATOR_UDID" >/dev/null 2>&1 || true
 xcrun simctl bootstatus "$SIMULATOR_UDID" -b
