@@ -283,25 +283,24 @@ pub struct RestClient {
 }
 
 pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
-    let agent = build_agent(10);
-    let long_poll_agent = build_agent(35);
+    let scheme = if config.tls { "https" } else { "http" };
+    let client = |base: String, unix_socket: Option<String>| RestClient {
+        base,
+        api_key: config.api_key.clone(),
+        config_dir: config.config_dir.clone(),
+        unix_socket,
+        agent: build_agent(10),
+        long_poll_agent: build_agent(35),
+        tls_cache: Mutex::new(None),
+        tls_pool: Mutex::new(None),
+        tls_gen: std::sync::atomic::AtomicU64::new(0),
+    };
     if config.address.starts_with('/') || config.address.starts_with("unix://") {
         let socket = config.address.trim_start_matches("unix://");
         if !Path::new(socket).is_absolute() {
             return Err(format!("the Syncthing GUI socket {:?} is not an absolute path", socket));
         }
-        let scheme = if config.tls { "https" } else { "http" };
-        return Ok(RestClient {
-            base: format!("{}://localhost", scheme),
-            api_key: config.api_key.clone(),
-            config_dir: config.config_dir.clone(),
-            unix_socket: Some(socket.to_string()),
-            agent,
-            long_poll_agent,
-            tls_cache: Mutex::new(None),
-            tls_pool: Mutex::new(None),
-            tls_gen: std::sync::atomic::AtomicU64::new(0),
-        });
+        return Ok(client(format!("{}://localhost", scheme), Some(socket.to_string())));
     }
     let (host_raw, port) = match config.address.rsplit_once(':') {
         Some((h, p)) => (h, p),
@@ -319,23 +318,12 @@ pub fn new_rest_client(config: &GuiConfig) -> Result<RestClient, String> {
     if !ip.is_loopback() {
         return Err(format!("the Syncthing GUI listens on {:?}, not a numeric loopback or wildcard address; roosync only manages a loopback GUI for safety", config.address));
     }
-    let scheme = if config.tls { "https" } else { "http" };
     let hostport = if ip.is_ipv6() {
         format!("[{}]:{}", ip, port)
     } else {
         format!("{}:{}", ip, port)
     };
-    Ok(RestClient {
-        base: format!("{}://{}", scheme, hostport),
-        api_key: config.api_key.clone(),
-        config_dir: config.config_dir.clone(),
-        unix_socket: None,
-        agent,
-        long_poll_agent,
-        tls_cache: Mutex::new(None),
-        tls_pool: Mutex::new(None),
-        tls_gen: std::sync::atomic::AtomicU64::new(0),
-    })
+    Ok(client(format!("{}://{}", scheme, hostport), None))
 }
 
 pub struct RestStatusError {
@@ -382,13 +370,7 @@ impl RestClient {
             return self.do_unix(socket, method, path, body, timeout);
         }
         if self.base.starts_with("https://") {
-            if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
-                eprintln!("routing through pinned tls: {}", self.base);
-            }
             return self.do_tls(method, path, body, timeout);
-        }
-        if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
-            eprintln!("routing plain: {}", self.base);
         }
         let url = format!("{}{}", self.base, path);
         let agent = if timeout > Duration::from_secs(10) { &self.long_poll_agent } else { &self.agent };
@@ -493,9 +475,6 @@ impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if std::env::var("ROOSYNC_TLS_DEBUG").is_ok() {
-            eprintln!("pinned-leaf-verify: presented {} bytes, pinned {} bytes, equal={}", end_entity.as_ref().len(), self.leaf.len(), end_entity.as_ref() == self.leaf.as_slice());
-        }
         if end_entity.as_ref() == self.leaf.as_slice() {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
@@ -525,21 +504,6 @@ impl rustls::client::danger::ServerCertVerifier for PinnedLeafVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.algorithms.supported_schemes()
-    }
-}
-
-pub fn pinned_leaf_der(config_dir: &Path) -> Result<Option<Vec<u8>>, String> {
-    let cert_path = config_dir.join("https-cert.pem");
-    let data = match std::fs::read(&cert_path) {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("could not read the Syncthing GUI certificate: {}", e)),
-    };
-    let mut cursor = std::io::Cursor::new(data);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cursor).filter_map(|c| c.ok()).collect();
-    match certs.first() {
-        Some(cert) => Ok(Some(cert.as_ref().to_vec())),
-        None => Err(format!("the Syncthing GUI certificate {} is not valid PEM", cert_path.display())),
     }
 }
 
@@ -853,15 +817,6 @@ pub fn rest_status_of(err: &str) -> Option<u16> {
         return Some(404);
     }
     None
-}
-
-pub fn require_roosync(client: &RestClient) -> Result<(), String> {
-    match client.do_full("GET", "/rest/roosync/v1/folders", None) {
-        RestOutcome::Ok(_) => Ok(()),
-        RestOutcome::Status(err) if err.status_code == 404 => Err("this Syncthing daemon does not carry the RooSync profile extension; pairing and folder sharing need the RooSync desktop engine running the existing profile, not a stock syncthing".into()),
-        RestOutcome::Status(err) => Err(err.to_string()),
-        RestOutcome::Failed(err) => Err(err),
-    }
 }
 
 pub fn open_local_syncthing() -> Result<RestClient, String> {

@@ -428,17 +428,15 @@ struct NlNetworkConnectivityHint {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_connectivity_hint() -> Option<NlNetworkConnectivityHint> {
+fn iphlpapi_function(name: &[u8]) -> Option<*mut std::ffi::c_void> {
     use std::ffi::c_void;
-    type HintFn = unsafe extern "system" fn(*mut NlNetworkConnectivityHint) -> u32;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
         fn LoadLibraryA(module_name: *const u8) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
     }
-    static FN: OnceLock<Option<HintFn>> = OnceLock::new();
-    let func = *FN.get_or_init(|| unsafe {
+    unsafe {
         let mut module = GetModuleHandleA(b"iphlpapi.dll\0".as_ptr());
         if module.is_null() {
             module = LoadLibraryA(b"iphlpapi.dll\0".as_ptr());
@@ -446,11 +444,19 @@ fn windows_connectivity_hint() -> Option<NlNetworkConnectivityHint> {
         if module.is_null() {
             return None;
         }
-        let sym = GetProcAddress(module, b"GetNetworkConnectivityHint\0".as_ptr());
-        if sym.is_null() {
-            return None;
-        }
-        Some(std::mem::transmute::<*mut c_void, HintFn>(sym))
+        let sym = GetProcAddress(module, name.as_ptr());
+        (!sym.is_null()).then_some(sym)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_connectivity_hint() -> Option<NlNetworkConnectivityHint> {
+    use std::ffi::c_void;
+    type HintFn = unsafe extern "system" fn(*mut NlNetworkConnectivityHint) -> u32;
+    static FN: OnceLock<Option<HintFn>> = OnceLock::new();
+    let func = *FN.get_or_init(|| {
+        iphlpapi_function(b"GetNetworkConnectivityHint\0")
+            .map(|sym| unsafe { std::mem::transmute::<*mut c_void, HintFn>(sym) })
     });
     let func = func?;
     let mut hint = NlNetworkConnectivityHint {
@@ -499,23 +505,10 @@ fn windows_route_generation() -> u64 {
             u8,
             *mut *mut c_void,
         ) -> u32;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
-            fn LoadLibraryA(module_name: *const u8) -> *mut c_void;
-            fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
-        }
-        let mut module = GetModuleHandleA(b"iphlpapi.dll\0".as_ptr());
-        if module.is_null() {
-            module = LoadLibraryA(b"iphlpapi.dll\0".as_ptr());
-        }
-        if !module.is_null() {
-            let sym = GetProcAddress(module, b"NotifyRouteChange2\0".as_ptr());
-            if !sym.is_null() {
-                let notify: NotifyFn = std::mem::transmute::<*mut c_void, NotifyFn>(sym);
-                let mut handle: *mut c_void = std::ptr::null_mut();
-                let _ = notify(0, on_route_change, std::ptr::null_mut(), 0, &mut handle);
-            }
+        if let Some(sym) = iphlpapi_function(b"NotifyRouteChange2\0") {
+            let notify: NotifyFn = std::mem::transmute::<*mut c_void, NotifyFn>(sym);
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            let _ = notify(0, on_route_change, std::ptr::null_mut(), 0, &mut handle);
         }
     });
     ROUTE_GEN.load(Ordering::Relaxed)

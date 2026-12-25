@@ -128,8 +128,6 @@ printf '%s\n' "\$*" >> "$WORK/systemctl-calls"
 if [ "\$1" = "--user" ]; then shift; fi
 case "\$1" in
 	list-units|daemon-reload) exit 0 ;;
-	enable) touch "$WORK/systemctl-enabled" ; exit 0 ;;
-	disable) rm -f "$WORK/systemctl-enabled" ; exit 0 ;;
 esac
 exit 0
 EOF
@@ -748,8 +746,6 @@ case "$TLS_OUT" in
 	*) fail "tls invite output is not an invite url: $TLS_OUT" ;;
 esac
 echo "pinned tls gui connects"
-cp "$TLS_HOME/https-cert.pem" "$WORK/orig-https-cert.pem"
-cp "$TLS_HOME/https-key.pem" "$WORK/orig-https-key.pem"
 SWAP_HOME="$WORK/swaphome"
 mkdir -p "$SWAP_HOME"
 "$SYNCTHING_BIN" generate --home="$SWAP_HOME" >/dev/null 2>&1
@@ -771,8 +767,6 @@ sleep 1
 SWAP_OUT="$(STHOMEDIR="$TLS_HOME" "$ROOSYNC_BIN" invite 2>&1)" && fail "invite over a swapped certificate should have been refused, got: $SWAP_OUT"
 echo "$SWAP_OUT" | grep -qi "different certificate" || fail "refusal did not name the certificate mismatch: $SWAP_OUT"
 echo "swapped certificate refused: $SWAP_OUT"
-cp "$WORK/orig-https-cert.pem" "$TLS_HOME/https-cert.pem"
-cp "$WORK/orig-https-key.pem" "$TLS_HOME/https-key.pem"
 kill "$TLSENGINE" 2>/dev/null
 green "tls pinning"
 fi
@@ -1115,7 +1109,7 @@ for _ in $(seq 1 20); do
 done
 echo "portal probe in lane: $PORTAL_ANSWER"
 case "$PORTAL_ANSWER" in *"uint32 2"*) ;; *) fail "fake portal does not answer in the lane session: $PORTAL_ANSWER" ;; esac
-STHOMEDIR="$ALPHA_HOME" ROOSYNC_DEBUG_PORTAL=1 "$ROOSYNC_BIN" >"$WORK/window-b.log" 2>&1 &
+STHOMEDIR="$ALPHA_HOME" "$ROOSYNC_BIN" >"$WORK/window-b.log" 2>&1 &
 WIN_PID=$!
 PIDS+=($!)
 DRV wait_window || { cat "$WORK/window-b.log"; fail "window never appeared with the fake portal"; }
@@ -1818,7 +1812,6 @@ if ! want_lane 'pairing and folder sharing'; then
 fi
 start_ui_stack
 WINDOW_TZ="Asia/Kathmandu" ROOSYNC_POWER_ROOT="$POWER_FIXTURE" launch_window
-DRV wait_window 2>/dev/null || true
 DRV click "Settings" || fail "could not open settings for the speed lane"
 DRV wait_text "Upload speed" 12 || { DRV dump; fail "settings tab never opened"; }
 DRV click_prefix "Change upload speed" || fail "could not open the upload speed modal"
@@ -1862,7 +1855,6 @@ assert options["natEnabled"] is False, "nat still on"
 print("LAN-only globals off")
 LANEOF
 BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
-[ "$BETA_NETS" = '["!fd7a:115c:a1e0::/48", "fd7a:115c:a1e0::/128"]' ] && fail "impossible fixture state"
 python3 - "$BETA_NETS" <<'LANNETEOF' || fail "beta tailnet networks were not cut under LAN-only: $BETA_NETS"
 import json, sys
 nets = json.loads(sys.argv[1])
@@ -2005,7 +1997,6 @@ say "lane: stock switch and start sync"
 [ -n "$STOCK_SYNCTHING_BIN" ] || { skip_lane "stock switch and start sync (no stock syncthing on this host)"; }
 if [ -n "$STOCK_SYNCTHING_BIN" ]; then
 curl -sS --max-time 4 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" | grep -q folder-three || seed_folder folder-three "$WORK/data-three"
-ALPHA_PID="$(pgrep -f "serve --home=$ALPHA_HOME" | head -1)"
 curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/system/shutdown" >/dev/null 2>&1 || true
 STOPPED=""
 for i in $(seq 1 20); do
@@ -2014,7 +2005,6 @@ for i in $(seq 1 20); do
 done
 [ -n "$STOPPED" ] || fail "alpha engine did not stop for the stock lane"
 "$STOCK_SYNCTHING_BIN" serve --home="$ALPHA_HOME" --no-browser >"$WORK/stock.log" 2>&1 &
-STOCK_PID=$!
 PIDS+=($!)
 wait_gui "$ALPHA_HOME" "$ALPHA_GUI_PORT" || fail "stock engine never came up"
 start_ui_stack
@@ -2066,8 +2056,6 @@ outer_cleanup() {
 trap outer_cleanup EXIT
 ROOT_OUTER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/go/bin:$PATH"
-BIN_OUT="$ROOT_OUTER/Desktop/target/debug/roosync"
-[ -n "${CARGO_BUILD_BUILD_DIR:-}" ] && [ -x "$CARGO_BUILD_BUILD_DIR/debug/roosync" ] && BIN_OUT="$CARGO_BUILD_BUILD_DIR/debug/roosync"
 command -v cargo-zigbuild >/dev/null 2>&1 || ls "$HOME/.cargo/bin/cargo-zigbuild" >/dev/null 2>&1 || { echo "FAIL: cargo-zigbuild is required for the cross-compile preflight" >&2; exit 1; }
 printf '#!/bin/sh\nexec zig ar "$@"\n' > "$OUTER_TMP/zig-ar"
 chmod +x "$OUTER_TMP/zig-ar"
