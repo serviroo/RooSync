@@ -31,6 +31,10 @@ git -C "$SOURCE_CACHE" archive "$SYNCTHING_COMMIT" | tar -x -C "$DESTINATION"
 		echo "the performance patch does not apply to the pinned commit" >&2
 		exit 1
 	}
+	git apply "$ROOT/Core/syncthing-fast-stop.patch" || {
+		echo "the fast-stop patch does not apply to the pinned commit" >&2
+		exit 1
+	}
 	if [[ "$PROFILE" == "desktop" ]]; then
 		git apply "$ROOT/Core/syncthing-profile-transactions.patch" || {
 			echo "the profile-transactions patch does not apply to the pinned commit" >&2
