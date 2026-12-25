@@ -3,7 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BUNDLE_ID="com.rooindustries.roosync"
-PEER_IMAGE="syncthing/syncthing:2.1.7"
+PEER_VERSION="syncthing-macos-universal-v2.1.7"
+PEER_SHA256="a98fb709c79412e5586c81a1586bfb256b6e5a97b067ddf7447155bcdf6aac3f"
+PEER_BIN="$ROOT/.build/$PEER_VERSION/syncthing"
 read -r APP_GUI_PORT APP_SYNC_PORT < <(python3 -c 'import socket; a=socket.socket(); b=socket.socket(); a.bind(("127.0.0.1",0)); b.bind(("127.0.0.1",0)); print(a.getsockname()[1], b.getsockname()[1]); a.close(); b.close()')
 if [[ ! "$APP_GUI_PORT" =~ ^[0-9]+$ || ! "$APP_SYNC_PORT" =~ ^[0-9]+$ || "$APP_GUI_PORT" == "$APP_SYNC_PORT" || "$APP_GUI_PORT" == 8384 || "$APP_SYNC_PORT" == 22000 ]]; then
 	printf 'E2E failure: could not allocate isolated app GUI/sync ports\n' >&2
@@ -18,11 +20,6 @@ UNNAMED_PEER_REST_PORT=8386
 ANNOUNCED_PEER_REST_PORT=8387
 SPACED_PEER_REST_PORT=8388
 RUN_ID="${GITHUB_RUN_ID:-$(date +%s)-$$}"
-CONTAINER_NAME="roosync-e2e-$RUN_ID"
-UNNAMED_PEER_CONTAINER_NAME="roosync-e2e-unnamed-$RUN_ID"
-ANNOUNCED_PEER_CONTAINER_NAME="roosync-e2e-announced-$RUN_ID"
-SPACED_PEER_CONTAINER_NAME="roosync-e2e-spaced-$RUN_ID"
-VOLUME_NAME="roosync-e2e-$RUN_ID"
 E2E_DIR="$ROOT/.build/e2e/$RUN_ID"
 DERIVED_DATA="$E2E_DIR/DerivedData"
 APP_FOLDER_ID="roosync-e2e-vault"
@@ -30,9 +27,8 @@ APP_FOLDER_LABEL="RooSync E2E Vault"
 SIMULATOR_UDID="${SIMULATOR_UDID:-}"
 SIMULATOR_CREATED=0
 APP_INSTALLED=0
-TUNNEL_PID=""
 SIMULATOR_RECORDING_PID=""
-DOCKER=()
+PEER_PIDS=()
 
 mkdir -p "$E2E_DIR"
 
@@ -182,7 +178,6 @@ capture_failure_diagnostics() {
 		printf 'simulator_udid=%s\n' "${SIMULATOR_UDID:-unavailable}"
 		printf 'app_folder_id=%s\n' "$APP_FOLDER_ID"
 		printf 'app_folder_path=%s\n' "${APP_FOLDER:-unavailable}"
-		printf 'peer_container=%s\n' "$CONTAINER_NAME"
 		printf 'remaining_app_conflict=%s\n' "${APP_CONFLICT:-not-checked}"
 		printf 'remaining_peer_conflict=%s\n' "${PEER_CONFLICT:-not-checked}"
 	} >"$diagnostics/summary.log" 2>&1
@@ -201,16 +196,10 @@ capture_failure_diagnostics() {
 			>"$diagnostics/sharing-services-simulator.log" 2>&1 || true
 	fi
 
-	if ((${#DOCKER[@]})); then
-		"${DOCKER[@]}" inspect --format '{{json .State}}' "$CONTAINER_NAME" \
-			>"$diagnostics/docker-peer-state.log" 2>&1 || true
-		"${DOCKER[@]}" logs --timestamps --tail 1000 "$CONTAINER_NAME" \
-			>"$diagnostics/docker-peer.log" 2>&1 || true
-		"${DOCKER[@]}" exec --user "${PEER_UID:-0}:${PEER_GID:-0}" "$CONTAINER_NAME" \
-			sh -c 'for path in "/vault/Conflicted note.md" "/vault/Extensionless conflict"; do if [ -f "$path" ]; then printf "%s " "$path"; wc -c < "$path"; fi; done' \
-			>"$diagnostics/docker-conflict-files.log" 2>&1 || true
-		"${DOCKER[@]}" exec --user "${PEER_UID:-0}:${PEER_GID:-0}" "$CONTAINER_NAME" \
-			find /vault -type f -name '*sync-conflict-*' -print \
+	if [[ -n "${DESKTOP_FOLDER:-}" ]]; then
+		wc -c "$DESKTOP_FOLDER/Conflicted note.md" "$DESKTOP_FOLDER/Extensionless conflict" \
+			>"$diagnostics/peer-conflict-files.log" 2>&1 || true
+		find "$DESKTOP_FOLDER" -type f -name '*sync-conflict-*' -print \
 			>"$diagnostics/peer-conflict-suffix-files.log" 2>&1 || true
 	fi
 	if [[ -n "${APP_FOLDER:-}" && -d "$APP_FOLDER" ]]; then
@@ -222,7 +211,7 @@ capture_failure_diagnostics() {
 	fi
 	if [[ -s "$diagnostics/peer-conflict-suffix-files.log" ]]; then
 		while IFS= read -r conflict_path; do
-			[[ -n "$conflict_path" ]] && "${DOCKER[@]}" exec --user "${PEER_UID:-0}:${PEER_GID:-0}" "$CONTAINER_NAME" sha256sum "$conflict_path" >>"$diagnostics/peer-conflict-suffix-hashes.log" 2>&1 || true
+			[[ -n "$conflict_path" ]] && shasum -a 256 "$conflict_path" >>"$diagnostics/peer-conflict-suffix-hashes.log" 2>&1 || true
 		done <"$diagnostics/peer-conflict-suffix-files.log"
 	fi
 
@@ -273,15 +262,15 @@ print()' <<<"$response" >>"$diagnostics/conflict-index-versions.log" 2>&1 || tru
 	fi
 
 	printf '\nE2E failure diagnostics (API keys and config XML omitted):\n' >&2
-	for name in summary.log docker-peer-state.log docker-conflict-files.log app-conflict-suffix-files.log peer-conflict-suffix-files.log app-conflict-suffix-hashes.log peer-conflict-suffix-hashes.log conflict-index-versions.log app-folder-status.log app-connections.log app-system-errors.log app-conflict-file.log peer-folder-status.log peer-connections.log peer-system-errors.log peer-conflict-file.log; do
+	for name in summary.log peer-conflict-files.log app-conflict-suffix-files.log peer-conflict-suffix-files.log app-conflict-suffix-hashes.log peer-conflict-suffix-hashes.log conflict-index-versions.log app-folder-status.log app-connections.log app-system-errors.log app-conflict-file.log peer-folder-status.log peer-connections.log peer-system-errors.log peer-conflict-file.log; do
 		if [[ -s "$diagnostics/$name" ]]; then
 			printf '\n--- %s ---\n' "$name" >&2
 			sed -n '1,120p' "$diagnostics/$name" >&2 || true
 		fi
 	done
-	if [[ -s "$diagnostics/docker-peer.log" ]]; then
-		printf '\n--- Docker peer relevant logs ---\n' >&2
-		grep -iE 'error|warning|failed|marker|conflict|synced file|folder.*(state|error)' "$diagnostics/docker-peer.log" | tail -80 >&2 || true
+	if [[ -s "$E2E_DIR/peer.log" ]]; then
+		printf '\n--- Peer relevant logs ---\n' >&2
+		grep -iE 'error|warning|failed|marker|conflict|synced file|folder.*(state|error)' "$E2E_DIR/peer.log" | tail -80 >&2 || true
 	fi
 	if [[ -s "$diagnostics/roosync-simulator.log" ]]; then
 		printf '\n--- Simulator relevant logs ---\n' >&2
@@ -294,10 +283,6 @@ print()' <<<"$response" >>"$diagnostics/conflict-index-versions.log" 2>&1 || tru
 	if [[ -s "$diagnostics/simulator-lifecycle.log" ]]; then
 		printf '\n--- Bounded simulator crash/termination diagnostics ---\n' >&2
 		cat "$diagnostics/simulator-lifecycle.log" >&2
-	fi
-	if [[ -s "$E2E_DIR/lima-forward.log" ]]; then
-		printf '\n--- Lima forwarding log ---\n' >&2
-		tail -50 "$E2E_DIR/lima-forward.log" >&2 || true
 	fi
 }
 
@@ -319,19 +304,9 @@ cleanup() {
 	if [[ -n "$SIMULATOR_UDID" && "$APP_INSTALLED" == 1 ]]; then
 		xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
 	fi
-	if [[ -n "$TUNNEL_PID" ]]; then
-		if [[ -n "${LIMA_HOME:-}" && -f "$LIMA_HOME/colima/ssh.config" ]]; then
-			ssh -F "$LIMA_HOME/colima/ssh.config" -O cancel -L 127.0.0.1:8385:127.0.0.1:8385 lima-colima >/dev/null 2>&1 || true
-			for port in "$UNNAMED_PEER_REST_PORT" "$ANNOUNCED_PEER_REST_PORT" "$SPACED_PEER_REST_PORT"; do
-				ssh -F "$LIMA_HOME/colima/ssh.config" -O cancel -L "127.0.0.1:$port:127.0.0.1:$port" lima-colima >/dev/null 2>&1 || true
-			done
-			ssh -F "$LIMA_HOME/colima/ssh.config" -O cancel -L "127.0.0.1:$PEER_SYNC_PORT:127.0.0.1:$PEER_SYNC_PORT" lima-colima >/dev/null 2>&1 || true
-		fi
-		kill "$TUNNEL_PID" >/dev/null 2>&1 || true
-	fi
-	if ((${#DOCKER[@]})); then
-		"${DOCKER[@]}" rm -f "$CONTAINER_NAME" "$UNNAMED_PEER_CONTAINER_NAME" "$ANNOUNCED_PEER_CONTAINER_NAME" "$SPACED_PEER_CONTAINER_NAME" >/dev/null 2>&1 || true
-		"${DOCKER[@]}" volume rm "$VOLUME_NAME" >/dev/null 2>&1 || true
+	if ((${#PEER_PIDS[@]})); then
+		kill "${PEER_PIDS[@]}" >/dev/null 2>&1 || true
+		wait "${PEER_PIDS[@]}" >/dev/null 2>&1 || true
 	fi
 	if [[ "$SIMULATOR_CREATED" == 1 ]]; then
 		xcrun simctl shutdown "$SIMULATOR_UDID" >/dev/null 2>&1 || true
@@ -376,32 +351,11 @@ if [[ "${ROOSYNC_DUO_LAYOUT_TESTS:-0}" == 1 ]]; then
 		fail "Duo layout tests require a simulator verified by the exact Duo preflight."
 fi
 
-if [[ -f "$HOME/.colima/_lima/colima/ssh.config" ]] && command -v limactl >/dev/null 2>&1; then
-	export LIMA_HOME="$HOME/.colima/_lima"
-	DOCKER=(limactl shell colima -- sudo -n docker)
-	"${DOCKER[@]}" info >/dev/null
-	ssh -F "$LIMA_HOME/colima/ssh.config" -N -o ExitOnForwardFailure=yes \
-		-L 127.0.0.1:8385:127.0.0.1:8385 \
-		-L "127.0.0.1:$UNNAMED_PEER_REST_PORT:127.0.0.1:$UNNAMED_PEER_REST_PORT" \
-		-L "127.0.0.1:$ANNOUNCED_PEER_REST_PORT:127.0.0.1:$ANNOUNCED_PEER_REST_PORT" \
-		-L "127.0.0.1:$SPACED_PEER_REST_PORT:127.0.0.1:$SPACED_PEER_REST_PORT" \
-		-L "127.0.0.1:$PEER_SYNC_PORT:127.0.0.1:$PEER_SYNC_PORT" \
-		lima-colima >"$E2E_DIR/lima-forward.log" 2>&1 &
-	TUNNEL_PID=$!
-elif command -v docker >/dev/null 2>&1; then
-	DOCKER=(docker)
-	if ! "${DOCKER[@]}" info >/dev/null 2>&1; then
-		if [[ -d /Applications/Docker.app ]]; then
-			open --background -a Docker
-		fi
-		for _ in $(seq 1 60); do
-			"${DOCKER[@]}" info >/dev/null 2>&1 && break
-			sleep 2
-		done
-		"${DOCKER[@]}" info >/dev/null 2>&1 || fail "Docker Desktop is not running; use a macOS runner with virtualization support."
-	fi
-else
-	fail "Docker CLI is not installed."
+if [[ ! -x "$PEER_BIN" ]]; then
+	curl -fsSL --retry 3 -o "$E2E_DIR/peer.zip" \
+		"https://github.com/syncthing/syncthing/releases/download/v2.1.7/$PEER_VERSION.zip" || fail "Could not download the Syncthing peer."
+	shasum -a 256 -c - <<<"$PEER_SHA256  $E2E_DIR/peer.zip" >/dev/null || fail "The Syncthing peer download does not match its checksum."
+	unzip -qo "$E2E_DIR/peer.zip" -d "$ROOT/.build"
 fi
 
 ./Scripts/build-core.sh
@@ -488,59 +442,25 @@ cp -R "$ROOT/docs/fixtures/ObsidianVault/.obsidian" "$DESKTOP_FOLDER/"
 cp "$ROOT/docs/fixtures/ObsidianVault/Welcome.md" "$DESKTOP_FOLDER/"
 cp "$ROOT/docs/fixtures/ObsidianVault/Conflicted note.md" "$DESKTOP_FOLDER/"
 
-if ! "${DOCKER[@]}" image inspect "$PEER_IMAGE" >/dev/null 2>&1; then
-	peer_pull_succeeded=false
-	for attempt in 1 2 3; do
-		if "${DOCKER[@]}" pull "$PEER_IMAGE"; then
-			peer_pull_succeeded=true
-			break
-		fi
-		if (( attempt < 3 )); then
-			sleep $((attempt * 5))
-		fi
+start_peer() {
+	local name=$1 rest_port=$2 sync_port=$3 home="$E2E_DIR/$1-home"
+	"$PEER_BIN" generate --home "$home" --no-port-probing >"$E2E_DIR/$name.log" 2>&1
+	sed -i '' -E -e "s#(<listenAddress>)default<#\1tcp://127.0.0.1:$sync_port<#" \
+		-e 's#(<(globalAnnounce|localAnnounce|relays|nat)Enabled>)true<#\1false<#' "$home/config.xml"
+	STNORESTART=1 STNOUPGRADE=1 "$PEER_BIN" serve --home "$home" --no-browser \
+		--gui-address="127.0.0.1:$rest_port" >>"$E2E_DIR/$name.log" 2>&1 &
+	PEER_PIDS+=($!)
+	STARTED_PEER_API_KEY="$(python3 -c 'import sys,xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("./gui/apikey"))' "$home/config.xml")"
+	for _ in $(seq 1 60); do
+		STARTED_PEER_ID="$(api_request "http://127.0.0.1:$rest_port" "$STARTED_PEER_API_KEY" GET /rest/system/status "" 2 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])' 2>/dev/null || true)"
+		[[ -n "$STARTED_PEER_ID" ]] && return 0
+		sleep 1
 	done
-	[[ "$peer_pull_succeeded" == true ]] || fail "Could not pull Docker Syncthing image after three attempts."
-fi
-
-"${DOCKER[@]}" volume create "$VOLUME_NAME" >/dev/null
-PEER_UID="$(id -u)"
-PEER_GID="$(id -g)"
-"${DOCKER[@]}" run -d --name "$CONTAINER_NAME" --user 0:0 \
-	-e PUID="$PEER_UID" \
-	-e PGID="$PEER_GID" \
-	-e STGUIADDRESS=0.0.0.0:8384 \
-	-v "$VOLUME_NAME:/var/syncthing" \
-	-v "$DESKTOP_FOLDER:/vault:rw" \
-	-p 127.0.0.1:8385:8384/tcp \
-	-p "127.0.0.1:$PEER_SYNC_PORT:22000/tcp" \
-	-p "127.0.0.1:$PEER_SYNC_PORT:22000/udp" \
-	"$PEER_IMAGE" >/dev/null
-
-PEER_REST_READY_TIMEOUT_SECONDS=300
-peer_rest_deadline=$((SECONDS + PEER_REST_READY_TIMEOUT_SECONDS))
-peer_rest_ready=false
-while (( SECONDS < peer_rest_deadline )); do
-	if curl --noproxy '*' --connect-timeout 2 --max-time 2 -fsS "$PEER_REST/rest/noauth/health" >/dev/null 2>&1; then
-		peer_rest_ready=true
-		break
-	fi
-	sleep 2
-done
-[[ "$peer_rest_ready" == true ]] || fail "Docker Syncthing REST API did not start on 127.0.0.1:8385 within ${PEER_REST_READY_TIMEOUT_SECONDS}s."
-PEER_API_KEY="$("${DOCKER[@]}" exec "$CONTAINER_NAME" cat /var/syncthing/config/config.xml | python3 -c 'import sys,xml.etree.ElementTree as ET; node=ET.fromstring(sys.stdin.read()).find("./gui/apikey"); print(node.text if node is not None and node.text else "")')"
-[[ -n "$PEER_API_KEY" ]] || fail "The Docker peer REST API key is missing."
-
-peer_rest_authenticated_ready=false
-while (( SECONDS < peer_rest_deadline )); do
-	if api_request "$PEER_REST" "$PEER_API_KEY" GET /rest/system/status "" 2 >/dev/null 2>&1 &&
-		api_request "$PEER_REST" "$PEER_API_KEY" GET /rest/config/devices "" 2 >/dev/null 2>&1; then
-		peer_rest_authenticated_ready=true
-		break
-	fi
-	sleep 2
-done
-[[ "$peer_rest_authenticated_ready" == true ]] || fail "Docker Syncthing authenticated REST API did not become ready within ${PEER_REST_READY_TIMEOUT_SECONDS}s."
-PEER_ID="$(api_request "$PEER_REST" "$PEER_API_KEY" GET /rest/system/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])')"
+	fail "Syncthing peer $name did not start on 127.0.0.1:$rest_port; see $E2E_DIR/$name.log."
+}
+start_peer peer 8385 "$PEER_SYNC_PORT"
+PEER_API_KEY="$STARTED_PEER_API_KEY"
+PEER_ID="$STARTED_PEER_ID"
 APP_LOCAL_DEVICE_CONFIGURED="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/devices | python3 -c 'import json,sys; devices=json.load(sys.stdin); print(str(any(d.get("deviceID")==sys.argv[1] for d in devices)).lower())' "$APP_ID")"
 [[ "$APP_LOCAL_DEVICE_CONFIGURED" == true ]] || fail "The core config no longer contains its local device entry."
 APP_LOCAL_DEVICE_NAME="$(api_request "$APP_REST" "$APP_API_KEY" GET /rest/config/devices | python3 -c 'import json,sys; devices=json.load(sys.stdin); device=next((d for d in devices if d.get("deviceID")==sys.argv[1]), {}); print(device.get("name", ""))' "$APP_ID")"
@@ -649,7 +569,7 @@ add_folder() {
 }
 
 add_folder "$APP_REST" "$APP_API_KEY" "$APP_FOLDER" "$PEER_ID" false
-add_folder "$PEER_REST" "$PEER_API_KEY" /vault "$APP_ID" true
+add_folder "$PEER_REST" "$PEER_API_KEY" "$DESKTOP_FOLDER" "$APP_ID" true
 
 EXISTING_OFFER_ID="roosync-e2e-existing-offer"
 EXISTING_OFFER_PATH="$APP_DATA/Documents/Vaults/Existing E2E Offer"
@@ -674,12 +594,11 @@ PLUS_FOLDER_LABEL="Plus ID E2E Folder"
 PLUS_FOLDER_PATH="$APP_DATA/Documents/Vaults/$PLUS_FOLDER_LABEL"
 mkdir -p "$PLUS_FOLDER_PATH"
 add_folder_config "$APP_REST" "$APP_API_KEY" "$PLUS_FOLDER_ID" "$PLUS_FOLDER_LABEL" "$PLUS_FOLDER_PATH" ""
-"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" \
-	mkdir -p /tmp/roosync-existing /tmp/roosync-slash /tmp/roosync-empty /tmp/roosync-unicode
-add_folder_config "$PEER_REST" "$PEER_API_KEY" "$EXISTING_OFFER_ID" "Remote Existing Offer" /tmp/roosync-existing "$APP_ID"
-add_folder_config "$PEER_REST" "$PEER_API_KEY" "$UNICODE_OFFER_ID" "Decomposed Unicode E2E Offer" /tmp/roosync-unicode "$APP_ID"
-add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-slash-label "Incoming/Notes" /tmp/roosync-slash "$APP_ID"
-add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-empty-label "" /tmp/roosync-empty "$APP_ID"
+mkdir -p "$E2E_DIR/peer-existing" "$E2E_DIR/peer-slash" "$E2E_DIR/peer-empty" "$E2E_DIR/peer-unicode"
+add_folder_config "$PEER_REST" "$PEER_API_KEY" "$EXISTING_OFFER_ID" "Remote Existing Offer" "$E2E_DIR/peer-existing" "$APP_ID"
+add_folder_config "$PEER_REST" "$PEER_API_KEY" "$UNICODE_OFFER_ID" "Decomposed Unicode E2E Offer" "$E2E_DIR/peer-unicode" "$APP_ID"
+add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-slash-label "Incoming/Notes" "$E2E_DIR/peer-slash" "$APP_ID"
+add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-empty-label "" "$E2E_DIR/peer-empty" "$APP_ID"
 
 CSRF_PROBE_DIR="$E2E_DIR/csrf-probe"
 mkdir -p "$CSRF_PROBE_DIR"
@@ -748,9 +667,8 @@ wait_for_file() {
 
 run_pending_folder_collision_test() {
 	xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" \
-		mkdir -p /tmp/roosync-unicode-collision
-	add_folder_config "$PEER_REST" "$PEER_API_KEY" "$UNICODE_EXISTING_ID" "Canonical Collision E2E Offer" /tmp/roosync-unicode-collision "$APP_ID"
+	mkdir -p "$E2E_DIR/peer-unicode-collision"
+	add_folder_config "$PEER_REST" "$PEER_API_KEY" "$UNICODE_EXISTING_ID" "Canonical Collision E2E Offer" "$E2E_DIR/peer-unicode-collision" "$APP_ID"
 	xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 		-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 		-derivedDataPath "$DERIVED_DATA" -parallel-testing-enabled NO \
@@ -937,16 +855,11 @@ wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" false fal
 wait_for_device_connection_state "$PEER_REST" "$PEER_API_KEY" "$APP_ID" true
 
 cp "$ROOT/docs/fixtures/ObsidianVault/Conflict-iPhone.md" "$APP_FOLDER/Conflicted note.md"
-cat "$ROOT/docs/fixtures/ObsidianVault/Conflict-Docker.md" |
-	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" -i "$CONTAINER_NAME" \
-		sh -c 'cat > "$1"' sh "/vault/Conflicted note.md"
+cp "$ROOT/docs/fixtures/ObsidianVault/Conflict-Docker.md" "$DESKTOP_FOLDER/Conflicted note.md"
 printf 'Edited on the iPhone peer\n' > "$APP_FOLDER/Extensionless conflict"
-printf 'Edited on the Docker peer\n' |
-	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" -i "$CONTAINER_NAME" \
-		sh -c 'cat > "$1"' sh "/vault/Extensionless conflict"
+printf 'Edited on the Docker peer\n' > "$DESKTOP_FOLDER/Extensionless conflict"
 cmp "$ROOT/docs/fixtures/ObsidianVault/Conflict-iPhone.md" "$APP_FOLDER/Conflicted note.md"
-"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" \
-	cat "/vault/Conflicted note.md" | cmp - "$ROOT/docs/fixtures/ObsidianVault/Conflict-Docker.md"
+cmp "$DESKTOP_FOLDER/Conflicted note.md" "$ROOT/docs/fixtures/ObsidianVault/Conflict-Docker.md"
 api_request "$APP_REST" "$APP_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null
 api_request "$PEER_REST" "$PEER_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null
 
@@ -965,8 +878,7 @@ done
 	"$PEER_CONFLICT_LOCAL_VERSION" != "$PEER_CONFLICT_BASE_VERSION" ]] || \
 	fail "Both peers did not index their conflict edits while disconnected."
 cmp "$ROOT/docs/fixtures/ObsidianVault/Conflict-iPhone.md" "$APP_FOLDER/Conflicted note.md"
-"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" \
-	cat "/vault/Conflicted note.md" | cmp - "$ROOT/docs/fixtures/ObsidianVault/Conflict-Docker.md"
+cmp "$DESKTOP_FOLDER/Conflicted note.md" "$ROOT/docs/fixtures/ObsidianVault/Conflict-Docker.md"
 
 set_device_paused "$APP_REST" "$APP_API_KEY" "$PEER_ID" false
 wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" false false
@@ -1163,9 +1075,7 @@ set_device_paused "$PEER_REST" "$PEER_API_KEY" "$APP_ID" true
 wait_for_device_connection_state "$APP_REST" "$APP_API_KEY" "$PEER_ID" true
 wait_for_device_connection_state "$PEER_REST" "$PEER_API_KEY" "$APP_ID" true
 printf '%s\n' "$DELETE_APP_CONTENT" > "$APP_FOLDER/$DELETE_FIXTURE_NAME"
-printf '%s\n' "$DELETE_PEER_CONTENT" |
-	"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" -i "$CONTAINER_NAME" \
-		sh -c 'cat > "$1"' sh "/vault/$DELETE_FIXTURE_NAME"
+printf '%s\n' "$DELETE_PEER_CONTENT" > "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME"
 api_request "$APP_REST" "$APP_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null
 api_request "$PEER_REST" "$PEER_API_KEY" POST "/rest/db/scan?folder=$APP_FOLDER_ID" >/dev/null
 DELETE_APP_VERSION="$DELETE_BASE_APP_VERSION"
@@ -1209,47 +1119,24 @@ UNNAMED_FOLDER_PATH="$APP_DATA/Documents/Vaults/Unnamed E2E Folder"
 mkdir -p "$UNNAMED_FOLDER_PATH"
 add_folder_config "$APP_REST" "$APP_API_KEY" roosync-e2e-unnamed-folder "" "$UNNAMED_FOLDER_PATH" ""
 add_device "$APP_REST" "$APP_API_KEY" RYRUFNS-MOD5UG3-7723E52-GYC6AZZ-PYBFIIN-GPGU4RL-YHLDUF5-C2UZNQE "" ""
-"${DOCKER[@]}" exec --user "$PEER_UID:$PEER_GID" "$CONTAINER_NAME" \
-	mkdir -p /tmp/roosync-unlabeled /tmp/roosync-blank-label
-add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-unlabeled-offer "" /tmp/roosync-unlabeled "$APP_ID"
-add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-blank-label-offer "   " /tmp/roosync-blank-label "$APP_ID"
-start_unpaired_peer() {
-	local container=$1 port=$2
-	STARTED_PEER_API_KEY=""
-	STARTED_PEER_ID=""
-	"${DOCKER[@]}" run -d --name "$container" --user 0:0 \
-		-e PUID="$PEER_UID" \
-		-e PGID="$PEER_GID" \
-		-e STGUIADDRESS=0.0.0.0:8384 \
-		-p "127.0.0.1:$port:8384/tcp" \
-		"$PEER_IMAGE" >/dev/null
-	for _ in $(seq 1 150); do
-		STARTED_PEER_API_KEY="$("${DOCKER[@]}" exec "$container" cat /var/syncthing/config/config.xml 2>/dev/null | python3 -c 'import sys,xml.etree.ElementTree as ET; node=ET.fromstring(sys.stdin.read()).find("./gui/apikey"); print(node.text if node is not None and node.text else "")' 2>/dev/null || true)"
-		if [[ -n "$STARTED_PEER_API_KEY" ]]; then
-			STARTED_PEER_ID="$(api_request "http://127.0.0.1:$port" "$STARTED_PEER_API_KEY" GET /rest/system/status "" 2 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["myID"])' 2>/dev/null || true)"
-			[[ -n "$STARTED_PEER_ID" ]] && return 0
-		fi
-		sleep 2
-	done
-	fail "Docker Syncthing peer $container REST API did not start on 127.0.0.1:$port."
-}
+mkdir -p "$E2E_DIR/peer-unlabeled" "$E2E_DIR/peer-blank-label"
+add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-unlabeled-offer "" "$E2E_DIR/peer-unlabeled" "$APP_ID"
+add_folder_config "$PEER_REST" "$PEER_API_KEY" roosync-e2e-blank-label-offer "   " "$E2E_DIR/peer-blank-label" "$APP_ID"
 start_announcing_peer() {
-	local container=$1 port=$2 name=$3
-	start_unpaired_peer "$container" "$port"
+	local peer=$1 port=$2 name=$3
+	start_peer "$peer" "$port" 0
 	api_request "http://127.0.0.1:$port" "$STARTED_PEER_API_KEY" PATCH "/rest/config/devices/$STARTED_PEER_ID" \
 		"{\"name\":\"$name\"}" >/dev/null
-	api_request "http://127.0.0.1:$port" "$STARTED_PEER_API_KEY" PATCH /rest/config/options \
-		'{"globalAnnounceEnabled":false,"localAnnounceEnabled":false,"relaysEnabled":false}' >/dev/null
 }
-start_announcing_peer "$UNNAMED_PEER_CONTAINER_NAME" "$UNNAMED_PEER_REST_PORT" ""
+start_announcing_peer unnamed-peer "$UNNAMED_PEER_REST_PORT" ""
 UNNAMED_PEER_REST="http://127.0.0.1:$UNNAMED_PEER_REST_PORT"
 UNNAMED_PEER_API_KEY="$STARTED_PEER_API_KEY"
 UNNAMED_PEER_ID="$STARTED_PEER_ID"
-add_device "$UNNAMED_PEER_REST" "$UNNAMED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://host.docker.internal:$APP_SYNC_PORT"
-start_announcing_peer "$ANNOUNCED_PEER_CONTAINER_NAME" "$ANNOUNCED_PEER_REST_PORT" "Announced E2E Peer"
+add_device "$UNNAMED_PEER_REST" "$UNNAMED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://127.0.0.1:$APP_SYNC_PORT"
+start_announcing_peer announced-peer "$ANNOUNCED_PEER_REST_PORT" "Announced E2E Peer"
 ANNOUNCED_PEER_API_KEY="$STARTED_PEER_API_KEY"
 ANNOUNCED_PEER_ID="$STARTED_PEER_ID"
-start_announcing_peer "$SPACED_PEER_CONTAINER_NAME" "$SPACED_PEER_REST_PORT" "Spaced Name E2E Peer"
+start_announcing_peer spaced-peer "$SPACED_PEER_REST_PORT" "Spaced Name E2E Peer"
 SPACED_PEER_API_KEY="$STARTED_PEER_API_KEY"
 SPACED_PEER_ID="$STARTED_PEER_ID"
 DISPLAY_NAME_FIXTURES_READY=false
@@ -1297,11 +1184,11 @@ name_peers_pass() {
 	[[ "$app_status" == 200 ]] || return 0
 	members="$(python3 -c 'import json,sys; ids={d.get("deviceID") for d in json.load(sys.stdin).get("devices", [])}; print(" ".join(name for name, device in zip(("announced", "spaced", "unnamed"), sys.argv[1:]) if device in ids))' "$ANNOUNCED_PEER_ID" "$SPACED_PEER_ID" "$UNNAMED_PEER_ID" <<<"$app_body" 2>/dev/null)" || return 0
 	if [[ "$announced_paired" == false && " $members " == *" announced "* ]]; then
-		add_device "http://127.0.0.1:$ANNOUNCED_PEER_REST_PORT" "$ANNOUNCED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://host.docker.internal:$APP_SYNC_PORT"
+		add_device "http://127.0.0.1:$ANNOUNCED_PEER_REST_PORT" "$ANNOUNCED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://127.0.0.1:$APP_SYNC_PORT"
 		announced_paired=true
 	fi
 	if [[ "$spaced_paired" == false && " $members " == *" spaced "* ]]; then
-		add_device "http://127.0.0.1:$SPACED_PEER_REST_PORT" "$SPACED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://host.docker.internal:$APP_SYNC_PORT"
+		add_device "http://127.0.0.1:$SPACED_PEER_REST_PORT" "$SPACED_PEER_API_KEY" "$APP_ID" "RooSync Simulator" "tcp://127.0.0.1:$APP_SYNC_PORT"
 		spaced_paired=true
 	fi
 	if [[ "$unnamed_recorded" == true && "$unnamed_renamed" == false && " $members " == *" unnamed "* ]]; then
