@@ -340,6 +340,9 @@ diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.
 -		a.resetNotifyTimer(a.notifyDelay)
 +		a.rooStartWait(time.Now())
 +		a.resetNotifyTimer(a.rooTick())
+@@ -317 +319 @@
+-	a.notifyTimer.Reset(duration)
++	a.notifyTimer.Reset(a.rooUntilTick(duration))
 @@ -320,0 +323 @@
 +	a.rooStartTick(time.Now())
 @@ -335 +338 @@
@@ -366,3 +369,6 @@ diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.
 @@ -409 +413 @@
 -	if (!delayRem || ev.evType == fs.NonRemove) && 2*currTime.Sub(ev.lastModTime) > a.notifyDelay {
 +	if (!delayRem || ev.evType == fs.NonRemove) && a.rooSettled(path, ev, currTime) {
+@@ -417 +421 @@
+-	return currTime.Sub(ev.firstModTime) > a.notifyTimeout
++	return a.rooWait.full && currTime.Sub(ev.firstModTime) > a.notifyTimeout

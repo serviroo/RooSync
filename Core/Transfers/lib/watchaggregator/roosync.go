@@ -28,6 +28,10 @@ func (a *aggregator) rooStartWait(now time.Time) bool {
 	return true
 }
 
+func (a *aggregator) rooUntilTick(wait time.Duration) time.Duration {
+	return min(wait, max(time.Until(a.rooWait.fullTick), time.Millisecond))
+}
+
 func (a *aggregator) rooStartTick(now time.Time) {
 	if a.root.childCount() == 0 {
 		a.counts = eventCounter{}
@@ -48,5 +52,5 @@ func (a *aggregator) rooSettled(path string, ev *aggregatedEvent, now time.Time)
 		return true
 	}
 	last, scanned := a.rooWait.scanned[path]
-	return a.counts.removes == 0 && quiet > a.rooTick() && (!scanned || ev.firstModTime.Sub(last) >= a.notifyDelay)
+	return a.counts.removes == 0 && quiet > a.rooTick() && (!scanned || ev.firstModTime.Sub(last) >= 2*a.notifyDelay)
 }

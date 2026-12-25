@@ -72,3 +72,30 @@ func TestRooOnlyRepeatedChangesWait(t *testing.T) {
 		<-out
 	})
 }
+
+func TestRooRepeatedChangesKeepOldPace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		folder := defaultFolderCfg.Copy()
+		folder.FSWatcherDelayS = 10
+		in, out := make(chan fs.Event), make(chan []string)
+		Aggregate(ctx, in, out, folder, defaultCfg, events.NoopLogger)
+
+		scans := 0
+		change := time.NewTicker(10400 * time.Millisecond)
+		for hour := time.After(time.Hour); ; {
+			select {
+			case <-change.C:
+				in <- fs.Event{Name: "log", Type: fs.NonRemove}
+			case <-out:
+				scans++
+			case <-hour:
+				if scans > 215 {
+					t.Fatalf("scanned %d times an hour, the old schedule scans 207 times", scans)
+				}
+				return
+			}
+		}
+	})
+}
