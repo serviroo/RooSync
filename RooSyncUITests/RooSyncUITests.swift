@@ -1120,15 +1120,27 @@ final class RooSyncUITests: XCTestCase {
         guard revealRooSyncContents(in: files, host: app, item: "Share extension fixture", browseTimeout: 20) else { return }
         let fixture = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", "Share extension fixture")).firstMatch
         XCTAssertTrue(fixture.waitForExistence(timeout: 20))
-        fixture.press(forDuration: 1.2)
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let row = fixture.frame
+        screenPoint(CGPoint(x: row.midX, y: row.midY), in: springboard).press(forDuration: 1.2)
         let share = files.buttons["Share"]
-        XCTAssertTrue(share.waitForExistence(timeout: 10))
-        share.tap()
+        var previous = CGRect.null
+        guard waitUntil(timeout: 10, poll: 0.25, {
+            let frame = currentFrame(of: share)
+            defer { previous = frame }
+            return !frame.isEmpty && frame == previous && isTappable(share, in: files)
+        }) else {
+            return XCTFail("Files did not show Share in the file menu.")
+        }
+        tapCenter(of: share, through: springboard)
         let activities = files.collectionViews["activityCollectionView"]
+        guard activities.waitForExistence(timeout: 20) else {
+            return XCTFail("Files did not open the share sheet.")
+        }
         let rooSyncAction = activities.cells.matching(NSPredicate(
             format: "identifier == %@ AND label IN %@", "shareCell", ["RooSync", "Add to RooSync"]
         )).firstMatch
-        guard waitUntil(timeout: 20, poll: 0.25, { rooSyncAction.exists && rooSyncAction.isHittable }) else {
+        guard waitUntil(timeout: 20, poll: 0.25, { isTappable(rooSyncAction, in: files) }) else {
             return XCTFail("Files did not offer RooSync as a share destination.")
         }
         rooSyncAction.tap()
@@ -2070,19 +2082,6 @@ final class RooSyncUITests: XCTestCase {
         if alert.waitForExistence(timeout: 10) {
             alert.buttons["OK"].tap()
         }
-    }
-
-    @MainActor
-    private func openAddDeviceAndPaste(_ text: String, in app: XCUIApplication) {
-        tapAddMenu(in: app)
-        app.buttons["Add device"].tap()
-        let idField = app.descendants(matching: .any).matching(identifier: "device-id-entry").firstMatch
-        XCTAssertTrue(idField.waitForExistence(timeout: 15))
-        paste(text, into: idField, in: app)
-        let addButton = app.buttons["add-device-confirmation"]
-        XCTAssertTrue(addButton.waitForExistence(timeout: 10))
-        XCTAssertTrue(addButton.isEnabled)
-        addButton.tap()
     }
 
     @MainActor
