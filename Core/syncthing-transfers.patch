@@ -331,3 +331,21 @@ diff --git a/lib/model/folder_sendrecv_test.go b/lib/model/folder_sendrecv_test.
 @@ -1001 +1001 @@
 -			f.pullBlock(t.Context(), state, out)
 +			f.pullBlock(t.Context(), state, out, newRooAdaptivePressure())
+diff --git a/lib/watchaggregator/aggregator.go b/lib/watchaggregator/aggregator.go
+--- a/lib/watchaggregator/aggregator.go
++++ b/lib/watchaggregator/aggregator.go
+@@ -101 +101,2 @@
+-	notifyDelay time.Duration
++	notifyDelay    time.Duration
++	rooQuietPeriod time.Duration
+@@ -308 +309,2 @@
+-		a.resetNotifyTimer(a.notifyDelay)
++		a.rooQuietPeriod = min(a.notifyDelay, time.Second)
++		a.resetNotifyTimer(a.rooQuietPeriod)
+@@ -320,0 +323 @@
++	defer func() { a.rooQuietPeriod = a.notifyDelay }()
+@@ -409 +412 @@
+-	if (!delayRem || ev.evType == fs.NonRemove) && 2*currTime.Sub(ev.lastModTime) > a.notifyDelay {
++	if (!delayRem || ev.evType == fs.NonRemove) && 2*currTime.Sub(ev.lastModTime) > a.rooQuietPeriod {
+@@ -439,0 +443 @@
++	a.rooQuietPeriod = a.notifyDelay
