@@ -99,32 +99,11 @@ func (s *folderDB) rooCompletionSnapshot(device protocol.DeviceID) (db.Counts, i
 			return db.Counts{}, 0, db.Counts{}, 0, wrap(err)
 		}
 	} else if !deviceFound {
-		q := s.expandTemplateVars(`
-			SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
-			WHERE s.local_flags & {{.FlagLocalGlobal}} != 0 AND s.deleted = 0 AND s.local_flags & {{.LocalInvalidFlags}} = 0
-		`)
-		if err := conn.SelectContext(ctx, &needRows, q); err != nil {
+		if err := conn.SelectContext(ctx, &needRows, s.expandTemplateVars(rooNeedUnknownDevice)); err != nil {
 			return db.Counts{}, 0, db.Counts{}, 0, wrap(err)
 		}
 	} else {
-		q := s.expandTemplateVars(`
-			SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
-			WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted = 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND NOT EXISTS (
-				SELECT 1 FROM files f
-				WHERE f.device_idx = ? AND f.name_idx = g.name_idx AND f.version_idx = g.version_idx
-			)
-			GROUP BY g.type, g.local_flags, g.deleted
-
-			UNION ALL
-
-			SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
-			WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted != 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND EXISTS (
-				SELECT 1 FROM files f
-				WHERE f.device_idx = ? AND f.name_idx = g.name_idx AND f.deleted = 0 AND f.local_flags & {{.LocalInvalidFlags}} = 0
-			)
-			GROUP BY g.type, g.local_flags, g.deleted
-		`)
-		if err := conn.SelectContext(ctx, &needRows, q, deviceIdx, deviceIdx); err != nil {
+		if err := conn.SelectContext(ctx, &needRows, s.expandTemplateVars(rooNeedKnownDevice), deviceIdx, deviceIdx); err != nil {
 			return db.Counts{}, 0, db.Counts{}, 0, wrap(err)
 		}
 	}
@@ -157,6 +136,30 @@ func (s *folderDB) rooCompletionSnapshot(device protocol.DeviceID) (db.Counts, i
 	return summarizeCounts(needRows), seq, summarizeCounts(globRows), cacheGen, nil
 }
 
+const (
+	rooNeedUnknownDevice = `
+	SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
+	WHERE s.local_flags & {{.FlagLocalGlobal}} != 0 AND s.deleted = 0 AND s.local_flags & {{.LocalInvalidFlags}} = 0
+	`
+	rooNeedKnownDevice = `
+	SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
+	WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted = 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND NOT EXISTS (
+		SELECT 1 FROM files f
+		WHERE f.device_idx = ? AND f.name_idx = g.name_idx AND f.version_idx = g.version_idx
+	)
+	GROUP BY g.type, g.local_flags, g.deleted
+
+	UNION ALL
+
+	SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
+	WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted != 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND EXISTS (
+		SELECT 1 FROM files f
+		WHERE f.device_idx = ? AND f.name_idx = g.name_idx AND f.deleted = 0 AND f.local_flags & {{.LocalInvalidFlags}} = 0
+	)
+	GROUP BY g.type, g.local_flags, g.deleted
+	`
+)
+
 func (s *folderDB) lookupDeviceIdx(device protocol.DeviceID) (int64, bool, error) {
 	if device == protocol.LocalDeviceID {
 		return s.localDeviceIdx, true, nil
@@ -179,31 +182,12 @@ func (s *folderDB) rooNeedSizeRemote(device protocol.DeviceID) (db.Counts, error
 	}
 	var res []countsRow
 	if !found {
-		if err := s.stmt(`
-			SELECT s.type, s.count, s.size, s.local_flags, s.deleted FROM counts s
-			WHERE s.local_flags & {{.FlagLocalGlobal}} != 0 AND s.deleted = 0 AND s.local_flags & {{.LocalInvalidFlags}} = 0
-		`).Select(&res); err != nil {
+		if err := s.stmt(rooNeedUnknownDevice).Select(&res); err != nil {
 			return db.Counts{}, wrap(err)
 		}
 		return summarizeCounts(res), nil
 	}
-	if err := s.stmt(`
-		SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted = 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND NOT EXISTS (
-			SELECT 1 FROM files f
-			WHERE f.device_idx = ? AND f.name_idx = g.name_idx AND f.version_idx = g.version_idx
-		)
-		GROUP BY g.type, g.local_flags, g.deleted
-
-		UNION ALL
-
-		SELECT g.type, count(*) as count, sum(g.size) as size, g.local_flags, g.deleted FROM files g
-		WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted != 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0 AND EXISTS (
-			SELECT 1 FROM files f
-			WHERE f.device_idx = ? AND f.name_idx = g.name_idx AND f.deleted = 0 AND f.local_flags & {{.LocalInvalidFlags}} = 0
-		)
-		GROUP BY g.type, g.local_flags, g.deleted
-	`).Select(&res, deviceIdx, deviceIdx); err != nil {
+	if err := s.stmt(rooNeedKnownDevice).Select(&res, deviceIdx, deviceIdx); err != nil {
 		return db.Counts{}, wrap(err)
 	}
 	return summarizeCounts(res), nil
@@ -265,10 +249,7 @@ func (s *folderDB) rooAllNeededGlobalFileMetas(device protocol.DeviceID, order c
 			INNER JOIN file_names n ON g.name_idx = n.idx
 			WHERE g.local_flags & {{.FlagLocalNeeded}} != 0 AND g.local_flags & {{.FlagLocalIgnored}} = 0
 		`+selectOpts).Queryx(limit, offset))
-		return itererr.Map(it, errFn, func(m db.FileMetadata) (db.FileMetadata, error) {
-			m.Name = osutil.NativeFilename(m.Name)
-			return m, nil
-		})
+		return itererr.Map(it, errFn, rooNativeName)
 	}
 
 	deviceIdx, found, err := s.lookupDeviceIdx(device)
@@ -282,10 +263,7 @@ func (s *folderDB) rooAllNeededGlobalFileMetas(device protocol.DeviceID, order c
 			INNER JOIN file_names n ON g.name_idx = n.idx
 			WHERE g.local_flags & {{.FlagLocalGlobal}} != 0 AND g.deleted = 0 AND g.local_flags & {{.LocalInvalidFlags}} = 0
 		`+selectOpts).Queryx(limit, offset))
-		return itererr.Map(it, errFn, func(m db.FileMetadata) (db.FileMetadata, error) {
-			m.Name = osutil.NativeFilename(m.Name)
-			return m, nil
-		})
+		return itererr.Map(it, errFn, rooNativeName)
 	}
 
 	unionOpts := rooPullOrderClause(order, false) + " LIMIT ? OFFSET ?"
@@ -308,10 +286,12 @@ func (s *folderDB) rooAllNeededGlobalFileMetas(device protocol.DeviceID, order c
 			WHERE f.device_idx = ? AND f.name_idx = g.name_idx AND f.deleted = 0 AND f.local_flags & {{.LocalInvalidFlags}} = 0
 		)
 	`+unionOpts).Queryx(deviceIdx, deviceIdx, limit, offset))
-	return itererr.Map(it, errFn, func(m db.FileMetadata) (db.FileMetadata, error) {
-		m.Name = osutil.NativeFilename(m.Name)
-		return m, nil
-	})
+	return itererr.Map(it, errFn, rooNativeName)
+}
+
+func rooNativeName(m db.FileMetadata) (db.FileMetadata, error) {
+	m.Name = osutil.NativeFilename(m.Name)
+	return m, nil
 }
 
 func rooPullOrderClause(order config.PullOrder, qualified bool) string {
