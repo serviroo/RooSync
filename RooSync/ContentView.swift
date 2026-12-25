@@ -58,11 +58,8 @@ enum HumanStatus {
             if type.contains("tcp") || type.contains("quic") { return "Connected · Direct" }
             return "Connected"
         }
-        if let seen = lastSeen[key] ?? lastSeen[deviceID] {
+        if let seen = lastSeen[key] {
             return "Last seen \(relativeFormatter.localizedString(for: seen, relativeTo: now))"
-        }
-        if let entry = lastSeen.first(where: { $0.key.uppercased() == key }) {
-            return "Last seen \(relativeFormatter.localizedString(for: entry.value, relativeTo: now))"
         }
         return "Never connected"
     }

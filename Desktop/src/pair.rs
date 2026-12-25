@@ -28,11 +28,7 @@ fn bound_port(lan_addresses: &[String], _host: &IpAddr) -> u16 {
     let mut port: u16 = 0;
     for entry in lan_addresses {
         let rest = entry.splitn(2, "://").nth(1).unwrap_or(entry);
-        let port_text = if rest.starts_with('[') {
-            rest.rsplit_once(':').map(|(_, p)| p).unwrap_or("")
-        } else {
-            rest.rsplit_once(':').map(|(_, p)| p).unwrap_or("")
-        };
+        let port_text = rest.rsplit_once(':').map(|(_, p)| p).unwrap_or("");
         let parsed: u32 = match port_text.parse() {
             Ok(p) => p,
             Err(_) => continue,
@@ -93,9 +89,6 @@ pub fn bound_endpoint(hosts: &[IpAddr], services: &HashMap<String, ListenerStatu
                 if addr.is_unspecified() && addr.is_ipv4() == host.is_ipv4() {
                     wildcard = true;
                 }
-                if addr.is_unspecified() && addr.is_ipv6() && host.is_ipv6() {
-                    wildcard = true;
-                }
             } else {
                 continue;
             }
@@ -127,7 +120,7 @@ pub fn generate_invite() -> Result<crate::invite::Invite, String> {
     let (addr, port) = bound_endpoint(&tail_addrs, &status.connection_service_status)?;
     Ok(crate::invite::Invite {
         id,
-        endpoint_v4: Some(addr),
+        endpoint_ip: addr,
         endpoint_port: port,
     })
 }
@@ -343,10 +336,7 @@ fn probe_bep_endpoint(endpoint: std::net::SocketAddr) -> Result<crate::invite::I
         return Err(format!("{} is not a tailnet address; refusing to identify arbitrary hosts", endpoint.ip()));
     }
     let stream = std::net::TcpStream::connect_timeout(
-        &match endpoint {
-            std::net::SocketAddr::V4(a) => std::net::SocketAddr::V4(a),
-            std::net::SocketAddr::V6(a) => std::net::SocketAddr::V6(a),
-        },
+        &endpoint,
         std::time::Duration::from_secs(5),
     ).map_err(|e| format!("no Syncthing listener answered at {}: {}", endpoint, e))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(8)));
@@ -381,7 +371,7 @@ fn probe_bep_endpoint(endpoint: std::net::SocketAddr) -> Result<crate::invite::I
     let id = crate::invite::device_id_from_sha256(&sum);
     Ok(crate::invite::Invite {
         id,
-        endpoint_v4: Some(endpoint.ip()),
+        endpoint_ip: endpoint.ip(),
         endpoint_port: endpoint.port(),
     })
 }
