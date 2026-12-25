@@ -74,28 +74,43 @@ func TestRooOnlyRepeatedChangesWait(t *testing.T) {
 }
 
 func TestRooRepeatedChangesKeepOldPace(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		folder := defaultFolderCfg.Copy()
-		folder.FSWatcherDelayS = 10
-		in, out := make(chan fs.Event), make(chan []string)
-		Aggregate(ctx, in, out, folder, defaultCfg, events.NoopLogger)
+	for _, pace := range []struct {
+		every, burst, pause time.Duration
+		scans               int
+	}{
+		{10400 * time.Millisecond, 0, 0, 207},
+		{3 * time.Second, 70 * time.Second, 11 * time.Second, 45},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			folder := defaultFolderCfg.Copy()
+			folder.FSWatcherDelayS = 10
+			in, out := make(chan fs.Event), make(chan []string)
+			Aggregate(ctx, in, out, folder, defaultCfg, events.NoopLogger)
 
-		scans := 0
-		change := time.NewTicker(10400 * time.Millisecond)
-		for hour := time.After(time.Hour); ; {
-			select {
-			case <-change.C:
-				in <- fs.Event{Name: "log", Type: fs.NonRemove}
-			case <-out:
-				scans++
-			case <-hour:
-				if scans > 215 {
-					t.Fatalf("scanned %d times an hour, the old schedule scans 207 times", scans)
+			scans := 0
+			burst := time.Now()
+			change := time.NewTimer(pace.every)
+			for hour := time.After(time.Hour); ; {
+				select {
+				case <-change.C:
+					in <- fs.Event{Name: "log", Type: fs.NonRemove}
+					if next := pace.every; pace.burst == 0 || time.Since(burst)+next <= pace.burst {
+						change.Reset(next)
+					} else {
+						change.Reset(pace.pause)
+						burst = time.Now().Add(pace.pause)
+					}
+				case <-out:
+					scans++
+				case <-hour:
+					if scans > pace.scans*105/100 {
+						t.Fatalf("scanned %d times an hour, the old schedule scans %d times", scans, pace.scans)
+					}
+					return
 				}
-				return
 			}
-		}
-	})
+		})
+	}
 }

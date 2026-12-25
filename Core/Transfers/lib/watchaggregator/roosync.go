@@ -42,7 +42,7 @@ func (a *aggregator) rooStartTick(now time.Time) {
 		a.rooWait.scanned = make(map[string]time.Time)
 	}
 	maps.DeleteFunc(a.rooWait.scanned, func(_ string, last time.Time) bool {
-		return now.Sub(last) > a.notifyDelay+a.notifyTimeout
+		return now.Sub(last) > 4*a.notifyDelay+a.notifyTimeout
 	})
 }
 
