@@ -74,7 +74,11 @@ jobs:
       - name: Install pinned Go license scanner
         run: go install github.com/google/go-licenses@v1.6.0
 
+      - uses: ./.github/actions/engine
+
       - name: Run simulator-to-Syncthing sync E2E
+        env:
+          ROOSYNC_ENGINE_READY: "1"
         run: ./Scripts/e2e.sh
 
       - name: Collect Syncthing dependency notices
@@ -131,8 +135,11 @@ jobs:
       - name: Require the iPhone Duo simulator on iOS 27.1
         run: bash Scripts/prepare-duo-simulator.sh
 
+      - uses: ./.github/actions/engine
+
       - name: Run focused Duo layout and navigation E2E
         env:
+          ROOSYNC_ENGINE_READY: "1"
           ROOSYNC_DUO_LAYOUT_TESTS: "1"
         run: ./Scripts/e2e.sh
 
