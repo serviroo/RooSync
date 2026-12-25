@@ -354,3 +354,24 @@ index 1457a2f..6bfafaf 100644
  			if err := m.restartFolder(fromCfg, toCfg); err != nil {
  				m.fatal(err)
  				return true
+diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
+index 54daea8..1b762d2 100644
+--- a/lib/model/folder_sendrecv.go
++++ b/lib/model/folder_sendrecv.go
+@@ -113,6 +113,7 @@ const (
+ 
+ const (
+ 	defaultCopiers          = 2
++	minFinishers            = 16
+ 	defaultPullerPause      = 60 * time.Second
+ 	defaultPullerPendingKiB = 2 * protocol.MaxBlockSize / 1024
+ 
+@@ -280,7 +281,7 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
+ 	})
+ 
+ 	// finisherRoutine finishes when finisherChan is closed
+-	for range f.Copiers {
++	for range max(f.Copiers, minFinishers) {
+ 		doneWg.Go(func() {
+ 			f.finisherRoutine(ctx, finisherChan, dbUpdateChan, scanChan)
+ 		})
