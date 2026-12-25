@@ -16,7 +16,7 @@ func TestRooDeadPeerOptions(t *testing.T) {
 		id, val int
 	}
 	want := map[string][]option{
-		"linux":  {{"TCP_KEEPIDLE", 4, 15}, {"TCP_KEEPINTVL", 5, 5}, {"TCP_KEEPCNT", 6, 3}, {"TCP_USER_TIMEOUT", 18, 30000}},
+		"linux":  {{"TCP_KEEPIDLE", 4, 15}, {"TCP_KEEPINTVL", 5, 5}, {"TCP_KEEPCNT", 6, 3}},
 		"darwin": {{"TCP_KEEPALIVE", 0x10, 15}, {"TCP_KEEPINTVL", 0x101, 5}, {"TCP_KEEPCNT", 0x102, 3}, {"TCP_RXT_CONNDROPTIME", 0x80, 30}},
 	}[runtime.GOOS]
 

@@ -16,12 +16,9 @@ func rooDropDeadPeer(conn *net.TCPConn) {
 	}
 	raw, err := conn.SyscallConn()
 	if err == nil {
-		controlErr := raw.Control(func(fd uintptr) { err = rooSetSendTimeout(fd) })
-		if controlErr != nil {
-			err = controlErr
-		}
+		err = rooLimitUnansweredData(conn, raw)
 	}
 	if err != nil {
-		slog.Debug("Failed to set send timeout", slogutil.Error(err))
+		slog.Debug("Failed to limit unanswered data", slogutil.Error(err))
 	}
 }
