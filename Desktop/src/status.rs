@@ -440,6 +440,11 @@ pub fn conflict_preview(path: &str) -> Option<String> {
     if data.contains(&0) {
         return None;
     }
+    if let Err(e) = std::str::from_utf8(&data) {
+        if e.error_len().is_none() {
+            data.truncate(e.valid_up_to());
+        }
+    }
     let text = String::from_utf8(data).ok()?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -522,35 +527,8 @@ pub fn folder_detail(
     String::new()
 }
 
-pub fn parse_rfc3339_seconds(raw: &str) -> Result<i64, ()> {
-    let trimmed = raw.trim_end_matches('Z');
-    let (date, time) = trimmed.split_once('T').ok_or(())?;
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let month: i64 = date_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let day: i64 = date_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let time_main = time.split(['+', '-']).next().unwrap_or(time);
-    let time_main = time_main.split('.').next().unwrap_or(time_main);
-    let mut time_parts = time_main.split(':');
-    let hour: i64 = time_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let minute: i64 = time_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let second: i64 = time_parts.next().ok_or(())?.parse().map_err(|_| ())?;
-    let mut days: i64 = 0;
-    let mut y = 1970;
-    while y < year {
-        days += if leap(y) { 366 } else { 365 };
-        y += 1;
-    }
-    let month_days = [31, 28 + leap(year) as i64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 0..(month - 1) {
-        days += month_days[m as usize];
-    }
-    days += day - 1;
-    Ok(days * 86400 + hour * 3600 + minute * 60 + second)
-}
-
-fn leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+pub fn parse_rfc3339_seconds(raw: &str) -> Result<i64, chrono::ParseError> {
+    chrono::DateTime::parse_from_rfc3339(raw).map(|time| time.timestamp())
 }
 
 pub fn now_seconds() -> i64 {
@@ -562,8 +540,23 @@ pub fn now_seconds() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_detail, FolderStatus};
+    use super::{conflict_preview, folder_detail, parse_rfc3339_seconds, FolderStatus};
     use std::collections::HashMap;
+
+    #[test]
+    fn last_seen_uses_the_time_zone_offset() {
+        assert_eq!(parse_rfc3339_seconds("2026-12-25T05:30:00.123456789+05:30").unwrap(), 1_798_156_800);
+        assert_eq!(parse_rfc3339_seconds("2026-12-25T00:00:00Z").unwrap(), 1_798_156_800);
+    }
+
+    #[test]
+    fn preview_keeps_text_cut_inside_a_character() {
+        let path = std::env::temp_dir().join(format!("roosync-preview-{}", std::process::id()));
+        std::fs::write(&path, format!("a{}", "é".repeat(10_000))).unwrap();
+        let preview = conflict_preview(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(preview.unwrap().starts_with("aé"));
+    }
 
     #[test]
     fn summary_distinguishes_scanning_and_cleaning_from_syncing() {
