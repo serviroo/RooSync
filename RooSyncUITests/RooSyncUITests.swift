@@ -1119,7 +1119,9 @@ final class RooSyncUITests: XCTestCase {
         guard revealRooSyncContents(in: files, host: app, item: "Share extension fixture", browseTimeout: 20) else { return }
         let fixture = files.cells.matching(NSPredicate(format: "label BEGINSWITH %@", "Share extension fixture")).firstMatch
         XCTAssertTrue(fixture.waitForExistence(timeout: 20))
-        fixture.press(forDuration: 1.2)
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let row = fixture.frame
+        screenPoint(CGPoint(x: row.midX, y: row.midY), in: springboard).press(forDuration: 1.2)
         let share = files.buttons["Share"]
         XCTAssertTrue(share.waitForExistence(timeout: 10))
         share.tap()
@@ -1166,7 +1168,7 @@ final class RooSyncUITests: XCTestCase {
         openE2EFolder(in: app)
         XCTAssertTrue(app.tabBars.buttons["Activity"].waitForExistence(timeout: 15))
         app.tabBars.buttons["Activity"].tap()
-        XCTAssertTrue(app.staticTexts["Added Share extension fixture.txt"].waitForExistence(timeout: 30))
+        XCTAssertTrue(scrollToReveal(app.staticTexts["Added Share extension fixture.txt"], in: app))
     }
 
     @MainActor
@@ -2063,19 +2065,6 @@ final class RooSyncUITests: XCTestCase {
         if alert.waitForExistence(timeout: 10) {
             alert.buttons["OK"].tap()
         }
-    }
-
-    @MainActor
-    private func openAddDeviceAndPaste(_ text: String, in app: XCUIApplication) {
-        tapAddMenu(in: app)
-        app.buttons["Add device"].tap()
-        let idField = app.descendants(matching: .any).matching(identifier: "device-id-entry").firstMatch
-        XCTAssertTrue(idField.waitForExistence(timeout: 15))
-        paste(text, into: idField, in: app)
-        let addButton = app.buttons["add-device-confirmation"]
-        XCTAssertTrue(addButton.waitForExistence(timeout: 10))
-        XCTAssertTrue(addButton.isEnabled)
-        addButton.tap()
     }
 
     @MainActor
