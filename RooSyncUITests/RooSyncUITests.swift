@@ -746,6 +746,7 @@ final class RooSyncUITests: XCTestCase {
             XCTAssertTrue(scrollToReveal(keepCopy, in: app, timeout: 30))
             let identifier = keepCopy.identifier
             XCTAssertFalse(identifier.isEmpty)
+            XCTAssertTrue(waitUntil(timeout: 20) { keepCopy.isEnabled })
             keepCopy.tap()
             XCTAssertTrue(waitUntil(timeout: 15) { !app.buttons[identifier].exists })
         }
@@ -782,6 +783,7 @@ final class RooSyncUITests: XCTestCase {
             XCTFail("The keep-original action for the isolated conflict fixture was not hittable.")
             return
         }
+        XCTAssertTrue(waitUntil(timeout: 20) { delete.isEnabled })
         delete.tap()
         XCTAssertTrue(conflict.waitForNonExistence(timeout: 15))
     }
