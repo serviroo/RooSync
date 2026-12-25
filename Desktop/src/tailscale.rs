@@ -124,11 +124,6 @@ pub fn own_tailscale_addrs(status: &TailscaleStatus) -> Result<Vec<std::net::IpA
     Ok(out)
 }
 
-pub fn own_tailscale_addr(status: &TailscaleStatus) -> Result<std::net::IpAddr, String> {
-    let addrs = own_tailscale_addrs(status)?;
-    Ok(addrs[0])
-}
-
 pub fn tailscale_download_url() -> &'static str {
     #[cfg(target_os = "macos")]
     return "https://tailscale.com/download/mac";
@@ -136,13 +131,6 @@ pub fn tailscale_download_url() -> &'static str {
     return "https://tailscale.com/download/windows";
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     "https://tailscale.com/download/linux"
-}
-
-pub fn tailscale_ready() -> bool {
-    match tailscale_state() {
-        Ok(status) => status.backend_state == "Running",
-        Err(_) => false,
-    }
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {

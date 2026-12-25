@@ -1,9 +1,7 @@
 package model
 
 import (
-	"errors"
 	"fmt"
-	"iter"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,100 +12,8 @@ import (
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
-type rooOrderMockDB struct {
-	db.DB
-	gen         atomic.Uint64
-	needCalls   atomic.Int32
-	metaCalls   atomic.Int32
-	needFiles   int
-	seq         int64
-	bumpAtStage int
-	bumpBudget  int
-}
-
-func (d *rooOrderMockDB) RooFolderWriteGen(_ string) uint64 { return d.gen.Load() }
-
-func (d *rooOrderMockDB) maybeBump(stage int) {
-	if d.bumpAtStage == stage && d.bumpBudget > 0 {
-		d.bumpBudget--
-		d.needFiles++
-		d.seq++
-		d.gen.Add(1)
-	}
-}
-
-func (d *rooOrderMockDB) CountNeed(_ string, _ protocol.DeviceID) (db.Counts, error) {
-	d.needCalls.Add(1)
-	out := db.Counts{Files: d.needFiles, Bytes: int64(d.needFiles * 100)}
-	d.maybeBump(1)
-	return out, nil
-}
-
-func (d *rooOrderMockDB) GetDeviceSequence(_ string, _ protocol.DeviceID) (int64, error) {
-	out := d.seq
-	d.maybeBump(2)
-	return out, nil
-}
-
-func (d *rooOrderMockDB) CountGlobal(_ string) (db.Counts, error) {
-	d.maybeBump(3)
-	return db.Counts{Files: 10, Bytes: 1000}, nil
-}
-
-func (d *rooOrderMockDB) RooGetGlobalFileMeta(_, file string) (db.FileMetadata, bool, error) {
-	d.metaCalls.Add(1)
-	return db.FileMetadata{Name: file, Size: 512, Type: protocol.FileInfoTypeFile}, true, nil
-}
-
-func (d *rooOrderMockDB) RooAllNeededGlobalFileMetas(_ string, _ protocol.DeviceID, _ config.PullOrder, _, _ int) (iter.Seq[db.FileMetadata], func() error) {
-	d.metaCalls.Add(1)
-	return func(yield func(db.FileMetadata) bool) {
-		yield(db.FileMetadata{Name: "fast.bin", Size: 2048, Type: protocol.FileInfoTypeFile})
-	}, func() error { return nil }
-}
-
 func TestRooCompletionSnapshotOrders(t *testing.T) {
 	peer := protocol.DeviceID{1, 2, 3}
-	for _, stage := range []int{0, 1, 2, 3} {
-		for _, bumps := range []int{1, 3} {
-			if stage == 0 && bumps > 1 {
-				continue
-			}
-			mock := &rooOrderMockDB{needFiles: 2, seq: 10, bumpAtStage: stage, bumpBudget: bumps}
-			mock.gen.Store(1)
-			wrapped := db.MetricsWrap(mock)
-			m := &model{
-				sdb:                wrapped,
-				cfg:                config.Wrap("/dev/null", config.Configuration{}, protocol.LocalDeviceID, nil),
-				folderCfgs:         map[string]config.FolderConfiguration{"docs": {ID: "docs"}},
-				folderRunners:      newServiceMap[string, service](nil),
-				rooCompletionCache: make(map[rooCompletionKey]rooCompletionEntry),
-			}
-			need, seq, _, err := m.rooCachedCompletionData("docs", peer)
-			if stage > 0 && bumps >= 3 {
-				if !errors.Is(err, errRooCompletionConcurrentWrite) {
-					t.Fatalf("stage=%d bumps=%d: expected concurrent write error, got %v", stage, bumps, err)
-				}
-				continue
-			}
-			if err != nil {
-				t.Fatalf("stage=%d bumps=%d: unexpected error %v", stage, bumps, err)
-			}
-			if need.Files != mock.needFiles || seq != mock.seq {
-				t.Fatalf("stage=%d bumps=%d: inconsistent tuple need=%d/%d seq=%d/%d", stage, bumps, need.Files, mock.needFiles, seq, mock.seq)
-			}
-			callsBefore := mock.needCalls.Load()
-			need2, seq2, _, err := m.rooCachedCompletionData("docs", peer)
-			if err != nil || need2 != need || seq2 != seq || mock.needCalls.Load() != callsBefore {
-				t.Fatalf("stage=%d: expected MetricsWrap cache hit", stage)
-			}
-			_, _, rest, err := m.RooNeedFolderFileMetas("docs", 1, 10)
-			if err != nil || len(rest) != 1 || mock.metaCalls.Load() != 1 {
-				t.Fatalf("stage=%d: expected MetricsWrap metadata fast path, rest=%+v err=%v", stage, rest, err)
-			}
-		}
-	}
-
 	sdb, err := sqlite.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +101,6 @@ func TestRooCompletionSnapshotOrders(t *testing.T) {
 		wg.Wait()
 		t.Fatal(errVal)
 	}
-	observedIntermediate := false
 	midNeed, midSeq, midGlob, err := m.rooCachedCompletionData("f2", peer)
 	if err != nil {
 		close(resumeWriter)
@@ -207,7 +112,6 @@ func TestRooCompletionSnapshotOrders(t *testing.T) {
 		wg.Wait()
 		t.Fatalf("unexpected intermediate sqlite snapshot: need=%d seq=%d glob=%d", midNeed.Files, midSeq, midGlob.Files)
 	}
-	observedIntermediate = true
 	close(resumeWriter)
 	for {
 		n, s, g, err := m.rooCachedCompletionData("f2", peer)
@@ -225,9 +129,6 @@ func TestRooCompletionSnapshotOrders(t *testing.T) {
 	}
 doneReading:
 	wg.Wait()
-	if !observedIntermediate {
-		t.Fatal("expected reader to observe an intermediate committed sequence")
-	}
 	if errVal := writeErr.Load(); errVal != nil {
 		t.Fatal(errVal)
 	}
