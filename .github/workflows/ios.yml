@@ -10,11 +10,58 @@ permissions:
   contents: read
 
 jobs:
+  proven:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - name: Find a run that already passed on this tree
+        id: find
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: |
+          repo=$GITHUB_REPOSITORY
+          [[ $TREE =~ ^[0-9a-f]{40}$ ]]
+          since=$(gh api "repos/$repo/commits/$BEFORE" --jq .commit.committer.date)
+          gh api --paginate "repos/$repo/actions/workflows/ios.yml/runs?event=pull_request&status=success&exclude_pull_requests=true&per_page=100&created=>=$since" |
+            jq -r --arg repo "$repo" '.workflow_runs[] | select(.head_repository.full_name == $repo) | .id' > "$RUNNER_TEMP/candidates"
+          while read -r id; do
+            jobs=$(gh api "repos/$repo/actions/runs/$id/jobs?filter=all&per_page=100")
+            for name in simulator-e2e duo-layout-smoke; do
+              passed=$(jq -r --arg name "$name" '.jobs[] | select(.name == $name and .conclusion == "success") | .id' <<< "$jobs")
+              tested=$(for job in $passed; do
+                gh api "repos/$repo/check-runs/$job/annotations?per_page=100" --jq '.[] | select(.title == "tested-tree") | .message' || exit
+              done | sort -u)
+              [[ $tested == "$TREE" ]] || continue 2
+            done
+            url="$GITHUB_SERVER_URL/$repo/actions/runs/$id"
+            echo "::notice title=iOS jobs skipped::Both Mac jobs already passed on these exact files. Results and the IPA (kept 14 days): $url"
+            echo "Both Mac jobs already passed on these exact files in [run $id]($url), which keeps the IPA for 14 days. To build again, run this workflow by hand." >> "$GITHUB_STEP_SUMMARY"
+            echo "run=$id" >> "$GITHUB_OUTPUT"
+            exit 0
+          done < "$RUNNER_TEMP/candidates"
+          echo "::notice::No passing run tested these exact files, so the Mac jobs run in full"
+
   simulator-e2e:
+    needs: proven
+    if: ${{ !cancelled() && needs.proven.outputs.run == '' }}
     runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - name: Record the tested files
+        run: echo "::notice title=tested-tree::$(git rev-parse 'HEAD^{tree}')"
 
       - uses: actions/setup-go@v6
         with:
@@ -61,12 +108,17 @@ jobs:
           retention-days: 14
 
   duo-layout-smoke:
+    needs: proven
+    if: ${{ !cancelled() && needs.proven.outputs.run == '' }}
     runs-on: xcode-27
     timeout-minutes: 120
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
+
+      - name: Record the tested files
+        run: echo "::notice title=tested-tree::$(git rev-parse 'HEAD^{tree}')"
 
       - uses: actions/setup-go@v6
         with:

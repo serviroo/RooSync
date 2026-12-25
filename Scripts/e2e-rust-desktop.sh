@@ -1726,7 +1726,6 @@ if ! want_lane 'pairing and folder sharing'; then
 fi
 start_ui_stack
 WINDOW_TZ="Asia/Kathmandu" ROOSYNC_POWER_ROOT="$POWER_FIXTURE" launch_window
-DRV wait_window 2>/dev/null || true
 DRV click "Settings" || fail "could not open settings for the speed lane"
 DRV wait_text "Upload speed" 12 || { DRV dump; fail "settings tab never opened"; }
 DRV click_prefix "Change upload speed" || fail "could not open the upload speed modal"
@@ -1770,7 +1769,6 @@ assert options["natEnabled"] is False, "nat still on"
 print("LAN-only globals off")
 LANEOF
 BETA_NETS="$(curl -sS --max-time 5 -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" "http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/devices/$BETA_ID" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["allowedNetworks"]))')"
-[ "$BETA_NETS" = '["!fd7a:115c:a1e0::/48", "fd7a:115c:a1e0::/128"]' ] && fail "impossible fixture state"
 python3 - "$BETA_NETS" <<'LANNETEOF' || fail "beta tailnet networks were not cut under LAN-only: $BETA_NETS"
 import json, sys
 nets = json.loads(sys.argv[1])

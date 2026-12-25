@@ -368,7 +368,7 @@ struct PendingDeviceReview: View {
                     return
                 }
                 guard !raw.isEmpty else {
-                    resolveError = error?.localizedDescription ?? "The device could not be verified at that address."
+                    resolveError = "The device could not be verified at that address."
                     return
                 }
                 do {

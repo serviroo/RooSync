@@ -11,7 +11,6 @@ DERIVED_DATA="$E2E_DIR/DerivedData"
 PEER_HOME="$E2E_DIR/peer-home"
 PEER_VAULT="$E2E_DIR/peer-vault"
 SIMULATOR_UDID=""
-SIMULATOR_CREATED=0
 PEER_PID=""
 PEER2_PID=""
 RESULTS=()
@@ -40,10 +39,8 @@ cleanup() {
 	fi
 	if [[ -n "$SIMULATOR_UDID" ]]; then
 		xcrun simctl terminate "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
-		if [[ "$SIMULATOR_CREATED" == 1 ]]; then
-			xcrun simctl shutdown "$SIMULATOR_UDID" >/dev/null 2>&1 || true
-			xcrun simctl delete "$SIMULATOR_UDID" >/dev/null 2>&1 || true
-		fi
+		xcrun simctl shutdown "$SIMULATOR_UDID" >/dev/null 2>&1 || true
+		xcrun simctl delete "$SIMULATOR_UDID" >/dev/null 2>&1 || true
 	fi
 	printf 'pairing e2e results: %s\n' "${RESULTS[*]:-none}" >&2
 	exit "$status"
@@ -77,7 +74,6 @@ xcodegen generate --spec "$ROOT/project.yml" --project "$ROOT" >/dev/null 2>&1 |
 DEVICE_TYPE="$(xcrun simctl list -j devicetypes | python3 -c 'import json,sys; data=json.load(sys.stdin)["devicetypes"]; items=[x for x in data if x["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone")]; preferred=[x for x in items if "Pro" in x["name"]]; print((preferred or items)[0]["identifier"])')"
 IOS_RUNTIME="$(xcrun simctl list -j runtimes | python3 -c 'import json,sys; items=[x for x in json.load(sys.stdin)["runtimes"] if x.get("isAvailable") and x.get("platform") == "iOS"]; items.sort(key=lambda x: tuple(int(p) for p in x["version"].split("."))); print(items[-1]["identifier"])')"
 SIMULATOR_UDID="$(xcrun simctl create "RooSync Pairing E2E $RUN_ID" "$DEVICE_TYPE" "$IOS_RUNTIME")"
-SIMULATOR_CREATED=1
 xcrun simctl boot "$SIMULATOR_UDID" >/dev/null 2>&1 || true
 xcrun simctl bootstatus "$SIMULATOR_UDID" -b
 
@@ -151,13 +147,12 @@ export SIMCTL_CHILD_STGUIADDRESS="$APP_GUI" TEST_RUNNER_ROOSYNC_TEST_GUI_ADDRESS
 
 XCTESTRUN="$(find "$DERIVED_DATA/Build/Products" -maxdepth 1 -name '*.xctestrun' | head -1)"
 [[ -f "$XCTESTRUN" ]] || fail "xctestrun file missing"
-PATCHED_XCTESTRUN="$XCTESTRUN"
 LAN_MARKER_PREFIX="lan-marker-$RUN_ID"
-ROOSYNC_FIXTURE_PEER_API_KEY="$PEER_API_KEY" python3 - "$XCTESTRUN" "$PATCHED_XCTESTRUN" "$INVITE" "$PEER_ID" "$ENDPOINT" "$APP_GUI" "$FOLDER_ID" \
+ROOSYNC_FIXTURE_PEER_API_KEY="$PEER_API_KEY" python3 - "$XCTESTRUN" "$INVITE" "$PEER_ID" "$ENDPOINT" "$APP_GUI" "$FOLDER_ID" \
 	"127.0.0.1:$PEER_GUI_PORT" "$PEER_VAULT" "$LAN_MARKER_PREFIX" <<'PY'
 import os, plistlib, sys
-src, dst, invite, peer_id, endpoint, gui, folder, peer_gui, peer_vault, marker_prefix = sys.argv[1:]
-with open(src, "rb") as handle:
+xctestrun, invite, peer_id, endpoint, gui, folder, peer_gui, peer_vault, marker_prefix = sys.argv[1:]
+with open(xctestrun, "rb") as handle:
     plist = plistlib.load(handle)
 env = {
     "ROOSYNC_PAIRING_INVITE": invite,
@@ -177,13 +172,13 @@ for key, value in plist.items():
         for subkey, subvalue in value.items():
             if isinstance(subvalue, dict) and "EnvironmentVariables" in subvalue:
                 subvalue["EnvironmentVariables"].update(env)
-with open(dst, "wb") as handle:
+with open(xctestrun, "wb") as handle:
     plistlib.dump(plist, handle)
 PY
 
 run_test() {
 	local name=$1 test_id=$2
-	if xcodebuild CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building -xctestrun "$PATCHED_XCTESTRUN" \
+	if xcodebuild CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test-without-building -xctestrun "$XCTESTRUN" \
 		-destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
 		-only-testing:"RooSyncUITests/RooSyncUITests/$test_id" \
 		-resultBundlePath "$E2E_DIR/$name.xcresult" >"$E2E_DIR/$name.log" 2>&1; then

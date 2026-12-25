@@ -6,6 +6,7 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -388,7 +389,7 @@ func (c *configMuxBuilder) postRooSyncShare(w http.ResponseWriter, r *http.Reque
 		}
 		memberships++
 		if req.EncryptionPassword != "" {
-			passwordMatches = subtleConstantCompare(entry.EncryptionPassword, req.EncryptionPassword)
+			passwordMatches = subtle.ConstantTimeCompare([]byte(entry.EncryptionPassword), []byte(req.EncryptionPassword)) == 1
 		}
 	}
 	if memberships != 1 {
@@ -400,17 +401,6 @@ func (c *configMuxBuilder) postRooSyncShare(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	sendJSON(w, response)
-}
-
-func subtleConstantCompare(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	diff := byte(0)
-	for i := range a {
-		diff |= a[i] ^ b[i]
-	}
-	return diff == 0
 }
 
 func newRooSyncFolderID(cfg *config.Configuration) string {
@@ -646,7 +636,7 @@ func (c *configMuxBuilder) postRooSyncShareBatch(w http.ResponseWriter, r *http.
 			if entry.DeviceID == id {
 				memberships++
 				if req.Items[idx].EncryptionPassword != "" {
-					passwordMatches = subtleConstantCompare(entry.EncryptionPassword, req.Items[idx].EncryptionPassword)
+					passwordMatches = subtle.ConstantTimeCompare([]byte(entry.EncryptionPassword), []byte(req.Items[idx].EncryptionPassword)) == 1
 				}
 			}
 		}
