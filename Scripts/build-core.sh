@@ -37,6 +37,7 @@ BUILD_SOURCE="$WORK/src"
 	go test -tags noupgrade,noassets ./lib/config -run '^TestRooDeviceNamePublicationOrders$'
 	go test -tags noupgrade,noassets ./lib/model -run '^TestRoo(PressureCompletion|CompletionSnapshot)Orders$'
 	go test -tags noupgrade,noassets ./lib/api -run '^TestRoo'
+	go test -tags noupgrade,noassets ./internal/db/sqlite -run '^TestRoo'
 	go test -tags noupgrade,noassets ./lib/discover -run '^TestRoo'
 	go test -tags noupgrade,noassets ./lib/protocol -run '^TestCloseBeforeStart$'
 	go test -tags noupgrade,noassets ./lib/connections -run '^TestAddedConnectionClosesOnlyOlderConnections$'
