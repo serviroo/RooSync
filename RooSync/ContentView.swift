@@ -1682,6 +1682,7 @@ private struct NetworkSettingsView: View {
             }
             .navigationTitle("Settings")
             .onAppear {
+                guard !isSaving else { return }
                 draft = store.preferences
                 uploadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxSendKbps }
                 downloadCustom = !Self.speedPresets.contains { $0.1 == store.preferences.maxReceiveKbps }
