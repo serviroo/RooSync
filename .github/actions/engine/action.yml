@@ -15,7 +15,8 @@ runs:
           uname -m
           git ls-files -s Core Scripts/build-core.sh Scripts/prepare-transfers.sh
         } | tee "$RUNNER_TEMP/engine-tools"
-        echo "hash=$(shasum -a 256 < "$RUNNER_TEMP/engine-tools" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        hash=$(shasum -a 256 < "$RUNNER_TEMP/engine-tools" | cut -d' ' -f1)
+        echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
     - id: cache
       uses: actions/cache/restore@v4

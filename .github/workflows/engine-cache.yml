@@ -8,6 +8,7 @@ on:
       - "Scripts/build-core.sh"
       - "Scripts/prepare-transfers.sh"
       - ".github/actions/engine/**"
+      - ".github/workflows/engine-cache.yml"
   schedule:
     - cron: "0 3 */5 * *"
   workflow_dispatch:
