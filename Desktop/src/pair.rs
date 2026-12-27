@@ -27,7 +27,7 @@ pub fn get_system_status(client: &crate::syncconfig::RestClient) -> Result<Syste
 fn bound_port(lan_addresses: &[String], _host: &IpAddr) -> u16 {
     let mut port: u16 = 0;
     for entry in lan_addresses {
-        let rest = entry.splitn(2, "://").nth(1).unwrap_or(entry);
+        let rest = entry.split_once("://").map_or(entry.as_str(), |(_, rest)| rest);
         let port_text = rest.rsplit_once(':').map(|(_, p)| p).unwrap_or("");
         let parsed: u32 = match port_text.parse() {
             Ok(p) => p,
@@ -593,7 +593,7 @@ pub fn share_chosen_folders(client: &crate::syncconfig::RestClient, canonical: &
         }
     } else {
         let results = batch?;
-        for (r, result) in chosen.iter().zip(results.into_iter()) {
+        for (r, result) in chosen.iter().zip(results) {
             match result {
                 Ok(()) => shared.push(r.row.clone()),
                 Err(e) => failures.push(format!("{}: {}", r.row, e)),

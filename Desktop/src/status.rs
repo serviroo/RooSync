@@ -276,7 +276,7 @@ pub fn scan_conflicts(folder_path: &str) -> Vec<ConflictFile> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|file| file.name.to_lowercase());
     out
 }
 
@@ -467,7 +467,6 @@ pub fn folder_detail(
     devices: &[crate::pair::DeviceConfig],
     connected: &HashMap<String, bool>,
     pause_reason: &str,
-    _now: i64,
     my_id: &str,
 ) -> String {
     if status.syncing() {
@@ -604,18 +603,18 @@ mod tests {
         let offline = FolderStatus { state: "idle".into(), need_files: 1, need_bytes: 1024, ..Default::default() };
         assert!(!offline.syncing());
         assert_eq!(
-            folder_detail(false, &folder, &offline, &devices, &connected, "", 0, my_id),
+            folder_detail(false, &folder, &offline, &devices, &connected, "", my_id),
             "Waiting for Mac to come online"
         );
 
         let errored = FolderStatus { state: "idle".into(), need_files: 1, need_bytes: 1024, pull_errors: 1, ..Default::default() };
         assert_eq!(
-            folder_detail(false, &folder, &errored, &devices, &connected, "", 0, my_id),
+            folder_detail(false, &folder, &errored, &devices, &connected, "", my_id),
             "Couldn't sync 1 file"
         );
 
         assert_eq!(
-            folder_detail(true, &folder, &offline, &devices, &connected, "Waiting for Wi-Fi", 0, my_id),
+            folder_detail(true, &folder, &offline, &devices, &connected, "Waiting for Wi-Fi", my_id),
             "Waiting for Wi-Fi"
         );
     }

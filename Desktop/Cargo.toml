@@ -49,6 +49,19 @@ winreg = "0.52"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+float_cmp = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+todo = "deny"
+unchecked_time_subtraction = "deny"
+unimplemented = "deny"
+result_unit_err = "allow"
+type_complexity = "allow"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

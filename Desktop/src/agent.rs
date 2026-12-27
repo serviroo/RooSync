@@ -16,7 +16,7 @@ pub fn agent_loop() -> Result<(), String> {
     crate::engine::write_pid_file(&pid_path, std::process::id())?;
     let _pid_cleanup = scopeguard_pid(&pid_path);
     let mut engine: Option<std::process::Child> = None;
-    let mut last_policy = Instant::now() - Duration::from_secs(20);
+    let mut last_policy: Option<Instant> = None;
     loop {
         if let Some(child) = engine.as_mut() {
             match child.try_wait() {
@@ -40,8 +40,8 @@ pub fn agent_loop() -> Result<(), String> {
                 }
             }
         }
-        if last_policy.elapsed() >= Duration::from_secs(15) {
-            last_policy = Instant::now();
+        if last_policy.is_none_or(|at| at.elapsed() >= Duration::from_secs(15)) {
+            last_policy = Some(Instant::now());
             match crate::syncconfig::open_cached_syncthing() {
                 Err(_) => crate::syncconfig::invalidate_config_cache(),
                 Ok(client) => {

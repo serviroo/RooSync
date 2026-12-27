@@ -37,11 +37,11 @@ fn watch_portal_theme(ctx: egui::Context) {
             ctx.set_theme(theme);
             ctx.request_repaint();
         }
-        let mut signals = match proxy.receive_signal("SettingChanged") {
+        let signals = match proxy.receive_signal("SettingChanged") {
             Ok(s) => s,
             Err(_) => return,
         };
-        while let Some(signal) = signals.next() {
+        for signal in signals {
             let body = signal.body();
             let parsed = body.deserialize::<(String, String, zbus::zvariant::OwnedValue)>();
             if let Ok((namespace, key, value)) = parsed {
@@ -716,7 +716,7 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
         };
         let status = folder.status.clone().unwrap_or_default();
         let paused = folder.paused || status.state == "paused";
-        let detail = roosync::status::folder_detail(paused, &entry, &status, &device_configs, &connected, &pause_reason, now, &snapshot.my_id);
+        let detail = roosync::status::folder_detail(paused, &entry, &status, &device_configs, &connected, &pause_reason, &snapshot.my_id);
         let label = if folder.label.is_empty() { folder.id.clone() } else { folder.label.clone() };
         state.folders.push(FolderCardRow {
             id: folder.id.clone(),

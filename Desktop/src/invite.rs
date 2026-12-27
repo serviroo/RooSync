@@ -94,7 +94,7 @@ pub fn canonical_device_id(raw: &str) -> Result<String, String> {
             return Err("the device ID must be 56 base32 characters".into());
         }
         let upper = if b.is_ascii_lowercase() { b - 32 } else { b };
-        if !((b'A'..=b'Z').contains(&upper) || (b'2'..=b'7').contains(&upper)) {
+        if !(upper.is_ascii_uppercase() || (b'2'..=b'7').contains(&upper)) {
             return Err("the device ID contains characters outside the base32 alphabet".into());
         }
         compacted[len] = upper;
@@ -121,7 +121,7 @@ pub fn is_canonical_device_id(id: &str) -> bool {
     for block in 0..8 {
         for i in 0..7 {
             let c = bytes[block * 8 + i];
-            if !((b'A'..=b'Z').contains(&c) || (b'2'..=b'7').contains(&c)) {
+            if !(c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c)) {
                 return false;
             }
         }
