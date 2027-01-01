@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -47,7 +48,7 @@ class Peer:
     def start(self):
         self.process = subprocess.Popen(
             [engine, "serve", f"--home={self.home}", "--no-browser", "--no-restart"],
-            env=self.env, stdout=subprocess.DEVNULL)
+            env=self.env, stdout=subprocess.DEVNULL, start_new_session=True)
 
         def ready():
             if self.process.poll() is not None:
@@ -59,17 +60,27 @@ class Peer:
 
         self.id = wait_for("engine startup", ready)
 
-    def stop(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+    def stop(self, expected=None):
+        process = self.process
+        if process is None:
+            return
+        self.process = None
+        try:
+            if expected is None:
+                if process.poll() is not None:
+                    raise RuntimeError(f"engine exited early with {process.returncode}")
+                process.terminate()
+                expected = 0
+            code = process.wait(30)
+            if code != expected:
+                raise RuntimeError(f"engine exited with {code}, expected {expected}")
+        finally:
             try:
-                code = self.process.wait(30)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-                raise
-            if code:
-                raise RuntimeError(f"engine exited with {code}")
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                if process.poll() is None:
+                    process.kill()
+            process.wait()
 
     def api(self, path, method="GET", value=None):
         request = urllib.request.Request(
@@ -172,7 +183,7 @@ class IndexRebuild(unittest.TestCase):
     def test_paused_reset(self):
         self.offline_edits()
         self.b.api("system/reset?folder=bench", "POST")
-        self.assertEqual(self.b.process.wait(30), 3)
+        self.b.stop(expected=3)
         self.b.start()
         self.assertTrue(self.b.api("config/folders/bench")["paused"])
         self.b.api("config/folders/bench", "PATCH", {"paused": False})

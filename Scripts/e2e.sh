@@ -1222,6 +1222,10 @@ printf 'Both fixture original bytes
 ' > "$APP_FOLDER/Choice both fixture.md"
 printf 'Both fixture conflict bytes
 ' > "$APP_FOLDER/Choice both fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md"
+DIGEST_COPY="Rebuilt.note.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID-0123456789abcdef.md"
+printf '%s' 'Rebuilt original' > "$APP_FOLDER/Rebuilt.note.md"
+printf '%s' 'Rebuilt conflict' > "$APP_FOLDER/$DIGEST_COPY"
+cp "$APP_FOLDER/$DIGEST_COPY" "$E2E_DIR/rebuilt-conflict-before.bin"
 cp "$APP_FOLDER/Choice mine fixture.md" "$E2E_DIR/choice-mine-original-before.bin"
 cp "$APP_FOLDER/Choice theirs fixture.md" "$E2E_DIR/choice-theirs-original-before.bin"
 cp "$APP_FOLDER/Reverse mine fixture.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID.md" \
@@ -1242,6 +1246,7 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictKeepOriginalRemovesCopy \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepMineVerifiesOriginalVersion \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepTheirsUsesAtomicReplacement \
+	-only-testing:RooSyncUITests/RooSyncUITests/testRebuiltConflictKeepsMine \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndReverseKeepMineUsesAtomicReplacement \
 	-only-testing:RooSyncUITests/RooSyncUITests/testConflictPreviewAndKeepBothPreservesBothVersions \
 	-only-testing:RooSyncUITests/RooSyncUITests/testPendingShareShowsSharingDeviceName \
@@ -1257,6 +1262,8 @@ xcodebuild -project "$ROOT/RooSync.xcodeproj" -scheme RooSync \
 }
 kill "$NAME_PEERS_PID" >/dev/null 2>&1 || true
 relaunch_app_and_rebase_vault "conflict-choice UI tests"
+cmp "$E2E_DIR/rebuilt-conflict-before.bin" "$APP_FOLDER/Rebuilt.note.md" || fail "Rebuilt conflict bytes were not restored."
+[[ ! -e "$APP_FOLDER/$DIGEST_COPY" ]] || fail "The resolved rebuilt conflict copy remained."
 cmp "$E2E_DIR/choice-mine-original-before.bin" "$APP_FOLDER/Choice mine fixture.md" || fail "Keep mine did not preserve the original bytes."
 cmp "$E2E_DIR/choice-theirs-original-before.bin" "$APP_FOLDER/Choice theirs fixture.md" || fail "Keep theirs did not preserve the original bytes."
 cmp "$E2E_DIR/choice-reverse-conflict-before.bin" "$APP_FOLDER/Reverse mine fixture.md" || \
@@ -1305,6 +1312,8 @@ cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keep
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keeping the original did not preserve the original fixture bytes on the Docker peer."
 
 wait_for_file "$DESKTOP_FOLDER/Choice mine fixture.md" "resolved mine fixture on the Docker peer"
+cmp "$E2E_DIR/rebuilt-conflict-before.bin" "$APP_FOLDER/Rebuilt.note.md" || fail "Rebuilt conflict bytes were not restored."
+[[ ! -e "$APP_FOLDER/$DIGEST_COPY" ]] || fail "The resolved rebuilt conflict copy remained."
 cmp "$E2E_DIR/choice-mine-original-before.bin" "$DESKTOP_FOLDER/Choice mine fixture.md" || \
 	fail "Keep mine bytes differed on the Docker peer."
 wait_for_file "$DESKTOP_FOLDER/Choice theirs fixture.md" "resolved theirs fixture on the Docker peer"

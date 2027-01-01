@@ -169,6 +169,15 @@ index 9902dc5..2577310 100644
 +			continue
 +		}
 +
+@@ -610 +619 @@
+-				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
++				return f.moveForConflict(name, file.ModifiedBy.String(), curFile, scanChan)
+@@ -836 +845 @@
+-			return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
++			return f.moveForConflict(name, file.ModifiedBy.String(), curFile, scanChan)
+@@ -956 +965 @@
+-			return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
++			return f.moveForConflict(name, file.ModifiedBy.String(), cur, scanChan)
 @@ -1422,0 +1432,5 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 +			if f.model.rooDataSaverDefers(f.folderID, state.file.Size) {
 +				state.fail(errRooDataSaverDeferred)
@@ -204,6 +213,9 @@ index 9902dc5..2577310 100644
 @@ -1726 +1755 @@ func (f *sendReceiveFolder) performFinish
 -		if !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile) {
 +		if !curFile.IsDirectory() && !curFile.IsSymlink() && f.rooInConflict(file, curFile) {
+@@ -1733 +1762 @@
+-				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
++				return f.moveForConflict(name, file.ModifiedBy.String(), curFile, scanChan)
 @@ -1770 +1799 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 -			if err != nil {
 +			if err != nil && !errors.Is(err, errRooDataSaverDeferred) {
@@ -232,6 +244,30 @@ index 9902dc5..2577310 100644
 +	f.queue.Reorder(order)
 +}
 +
+@@ -1920 +1955 @@
+-func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan chan<- string) error {
++func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, current protocol.FileInfo, scanChan chan<- string) error {
+@@ -1937,2 +1972 @@
+-	newName := conflictName(name, lastModBy)
+-	err := f.mtimefs.Rename(name, newName)
++	newName, err := f.rooRenameConflict(name, lastModBy, current)
+@@ -1944 +1978,3 @@
+-		err = nil
++		return nil
++	} else if err != nil {
++		return err
+@@ -1948,0 +1985 @@
++			matches = slices.DeleteFunc(matches, func(match string) bool { return match == newName })
+@@ -1952 +1989 @@
+-			for _, match := range matches[f.MaxConflicts:] {
++			for _, match := range matches[f.MaxConflicts-1:] {
+@@ -1959,4 +1996,2 @@
+-	if err == nil {
+-		scanChan <- newName
+-	}
+-	return err
++	scanChan <- newName
++	return nil
 diff --git a/lib/model/indexhandler.go b/lib/model/indexhandler.go
 --- a/lib/model/indexhandler.go
 +++ b/lib/model/indexhandler.go

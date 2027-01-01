@@ -1,9 +1,13 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/syncthing/syncthing/lib/config"
+	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
@@ -105,14 +109,17 @@ func (f *folder) rooScanWriter() (protocol.ShortID, error) {
 	if err != nil {
 		return 0, err
 	}
-	writer := protocol.ShortID(id)
-	switch writer {
-	case 0, 1, protocol.LocalDeviceID.Short(), protocol.GlobalDeviceID.Short(), f.shortID:
-		return 0, errors.New("reserved folder index writer")
-	}
-	for _, device := range f.Devices {
-		if writer == device.DeviceID.Short() {
-			return 0, errors.New("folder index writer collides with device")
+	digest := sha256.Sum256(binary.BigEndian.AppendUint64(f.model.id[:], uint64(id)))
+	writer := protocol.ShortID(binary.BigEndian.Uint64(digest[:]))
+	for _, candidate := range []protocol.ShortID{protocol.ShortID(id), writer} {
+		switch candidate {
+		case 0, 1, protocol.LocalDeviceID.Short(), protocol.GlobalDeviceID.Short(), f.shortID:
+			return 0, errors.New("reserved folder index writer")
+		}
+		for _, device := range f.Devices {
+			if candidate == device.DeviceID.Short() {
+				return 0, errors.New("folder index writer collides with device")
+			}
 		}
 	}
 	return writer, nil
@@ -132,4 +139,36 @@ func (f *sendReceiveFolder) rooInConflict(file, current protocol.FileInfo) bool 
 		file.PreviousBlocksHash = nil
 	}
 	return file.InConflictWith(current)
+}
+
+func (f *sendReceiveFolder) rooRenameConflict(name, author string, current protocol.FileInfo) (string, error) {
+	modifier := author
+	if rooUsesIndexWriter(current) {
+		if len(current.BlocksHash) >= 8 {
+			modifier = fmt.Sprintf("%s-%x", author, current.BlocksHash[:8])
+		} else {
+			modifier = fmt.Sprintf("%s-%016x", author, uint64(protocol.NewIndexID()))
+		}
+	}
+	for {
+		dest := conflictName(name, modifier)
+		reserved, err := f.mtimefs.OpenFile(dest, fs.OptCreate|fs.OptExclusive|fs.OptWriteOnly, 0o600)
+		if fs.IsExist(err) {
+			modifier = fmt.Sprintf("%s-%016x", author, uint64(protocol.NewIndexID()))
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if err = reserved.Close(); err == nil {
+			err = f.mtimefs.Rename(name, dest)
+		}
+		if err != nil {
+			if cleanupErr := f.mtimefs.Remove(dest); cleanupErr != nil {
+				return "", errors.Join(err, cleanupErr)
+			}
+			return "", err
+		}
+		return dest, nil
+	}
 }

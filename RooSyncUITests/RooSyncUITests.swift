@@ -1062,6 +1062,11 @@ final class RooSyncUITests: XCTestCase {
     }
 
     @MainActor
+    func testRebuiltConflictKeepsMine() {
+        resolveConflictChoiceFixture(named: "Rebuilt.note.md", buttonPrefix: "conflict-keep-copy-version-Rebuilt.note.sync-conflict-", expectedLabel: "Keep mine")
+    }
+
+    @MainActor
     func testConflictPreviewAndReverseKeepMineUsesAtomicReplacement() {
         resolveConflictChoiceFixture(named: "Reverse mine fixture.md", buttonPrefix: "conflict-keep-copy-version-Reverse mine fixture.sync-conflict-", expectedLabel: "Keep mine")
     }

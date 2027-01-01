@@ -3017,7 +3017,10 @@ func parseConflictNameDetails(_ name: String) -> ConflictNameDetails? {
     if metaBytes.count == 15 {
         modifier = nil
     } else if metaBytes.count > 16 && metaBytes[15] == 0x2D && !metaBytes[16...].contains(0x0A) && !metaBytes[16...].contains(0x0D) {
-        modifier = String(decoding: metaBytes[16...], as: UTF8.self)
+        let hasDigest = metaBytes.count == 40 && metaBytes[23] == 0x2D && metaBytes[24...].allSatisfy {
+            (48...57).contains($0) || (97...102).contains($0)
+        }
+        modifier = String(decoding: metaBytes[16..<(hasDigest ? 23 : metaBytes.count)], as: UTF8.self)
     } else {
         return nil
     }
