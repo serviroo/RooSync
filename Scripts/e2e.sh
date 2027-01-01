@@ -384,15 +384,7 @@ xcrun simctl bootstatus "$SIMULATOR_UDID" -b
 APP_PATH="$DERIVED_DATA/Build/Products/Debug-iphonesimulator/RooSync.app"
 xcrun simctl install "$SIMULATOR_UDID" "$APP_PATH"
 APP_INSTALLED=1
-xcrun simctl launch "$SIMULATOR_UDID" "$APP_BUNDLE_ID" >/dev/null
-
-for _ in $(seq 1 90); do
-	if curl --noproxy '*' -fsS "$APP_REST/rest/noauth/health" >/dev/null 2>&1; then
-		break
-	fi
-	sleep 2
-done
-curl --noproxy '*' -fsS "$APP_REST/rest/noauth/health" >/dev/null || fail "Simulator core REST API did not start on $APP_GUI."
+python3 "$ROOT/Scripts/launch-installed-app.py" "$SIMULATOR_UDID" "$APP_BUNDLE_ID" "$APP_REST"
 
 APP_DATA="$(xcrun simctl get_app_container "$SIMULATOR_UDID" "$APP_BUNDLE_ID" data)"
 APP_CONFIG="$APP_DATA/Library/Application Support/RooSync/config/config.xml"
