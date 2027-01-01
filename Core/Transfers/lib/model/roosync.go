@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 
+	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
@@ -94,4 +95,41 @@ func (m *model) RooScheduleScanAll() {
 		runner.ScheduleScan()
 		runner.SchedulePull()
 	}
+}
+
+func (f *folder) rooScanWriter() (protocol.ShortID, error) {
+	if f.Type != config.FolderTypeSendReceive && f.Type != config.FolderTypeSendOnly {
+		return f.shortID, nil
+	}
+	id, err := f.db.GetIndexID(f.folderID, protocol.LocalDeviceID)
+	if err != nil {
+		return 0, err
+	}
+	writer := protocol.ShortID(id)
+	switch writer {
+	case 0, 1, protocol.LocalDeviceID.Short(), protocol.GlobalDeviceID.Short(), f.shortID:
+		return 0, errors.New("reserved folder index writer")
+	}
+	for _, device := range f.Devices {
+		if writer == device.DeviceID.Short() {
+			return 0, errors.New("folder index writer collides with device")
+		}
+	}
+	return writer, nil
+}
+
+func (b *scanBatch) rooDelete(file *protocol.FileInfo) {
+	file.SetDeleted(b.writer)
+	file.ModifiedBy = b.f.shortID
+}
+
+func rooUsesIndexWriter(file protocol.FileInfo) bool {
+	return file.ModifiedBy != 0 && !file.Version.IsEmpty() && file.Version.Counter(file.ModifiedBy) == 0
+}
+
+func (f *sendReceiveFolder) rooInConflict(file, current protocol.FileInfo) bool {
+	if f.Type == config.FolderTypeSendReceive && rooUsesIndexWriter(current) {
+		file.PreviousBlocksHash = nil
+	}
+	return file.InConflictWith(current)
 }

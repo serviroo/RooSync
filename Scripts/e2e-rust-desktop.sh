@@ -73,6 +73,11 @@ want_lane() {
 }
 skip_lane() { echo "skipping lane: $1"; }
 
+if want_lane "index rebuild"; then
+	say "lane: index rebuild"
+	python3 "$OUTER_TMP/e2e-index-rebuild.py" "$SYNCTHING_BIN"
+fi
+
 FIXBIN="$WORK/fixbin"
 mkdir -p "$FIXBIN"
 printf 'Running\n' > "$WORK/ts-state"
@@ -2097,6 +2102,7 @@ if [ ! -x "$ENGINE_CACHE/syncthing" ] || [ "$(cat "$ENGINE_CACHE/inputs.sha" 2>/
 	echo "$ENGINE_INPUTS" > "$ENGINE_CACHE/inputs.sha"
 fi
 cp "$ENGINE_CACHE/syncthing" "$OUTER_TMP/syncthing-engine"
+cp "$ROOT_OUTER/Scripts/e2e-index-rebuild.py" "$OUTER_TMP/"
 STOCK_SYNCTHING_BIN="$(command -v syncthing || true)"
 export -f e2e_inner
 unshare --user --map-root-user --net --mount --propagation private bash -c 'e2e_inner "$@"' _ "$OUTER_TMP" "$HOME" "$OUTER_TMP/syncthing-engine" "$(readlink /proc/self/ns/net)" "$STOCK_SYNCTHING_BIN" "$OUTER_TMP/roosync"

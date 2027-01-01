@@ -120,6 +120,34 @@ diff --git a/lib/dialer/public.go b/lib/dialer/public.go
 +++ b/lib/dialer/public.go
 @@ -43,0 +44 @@ func SetTCPOptions(conn net.Conn) error {
 +		rooDropDeadPeer(conn)
+diff --git a/lib/model/folder.go b/lib/model/folder.go
+--- a/lib/model/folder.go
++++ b/lib/model/folder.go
+@@ -537 +537,5 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
+-	batch := f.newScanBatch()
++	writer, err := f.rooScanWriter()
++	if err != nil {
++		return err
++	}
++	batch := f.newScanBatch(writer)
+@@ -585,0 +590 @@ type scanBatch struct {
++	writer           protocol.ShortID
+@@ -591 +596 @@
+-func (f *folder) newScanBatch() *scanBatch {
++func (f *folder) newScanBatch(writer protocol.ShortID) *scanBatch {
+@@ -593,0 +599 @@
++		writer:           writer,
+@@ -693 +699 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string, batch *scanBatch) (int, error) {
+-		ShortID:               f.shortID,
++		ShortID:               batch.writer,
+@@ -723,0 +730 @@
++		res.File.ModifiedBy = f.shortID
+@@ -841 +848 @@ func (f *folder) scanSubdirsDeletedAndIgnored(ctx context.Context, subDirs []string, batch *scanBatch) (int, error) {
+-				nf.SetDeleted(f.shortID)
++				batch.rooDelete(&nf)
+@@ -1004 +1011 @@ func (f *folder) findRename(ctx context.Context, file protocol.FileInfo, batch *scanBatch) (protocol.FileInfo, bool) {
+-		nf.SetDeleted(f.shortID)
++		batch.rooDelete(&nf)
 diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
 index 9902dc5..2577310 100644
 --- a/lib/model/folder_sendrecv.go
@@ -173,6 +201,9 @@ index 9902dc5..2577310 100644
 +		requestStarted := time.Now()
 @@ -1673,0 +1702 @@ loop:
 +		adaptive.observe(requestStarted, lastError)
+@@ -1726 +1755 @@ func (f *sendReceiveFolder) performFinish
+-		if !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile) {
++		if !curFile.IsDirectory() && !curFile.IsSymlink() && f.rooInConflict(file, curFile) {
 @@ -1770 +1799 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 -			if err != nil {
 +			if err != nil && !errors.Is(err, errRooDataSaverDeferred) {
@@ -201,6 +232,13 @@ index 9902dc5..2577310 100644
 +	f.queue.Reorder(order)
 +}
 +
+diff --git a/lib/model/indexhandler.go b/lib/model/indexhandler.go
+--- a/lib/model/indexhandler.go
++++ b/lib/model/indexhandler.go
+@@ -486,0 +487,3 @@ func prepareFileInfoForIndex(f protocol.FileInfo) protocol.FileInfo {
++	if rooUsesIndexWriter(f) {
++		f.PreviousBlocksHash = nil
++	}
 diff --git a/lib/model/model.go b/lib/model/model.go
 index 4c77949..2dcea03 100644
 --- a/lib/model/model.go
