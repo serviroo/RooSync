@@ -1397,34 +1397,19 @@ private struct ConflictResolutionRow: View {
     let folder: SyncthingFolder
     let onResolved: () -> Void
 
-    private var copyIsMine: Bool? { store.conflictCopyIsMine(conflict, in: folder) }
-
-    private var originalActionTitle: String {
-        switch copyIsMine {
-        case .some(true): "Keep theirs"
-        case .some(false): "Keep mine"
-        case nil: "Keep original"
-        }
-    }
-
-    private var copyActionTitle: String {
-        switch copyIsMine {
-        case .some(true): "Keep mine"
-        case .some(false): "Keep theirs"
-        case nil: "Keep conflict copy"
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(conflict.originalFileName)
                 .font(.headline)
                 .accessibilityIdentifier("conflict-title-\(conflict.originalFileName)")
-            Text(provenanceText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if let tag = conflict.modifierID, tag.utf8.count == 7,
+               tag.utf8.allSatisfy({ (65...90).contains($0) || (50...55).contains($0) }) {
+                Text("Device tag in filename: \(tag)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             ConflictVersionPreview(
-                title: originalPreviewTitle,
+                title: "Current version",
                 fileName: conflict.originalFileName,
                 size: conflict.originalSize,
                 modifiedAt: conflict.originalModifiedAt,
@@ -1432,7 +1417,7 @@ private struct ConflictResolutionRow: View {
                 missing: !conflict.originalExists
             )
             ConflictVersionPreview(
-                title: copyPreviewTitle,
+                title: "Conflict copy",
                 fileName: conflict.url.lastPathComponent,
                 size: conflict.conflictSize,
                 modifiedAt: conflict.conflictModifiedAt,
@@ -1443,11 +1428,11 @@ private struct ConflictResolutionRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
-                Button(originalActionTitle) { resolve(.original) }
+                Button("Keep original") { resolve(.original) }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("conflict-keep-current-\(conflict.url.lastPathComponent)")
                     .disabled(!conflict.originalExists)
-                Button(copyActionTitle) { resolve(.copy) }
+                Button("Keep conflict copy") { resolve(.copy) }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("conflict-keep-copy-version-\(conflict.url.lastPathComponent)")
                 Button("Keep both") { resolve(.both) }
@@ -1457,33 +1442,6 @@ private struct ConflictResolutionRow: View {
             .font(.subheadline)
         }
         .padding(.vertical, 8)
-    }
-
-    private var originalPreviewTitle: String {
-        switch copyIsMine {
-        case .some(true): "Their version"
-        case .some(false): "Your version"
-        case nil: "Current version"
-        }
-    }
-
-    private var copyPreviewTitle: String {
-        switch copyIsMine {
-        case .some(true): "Your conflict copy"
-        case .some(false): "Their conflict copy"
-        case nil: "Conflict copy"
-        }
-    }
-
-    private var provenanceText: String {
-        switch copyIsMine {
-        case .some(true):
-            "The other device kept the original name. Your edit is in the conflict copy."
-        case .some(false):
-            "Your edit kept the original name. The other edit is in the conflict copy."
-        case nil:
-            "Compare both files before choosing which one to keep."
-        }
     }
 
     private func resolve(_ choice: ConflictChoice) {

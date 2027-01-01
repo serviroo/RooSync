@@ -705,12 +705,13 @@ final class SyncthingAPI: Sendable {
         try await send(try folderConfigPath(folderID), method: "PATCH", json: ["paused": paused])
     }
 
-    func checkConflictCandidate(_ folder: SyncthingFolder, _ path: String) async throws {
-        try await send("/rest/roosync/v1/conflict-candidate", query: [
+    func checkConflictCandidate(_ folder: SyncthingFolder, _ path: String) async throws -> UInt64 {
+        let data = try await request("/rest/roosync/v1/conflict-candidate", query: [
             URLQueryItem(name: "folder", value: folder.id),
             URLQueryItem(name: "root", value: folder.path),
             URLQueryItem(name: "path", value: path.decomposedStringWithCanonicalMapping)
-        ], method: "GET")
+        ])
+        return try JSONDecoder().decode(UInt64.self, from: data)
     }
 
     func scan(_ folderID: String) async throws {

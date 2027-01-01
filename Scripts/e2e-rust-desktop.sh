@@ -1716,8 +1716,9 @@ CONFLICT_ALPHA_ID="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/system/statu
 CONFLICT_ALPHA_SHORT="$(printf '%s' "$CONFLICT_ALPHA_ID" | tr -d '-' | cut -c1-7 | tr '[:lower:]' '[:upper:]')"
 printf 'mine original bytes\n' > "$WORK/data-three/original.txt"
 printf 'incoming copy bytes\n' > "$WORK/data-three/original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt"
-printf 'stale original bytes\n' > "$WORK/data-three/copy.txt"
+printf 'stale copy bytes here!\n' > "$WORK/data-three/copy.txt"
 printf 'replacement copy bytes\n' > "$WORK/data-three/copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt"
+touch -r "$WORK/data-three/copy.txt" "$WORK/data-three/copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt"
 printf 'both original bytes\n' > "$WORK/data-three/both.txt"
 printf 'both conflict bytes\n' > "$WORK/data-three/both.sync-conflict-20261210-120002-ZZZZZZZ.txt"
 printf 'preexisting collision bytes\n' > "$WORK/data-three/both (conflict copy).txt"
@@ -1732,9 +1733,9 @@ DRV click "Conflicts for folder-three" || fail "could not open the conflicts mod
 DRV wait_text "Conflicts in folder-three" 10 || { DRV dump; fail "conflicts modal never opened"; }
 DRV wait_text "Original preview" 10 || { DRV dump; fail "conflict modal did not show the original preview"; }
 DRV wait_text "Conflict copy preview" 10 || { DRV dump; fail "conflict modal did not show the conflict copy preview"; }
-DRV click "Keep mine original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt" || { DRV dump; fail "no Keep mine action for the original conflict"; }
+DRV click "Keep original original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt" || { DRV dump; fail "no Keep original action for the original conflict"; }
 sleep 2
-DRV click "Keep theirs copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt" || { DRV dump; fail "no Keep theirs action for the copy conflict"; }
+DRV click "Keep conflict copy copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt" || { DRV dump; fail "no Keep conflict copy action for the copy conflict"; }
 sleep 2
 DRV click "Keep both both.sync-conflict-20261210-120002-ZZZZZZZ.txt" || { DRV dump; fail "no physical Keep both action for the unknown-modifier conflict"; }
 sleep 2
@@ -1742,10 +1743,10 @@ DRV click "Keep both $NESTED" || { DRV dump; fail "could not keep the nested con
 DRV wait_text "No conflicts left in this folder." 15 || { DRV dump; fail "nested resolution left a conflict"; }
 DRV click "Close" || fail "could not close the conflicts modal"
 sleep 1
-grep -q "mine original bytes" "$WORK/data-three/original.txt" || fail "Keep mine replaced the original bytes"
-[ ! -e "$WORK/data-three/original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt" ] || fail "original conflict copy remained after Keep mine"
-grep -q "replacement copy bytes" "$WORK/data-three/copy.txt" || fail "Keep theirs did not place the conflict copy bytes at the original path"
-[ ! -e "$WORK/data-three/copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt" ] || fail "copy conflict file remained after Keep theirs"
+grep -q "mine original bytes" "$WORK/data-three/original.txt" || fail "Keep original replaced the original bytes"
+[ ! -e "$WORK/data-three/original.sync-conflict-20261210-120000-$CONFLICT_ALPHA_SHORT.txt" ] || fail "original conflict copy remained after Keep original"
+grep -q "replacement copy bytes" "$WORK/data-three/copy.txt" || fail "Keep conflict copy did not place the conflict copy bytes at the original path"
+[ ! -e "$WORK/data-three/copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.txt" ] || fail "copy conflict file remained after Keep conflict copy"
 grep -q "both original bytes" "$WORK/data-three/both.txt" || fail "Keep both changed the original bytes"
 grep -q "preexisting collision bytes" "$WORK/data-three/both (conflict copy).txt" || fail "Keep both overwrote the pre-existing collision copy"
 grep -q "both conflict bytes" "$WORK/data-three/both (conflict copy 2).txt" || fail "Keep both did not use a collision-safe copy name"

@@ -299,31 +299,6 @@ pub fn review_conflict(folder_path: &str, conflict_path: &str) -> Result<Conflic
     Ok(file)
 }
 
-pub fn conflict_copy_is_mine(modifier: &str, local_device_id: &str, remote_device_ids: &[String], two_way: bool, original_exists: bool) -> Option<bool> {
-    if !two_way || !original_exists || modifier.len() != 7 {
-        return None;
-    }
-    let clean = |id: &str| -> String {
-        crate::pair::canonical_of(id).chars().filter(|c| *c != '-').take(7).collect::<String>().to_ascii_uppercase()
-    };
-    let modifier = modifier.to_ascii_uppercase();
-    let local = clean(local_device_id);
-    if remote_device_ids.len() != 1 {
-        return None;
-    }
-    let remote = clean(&remote_device_ids[0]);
-    if local.len() < 7 || remote.len() < 7 || local == remote {
-        return None;
-    }
-    if modifier == local {
-        return Some(false);
-    }
-    if modifier == remote {
-        return Some(true);
-    }
-    None
-}
-
 fn validate_conflict_paths(folder_path: &str, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     if path.file_name().and_then(|n| n.to_str()).and_then(conflict_parts).is_none() {
         return Err("the file is not a sync conflict copy".into());
@@ -414,7 +389,7 @@ fn replace_file_atomic(source: &std::path::Path, target: &std::path::Path) -> Re
     std::fs::rename(source, target).map_err(|e| format!("could not replace the original atomically: {}", e))
 }
 
-pub fn resolve_conflict(folder_path: &str, expected: &ConflictFile, choice: ConflictChoice, check_candidate: impl Fn(&str) -> Result<(), String>) -> Result<(), String> {
+pub fn resolve_conflict(folder_path: &str, expected: &ConflictFile, choice: ConflictChoice, check_candidate: impl Fn(&str) -> Result<u64, String>) -> Result<(), String> {
     let conflict_path = std::path::Path::new(&expected.path);
     let folder_canon = std::fs::canonicalize(folder_path).map_err(|e| format!("could not resolve the folder path: {}", e))?;
     let original = std::path::Path::new(&expected.original_path);
@@ -425,6 +400,34 @@ pub fn resolve_conflict(folder_path: &str, expected: &ConflictFile, choice: Conf
             return Err("the conflict changed while it was open; review it again".into());
         }
         validate_original_path(&folder_canon, original)
+    };
+    let prepare = |candidate: &std::path::Path| -> Result<(), String> {
+        let relative = candidate.strip_prefix(folder_path).ok().and_then(|p| p.to_str()).ok_or("invalid conflict path")?;
+        let stamp = check_candidate(relative)?;
+        validate()?;
+        if stamp != 0 {
+            use std::time::{Duration, UNIX_EPOCH};
+            let time = UNIX_EPOCH.checked_add(Duration::from_secs(stamp)).ok_or("invalid restore time")?;
+            let mut options = std::fs::File::options();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_READ_ATTRIBUTES: u32 = 0x80;
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+                options.access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = options.read(true).open(conflict_path).map_err(|e| e.to_string())?;
+            file.set_modified(time).map_err(|e| format!("could not mark the restored file for scanning: {}", e))?;
+            if file.metadata().and_then(|m| m.modified()).map_err(|e| e.to_string())? != time {
+                return Err("could not verify the restored file's modification time".into());
+            }
+        }
+        Ok(())
     };
     validate()?;
     match choice {
@@ -453,10 +456,8 @@ pub fn resolve_conflict(folder_path: &str, expected: &ConflictFile, choice: Conf
                 if reserved.contains(&key(&leaf)) || candidate.symlink_metadata().is_ok() {
                     continue;
                 }
-                let relative = candidate.strip_prefix(folder_path).ok().and_then(|p| p.to_str()).ok_or("invalid conflict path")?;
-                check_candidate(relative)?;
+                prepare(&candidate)?;
                 reserved = reserved_names()?;
-                validate()?;
                 if reserved.contains(&key(&leaf)) {
                     continue;
                 }
@@ -469,6 +470,7 @@ pub fn resolve_conflict(folder_path: &str, expected: &ConflictFile, choice: Conf
             Err("too many existing conflict copies to pick a new name".into())
         }
         ConflictChoice::Copy => {
+            prepare(original)?;
             if expected.original_exists {
                 replace_file_atomic(conflict_path, original)
             } else {

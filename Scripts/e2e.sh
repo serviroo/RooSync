@@ -1229,6 +1229,7 @@ printf 'Both fixture conflict bytes
 DIGEST_COPY="Rebuilt.note.sync-conflict-$CHOICE_TS-$PEER_SHORT_ID-0123456789abcdef.md"
 printf '%s' 'Rebuilt original' > "$APP_FOLDER/Rebuilt.note.md"
 printf '%s' 'Rebuilt conflict' > "$APP_FOLDER/$DIGEST_COPY"
+touch -r "$APP_FOLDER/Rebuilt.note.md" "$APP_FOLDER/$DIGEST_COPY"
 cp "$APP_FOLDER/$DIGEST_COPY" "$E2E_DIR/rebuilt-conflict-before.bin"
 cp "$APP_FOLDER/Choice mine fixture.md" "$E2E_DIR/choice-mine-original-before.bin"
 cp "$APP_FOLDER/Choice theirs fixture.md" "$E2E_DIR/choice-theirs-original-before.bin"
@@ -1268,10 +1269,10 @@ kill "$NAME_PEERS_PID" >/dev/null 2>&1 || true
 relaunch_app_and_rebase_vault "conflict-choice UI tests"
 cmp "$E2E_DIR/rebuilt-conflict-before.bin" "$APP_FOLDER/Rebuilt.note.md" || fail "Rebuilt conflict bytes were not restored."
 [[ ! -e "$APP_FOLDER/$DIGEST_COPY" ]] || fail "The resolved rebuilt conflict copy remained."
-cmp "$E2E_DIR/choice-mine-original-before.bin" "$APP_FOLDER/Choice mine fixture.md" || fail "Keep mine did not preserve the original bytes."
-cmp "$E2E_DIR/choice-theirs-original-before.bin" "$APP_FOLDER/Choice theirs fixture.md" || fail "Keep theirs did not preserve the original bytes."
+cmp "$E2E_DIR/choice-mine-original-before.bin" "$APP_FOLDER/Choice mine fixture.md" || fail "Keep original did not preserve the original bytes."
+cmp "$E2E_DIR/choice-theirs-original-before.bin" "$APP_FOLDER/Choice theirs fixture.md" || fail "Keep original did not preserve the original bytes."
 cmp "$E2E_DIR/choice-reverse-conflict-before.bin" "$APP_FOLDER/Reverse mine fixture.md" || \
-	fail "Reverse keep mine did not atomically install the conflict-copy bytes."
+	fail "Reverse keep conflict copy did not atomically install the conflict-copy bytes."
 cmp "$E2E_DIR/choice-both-original-before.bin" "$APP_FOLDER/Choice both fixture.md" || fail "Keep both changed the original bytes."
 cmp "$E2E_DIR/choice-both-conflict-before.bin" "$APP_FOLDER/Choice both fixture (conflict copy).md" || fail "Keep both did not preserve the conflict-copy bytes."
 [[ ! -e "$APP_FOLDER/Choice mine fixture.sync-conflict-$CHOICE_TS-$APP_SHORT_ID.md" ]] || fail "The resolved mine conflict copy remained."
@@ -1323,13 +1324,13 @@ if compgen -G "$DESKTOP_FOLDER/Rebuilt.note.sync-conflict-*" >/dev/null; then
 fi
 wait_for_file "$DESKTOP_FOLDER/Choice mine fixture.md" "resolved mine fixture on the Docker peer"
 cmp "$E2E_DIR/choice-mine-original-before.bin" "$DESKTOP_FOLDER/Choice mine fixture.md" || \
-	fail "Keep mine bytes differed on the Docker peer."
+	fail "Keep original bytes differed on the Docker peer."
 wait_for_file "$DESKTOP_FOLDER/Choice theirs fixture.md" "resolved theirs fixture on the Docker peer"
 cmp "$E2E_DIR/choice-theirs-original-before.bin" "$DESKTOP_FOLDER/Choice theirs fixture.md" || \
-	fail "Keep theirs bytes differed on the Docker peer."
+	fail "Keep original bytes differed on the Docker peer."
 wait_for_file "$DESKTOP_FOLDER/Reverse mine fixture.md" "resolved reverse mine fixture on the Docker peer"
 cmp "$E2E_DIR/choice-reverse-conflict-before.bin" "$DESKTOP_FOLDER/Reverse mine fixture.md" || \
-	fail "Reverse keep mine bytes differed on the Docker peer."
+	fail "Reverse keep conflict copy bytes differed on the Docker peer."
 wait_for_file "$DESKTOP_FOLDER/Choice both fixture.md" "kept-both original on the Docker peer"
 cmp "$E2E_DIR/choice-both-original-before.bin" "$DESKTOP_FOLDER/Choice both fixture.md" || \
 	fail "Keep-both original bytes differed on the Docker peer."

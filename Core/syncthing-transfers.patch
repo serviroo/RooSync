@@ -238,12 +238,14 @@ diff --git a/lib/model/folder.go b/lib/model/folder.go
 @@ -693 +699 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string, batch *scanBatch) (int, error) {
 -		ShortID:               f.shortID,
 +		ShortID:               batch.writer,
-@@ -723,0 +730 @@
-+		res.File.ModifiedBy = f.shortID
-@@ -841 +848 @@ func (f *folder) scanSubdirsDeletedAndIgnored(ctx context.Context, subDirs []string, batch *scanBatch) (int, error) {
+@@ -723,0 +730,3 @@
++		if err := batch.rooScanVersion(&res.File); err != nil {
++			return 0, err
++		}
+@@ -841 +850 @@ func (f *folder) scanSubdirsDeletedAndIgnored(ctx context.Context, subDirs []string, batch *scanBatch) (int, error) {
 -				nf.SetDeleted(f.shortID)
 +				batch.rooDelete(&nf)
-@@ -1004 +1011 @@ func (f *folder) findRename(ctx context.Context, file protocol.FileInfo, batch *scanBatch) (protocol.FileInfo, bool) {
+@@ -1004 +1013 @@ func (f *folder) findRename(ctx context.Context, file protocol.FileInfo, batch *scanBatch) (protocol.FileInfo, bool) {
 -		nf.SetDeleted(f.shortID)
 +		batch.rooDelete(&nf)
 diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
@@ -283,9 +285,15 @@ index 9902dc5..66478e9 100644
 @@ -956 +971 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 -			return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
 +			return f.moveForConflict(name, file, cur, scanChan)
-@@ -1085,0 +1101,15 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
+@@ -1085,0 +1101,21 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 +	if ok && !curTarget.IsDeleted() && !curTarget.IsDirectory() && !curTarget.IsSymlink() && f.MaxConflicts != 0 && f.rooInConflict(target, curTarget) {
 +		err = f.CheckAvailableSpace(uint64(source.Size))
++		if err == nil {
++			err = f.inWritableDir(f.mtimefs.Remove, tempName)
++			if fs.IsNotExist(err) {
++				err = nil
++			}
++		}
 +		if err == nil {
 +			err = osutil.Copy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName)
 +		}
@@ -299,51 +307,51 @@ index 9902dc5..66478e9 100644
 +		f.deleteFileWithCurrent(source, cur, true, dbUpdateChan, scanChan)
 +		return nil
 +	}
-@@ -1422,0 +1453,5 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
+@@ -1422,0 +1459,5 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 +			if f.model.rooDataSaverDefers(f.folderID, state.file.Size) {
 +				state.fail(errRooDataSaverDeferred)
 +				break
 +			}
 +
-@@ -1573,0 +1609 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
+@@ -1573,0 +1615 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 +	adaptive := newRooAdaptivePressure()
-@@ -1601,0 +1638,6 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
+@@ -1601,0 +1644,6 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 +		if err := adaptive.take(ctx); err != nil {
 +			requestLimiter.Give(bytes)
 +			state.fail(err)
 +			out <- state.sharedPullerState
 +			continue
 +		}
-@@ -1603,0 +1646 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
+@@ -1603,0 +1652 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 +			defer adaptive.give()
-@@ -1605 +1648 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
+@@ -1605 +1654 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 -			f.pullBlock(ctx, state, out)
 +			f.pullBlock(ctx, state, out, adaptive)
-@@ -1611 +1654 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
+@@ -1611 +1660 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 -func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState, out chan<- *sharedPullerState) {
 +func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState, out chan<- *sharedPullerState, adaptive *rooAdaptivePressure) {
-@@ -1672,0 +1716,6 @@ loop:
+@@ -1672,0 +1722,6 @@ loop:
 +		if f.model.rooDataSaverDefers(f.folderID, state.file.Size) {
 +			state.fail(errRooDataSaverDeferred)
 +			activity.done(selected)
 +			break
 +		}
 +		requestStarted := time.Now()
-@@ -1673,0 +1723 @@ loop:
+@@ -1673,0 +1729 @@ loop:
 +		adaptive.observe(requestStarted, lastError)
-@@ -1726 +1776 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
+@@ -1726 +1782 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 -		if !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile) {
 +		if !curFile.IsDirectory() && !curFile.IsSymlink() && f.rooInConflict(file, curFile) {
-@@ -1733 +1783 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
+@@ -1733 +1789 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 -				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
 +				return f.moveForConflict(name, file, curFile, scanChan)
-@@ -1770 +1820 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
+@@ -1770 +1826 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 -			if err != nil {
 +			if err != nil && !errors.Is(err, errRooDataSaverDeferred) {
-@@ -1772 +1822 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
+@@ -1772 +1828 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 -			} else {
 +			} else if err == nil {
-@@ -1791,7 +1841,9 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
+@@ -1791,7 +1847,9 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 -			f.evLogger.Log(events.ItemFinished, map[string]any{
 -				"folder": f.folderID,
 -				"item":   state.file.Name,
@@ -360,12 +368,12 @@ index 9902dc5..66478e9 100644
 +					"action": "update",
 +				})
 +			}
-@@ -1801,0 +1854,4 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
+@@ -1801,0 +1860,4 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 +func (f *sendReceiveFolder) ReorderQueue(order config.PullOrder) {
 +	f.queue.Reorder(order)
 +}
 +
-@@ -1920,9 +1976 @@ func (f *sendReceiveFolder) pullScannerRoutine(ctx context.Context, scanChan <-c
+@@ -1920,9 +1982 @@ func (f *sendReceiveFolder) pullScannerRoutine(ctx context.Context, scanChan <-c
 -func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan chan<- string) error {
 -	if isConflict(name) {
 -		f.sl.Info("Conflict on existing conflict copy; not copying again", slogutil.FilePath(name))
@@ -376,36 +384,36 @@ index 9902dc5..66478e9 100644
 -	}
 -
 +func (f *sendReceiveFolder) moveForConflict(name string, incoming, current protocol.FileInfo, scanChan chan<- string) error {
-@@ -1937,2 +1985 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
+@@ -1937,2 +1991 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -	newName := conflictName(name, lastModBy)
 -	err := f.mtimefs.Rename(name, newName)
 +	newName, err := f.rooRenameConflict(name, incoming, current)
-@@ -1944 +1991,3 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
+@@ -1944 +1997,3 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -		err = nil
 +		return nil
 +	} else if err != nil {
 +		return err
-@@ -1947,0 +1997,3 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
+@@ -1947,0 +2003,3 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 +		matches = slices.DeleteFunc(matches, func(path string) bool {
 +			return rooCheckConflictPath(f.mtimefs, f.ignores, path) != nil
 +		})
-@@ -1948,0 +2001,5 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
+@@ -1948,0 +2007,5 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 +			keep := f.MaxConflicts
 +			if i := slices.Index(matches, newName); i >= 0 {
 +				matches = slices.Delete(matches, i, i+1)
 +				keep--
 +			}
-@@ -1952 +2009 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
+@@ -1952 +2015 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -			for _, match := range matches[f.MaxConflicts:] {
 +			for _, match := range matches[keep:] {
-@@ -1959,4 +2016,2 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
+@@ -1959,4 +2022,2 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -	if err == nil {
 -		scanChan <- newName
 -	}
 -	return err
 +	scanChan <- newName
 +	return nil
-@@ -2278,2 +2333,5 @@ func conflictName(name, lastModBy string) string {
+@@ -2278,2 +2339,5 @@ func conflictName(name, lastModBy string) string {
 -	ext := filepath.Ext(name)
 -	return name[:len(name)-len(ext)] + time.Now().Format(".sync-conflict-20060102-150405-") + lastModBy + ext
 +	ext := rooConflictExt(filepath.Base(name))
@@ -413,19 +421,19 @@ index 9902dc5..66478e9 100644
 +		lastModBy = "-" + lastModBy
 +	}
 +	return name[:len(name)-len(ext)] + time.Now().Format(".sync-conflict-20060102-150405") + lastModBy + ext
-@@ -2282,4 +2339,0 @@ func conflictName(name, lastModBy string) string {
+@@ -2282,4 +2345,0 @@ func conflictName(name, lastModBy string) string {
 -func isConflict(name string) bool {
 -	return strings.Contains(filepath.Base(name), ".sync-conflict-")
 -}
 -
-@@ -2287,2 +2341,4 @@ func existingConflicts(name string, fs fs.Filesystem) []string {
+@@ -2287,2 +2347,4 @@ func existingConflicts(name string, fs fs.Filesystem) []string {
 -	ext := filepath.Ext(name)
 -	matches, err := fs.Glob(name[:len(name)-len(ext)] + ".sync-conflict-????????-??????*" + ext)
 +	dir, base := filepath.Split(name)
 +	ext := rooConflictExt(base)
 +	prefix := strings.TrimSuffix(base, ext) + ".sync-conflict-"
 +	entries, err := fs.DirNames(filepath.Dir(name))
-@@ -2290 +2346,15 @@ func existingConflicts(name string, fs fs.Filesystem) []string {
+@@ -2290 +2352,15 @@ func existingConflicts(name string, fs fs.Filesystem) []string {
 -		slog.Debug("Globbing for conflicts failed", slogutil.Error(err))
 +		slog.Debug("Listing conflicts failed", slogutil.Error(err))
 +		return nil

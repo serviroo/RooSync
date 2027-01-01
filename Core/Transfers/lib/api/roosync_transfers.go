@@ -346,18 +346,19 @@ func (s *service) postRooSyncNetwork(w http.ResponseWriter, r *http.Request) {
 
 func (s *service) getRooConflictCandidate(w http.ResponseWriter, r *http.Request) {
 	checker, ok := s.model.(interface {
-		RooCheckConflictCandidate(folder, root, name string) error
+		RooCheckConflictCandidate(folder, root, name string) (int64, error)
 	})
 	if !ok {
 		http.Error(w, "conflict validation unavailable", http.StatusNotImplemented)
 		return
 	}
 	q := r.URL.Query()
-	if err := checker.RooCheckConflictCandidate(q.Get("folder"), q.Get("root"), q.Get("path")); err != nil {
+	stamp, err := checker.RooCheckConflictCandidate(q.Get("folder"), q.Get("root"), q.Get("path"))
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	sendJSON(w, stamp)
 }
 
 func (s *service) postRooSyncScan(w http.ResponseWriter, r *http.Request) {

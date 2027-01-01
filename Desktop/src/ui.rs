@@ -249,7 +249,6 @@ struct FolderCardRow {
     transfer: Option<roosync::transfers::TransferSnapshot>,
     peer_lines: Vec<PeerLine>,
     transfer_stale: bool,
-    shared_remote_ids: Vec<String>,
     folder_type: String,
 }
 
@@ -488,7 +487,6 @@ fn apply_display_cache(mut state: UiState, caches: &mut WorkerCaches) -> UiState
                 peer_lines,
                 transfer,
                 transfer_stale: true,
-                shared_remote_ids: Vec::new(),
                 folder_type: folder.folder_type.clone(),
                 status,
                 conflict_count: caches.conflict_counts.get(&folder.id).copied().unwrap_or(0),
@@ -731,12 +729,6 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
             transfer: None,
             peer_lines: Vec::new(),
             transfer_stale: false,
-            shared_remote_ids: folder
-                .devices
-                .iter()
-                .map(|d| roosync::pair::canonical_of(&d.device_id))
-                .filter(|id| !id.is_empty() && *id != roosync::pair::canonical_of(&snapshot.my_id))
-                .collect(),
             folder_type: folder.folder_type.clone(),
         });
     }
@@ -1646,8 +1638,10 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
             Command::ResolveConflict { folder_id, folder_path, conflict, choice } => {
                 let outcome = roosync::status::resolve_conflict(&folder_path, &conflict, choice, |path| {
                     use roosync::status::url_escape;
-                    request("GET", &format!("/rest/roosync/v1/conflict-candidate?folder={}&root={}&path={}",
-                        url_escape(&folder_id), url_escape(&folder_path), url_escape(path)), None)
+                    let client = roosync::syncconfig::open_cached_syncthing()?;
+                    let data = client.do_request("GET", &format!("/rest/roosync/v1/conflict-candidate?folder={}&root={}&path={}",
+                        url_escape(&folder_id), url_escape(&folder_path), url_escape(path)), None)?;
+                    serde_json::from_slice(&data).map_err(|e| e.to_string())
                 });
                 if let Err(e) = outcome {
                     send(&tx, Event::Message(e));
@@ -3692,31 +3686,20 @@ impl RoosyncApp {
             Modal::Conflicts { folder_id, label } => {
                 let fid = folder_id.clone();
                 let files = self.conflict_files.get(&fid).cloned().unwrap_or_default();
-                let folder_row = self.state.folders.iter().find(|row| row.id == fid).cloned();
                 egui::Modal::new(egui::Id::new("modal-conflicts")).show(ctx, |ui| {
                     ui.set_max_width(620.0);
                     ui.set_min_width(460.0);
                     ui.label(egui::RichText::new(format!("Conflicts in {}", label)).size(17.0).family(semibold_family()));
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Two devices changed the same file at once. Review both real versions, then choose which file keeps the original path.").size(12.5).color(caption_color(dark)));
+                    ui.label(egui::RichText::new("Compare both versions before choosing which file keeps the original name.").size(12.5).color(caption_color(dark)));
                     ui.add_space(12.0);
                     if files.is_empty() {
                         ui.label(egui::RichText::new("No conflicts left in this folder.").size(14.0).color(caption_color(dark)));
                     } else {
                         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                             for (index, file) in files.iter().enumerate() {
-                                let remote_ids = folder_row.as_ref().map(|row| row.shared_remote_ids.clone()).unwrap_or_default();
-                                let copy_is_mine = roosync::status::conflict_copy_is_mine(&file.modifier_id, &self.state.my_id, &remote_ids, folder_row.as_ref().map(|row| row.folder_type.as_str()) == Some("sendreceive"), file.original_exists);
-                                let original_label = match copy_is_mine {
-                                    Some(true) => "Keep theirs",
-                                    Some(false) => "Keep mine",
-                                    None => "Keep original",
-                                };
-                                let copy_label = match copy_is_mine {
-                                    Some(true) => "Keep mine",
-                                    Some(false) => "Keep theirs",
-                                    None => "Keep conflict copy",
-                                };
+                                let original_label = "Keep original";
+                                let copy_label = "Keep conflict copy";
                                 ui.vertical(|ui| {
                                     ui.label(egui::RichText::new(&file.name).size(13.5).family(semibold_family()));
                                     ui.label(egui::RichText::new(home_relative(&file.path)).size(11.5).color(caption_color(dark)).monospace());
@@ -3731,12 +3714,9 @@ impl RoosyncApp {
                                     if let Some(preview) = &file.conflict_preview {
                                         ui.label(egui::RichText::new(format!("Conflict copy preview: {}", preview)).size(12.0).color(caption_color(dark)));
                                     }
-                                    let provenance = match copy_is_mine {
-                                        Some(true) => "The other device kept the original name. Your edit is in the conflict copy.",
-                                        Some(false) => "Your edit kept the original name. The other edit is in the conflict copy.",
-                                        None => "Compare both files before choosing which one to keep.",
-                                    };
-                                    ui.label(egui::RichText::new(provenance).size(12.0).color(caption_color(dark)));
+                                    if file.modifier_id.len() == 7 && file.modifier_id.bytes().all(|b| b.is_ascii_uppercase() || matches!(b, b'2'..=b'7')) {
+                                        ui.label(egui::RichText::new(format!("Device tag in filename: {}", file.modifier_id)).size(12.0).color(caption_color(dark)));
+                                    }
                                     ui.add_space(6.0);
                                     if self.state.cache_stale {
                                         ui.label(egui::RichText::new("Reconnect before resolving this conflict.").size(12.0).color(caption_color(dark)));

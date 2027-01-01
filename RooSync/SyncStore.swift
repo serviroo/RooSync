@@ -1755,19 +1755,6 @@ final class SyncStore {
         }
     }
 
-    func conflictCopyIsMine(_ conflict: ConflictFile, in folder: SyncthingFolder) -> Bool? {
-        guard folder.type == "sendreceive", conflict.originalExists, let winner = conflict.modifierID?.uppercased(), winner.count == 7 else { return nil }
-        let local = Self.canonicalDeviceID(deviceID)
-        let others = folder.devices.map { Self.canonicalDeviceID($0.deviceID) }.filter { $0 != local }
-        guard others.count == 1, local.count >= 7, others[0].count >= 7 else { return nil }
-        let mine = String(local.prefix(7)).uppercased()
-        let theirs = String(others[0].prefix(7)).uppercased()
-        guard mine != theirs else { return nil }
-        if winner == mine { return false }
-        if winner == theirs { return true }
-        return nil
-    }
-
     func resolve(_ conflict: ConflictFile, choice: ConflictChoice, folderID: String) async throws {
         let paths: Set<URL> = [conflict.url, conflict.originalURL]
         guard resolvingConflicts.isDisjoint(with: paths) else { throw SyncStoreError.conflictChanged }
@@ -1793,14 +1780,25 @@ final class SyncStore {
             }
             try validate()
             let fileManager = FileManager.default
+            guard let folder = snapshotFolders.first(where: { $0.id == folderID }) else { throw SyncStoreError.invalidConflictName }
+            let root = URL(fileURLWithPath: folder.path).standardizedFileURL.path
+            let parent = url.standardizedFileURL.deletingLastPathComponent()
+            let directory = parent.path
+            guard directory == root || directory.hasPrefix(root + "/") else { throw SyncStoreError.invalidConflictName }
+            let prefix = directory == root ? "" : String(directory.dropFirst(root.count + 1)) + "/"
+            func prepare(_ leaf: String) async throws {
+                let stamp = try await checkCandidate(folder, prefix + leaf)
+                try validate()
+                if stamp != 0 {
+                    let date = Date(timeIntervalSince1970: TimeInterval(stamp))
+                    try fileManager.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+                    guard try fileManager.attributesOfItem(atPath: url.path)[.modificationDate] as? Date == date else {
+                        throw SyncStoreError.conflictChanged
+                    }
+                }
+            }
             switch choice {
             case .both:
-                guard let folder = snapshotFolders.first(where: { $0.id == folderID }) else { throw SyncStoreError.invalidConflictName }
-                let root = URL(fileURLWithPath: folder.path).standardizedFileURL.path
-                let parent = url.standardizedFileURL.deletingLastPathComponent()
-                let directory = parent.path
-                guard directory == root || directory.hasPrefix(root + "/") else { throw SyncStoreError.invalidConflictName }
-                let prefix = directory == root ? "" : String(directory.dropFirst(root.count + 1)) + "/"
                 func reservedNames() throws -> Set<String> {
                     Set(try fileManager.contentsOfDirectory(atPath: parent.path).compactMap { sibling in
                         guard let parts = parseConflictNameDetails(sibling) else { return nil }
@@ -1817,18 +1815,17 @@ final class SyncStore {
                     if Darwin.lstat(candidate.path, &stat) == 0 { continue }
                     guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                     if reserved.contains(leaf.lowercased()) { continue }
-                    try await checkCandidate(folder, prefix + leaf)
+                    try await prepare(leaf)
                     reserved = try reservedNames()
-                    try validate()
                     if reserved.contains(leaf.lowercased()) { continue }
                     if renamex_np(url.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return }
                     guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 }
                 throw POSIXError(.EEXIST)
             case .copy:
-                if conflict.originalExists {
-                    _ = try fileManager.replaceItemAt(conflict.originalURL, withItemAt: url)
-                } else if renamex_np(url.path, conflict.originalURL.path, UInt32(RENAME_EXCL)) != 0 {
+                try await prepare(conflict.originalFileName)
+                let flags = conflict.originalExists ? 0 : UInt32(RENAME_EXCL)
+                if renamex_np(url.path, conflict.originalURL.path, flags) != 0 {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             case .original:

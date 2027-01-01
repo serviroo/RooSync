@@ -1,6 +1,9 @@
 package model
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -79,6 +82,9 @@ func TestRooIndexRebuild(t *testing.T) {
 			select {
 			case name := <-rescan:
 				must(t, equalContents(disk, name, []byte("unique rebuilt bytes")))
+				if winner.ModifiedBy == local.ModifiedBy && strings.Contains(name, "-"+local.ModifiedBy.String()) {
+					t.Fatal("same writer was given an ownership label", name)
+				}
 				t.Logf("peer delete=%t, conflict %s retained exact rebuilt bytes", winner.Deleted, name)
 			default:
 				t.Fatalf("lost rebuilt bytes, keep index generations independent: local %v peer %v", local.Version, peer.Version)
@@ -319,6 +325,111 @@ func TestRooIndexRebuildNames(t *testing.T) {
 	}
 }
 
+func TestRooIndexRebuildHistory(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		for _, change := range []string{"permissions", "content", "revert", "reset"} {
+			t.Run(fmt.Sprintf("%t/%s", legacy, change), func(t *testing.T) {
+				m, f := setupSendReceiveFolder(t)
+				disk := f.Filesystem()
+				f.IgnorePerms = false
+				f.MaxConflicts = 1
+				const old = "note.sync-conflict-20250101-010101-ABCDEFG"
+				writeFile(t, disk, old, []byte("older conflict"))
+				writeFile(t, disk, "note", []byte("X"))
+				must(t, f.scanSubdirs(t.Context(), nil))
+				base, _ := m.testCurrentFolderFile(f.ID, "note")
+				if legacy {
+					base.Version = protocol.Vector{}.Update(myID.Short())
+					must(t, f.updateLocalsFromScanning([]protocol.FileInfo{base}))
+				}
+				peer, remote := setupSendReceiveFolder(t)
+				remote.model.id, remote.shortID = device1, device1.Short()
+				must(t, remote.updateLocalsFromPulling([]protocol.FileInfo{base}))
+				writeFile(t, remote.Filesystem(), "note", []byte("new Y"))
+				must(t, remote.scanSubdirs(t.Context(), nil))
+				incoming, _ := peer.testCurrentFolderFile(remote.ID, "note")
+				incoming = prepareFileInfoForIndex(incoming)
+				switch change {
+				case "reset":
+					must(t, f.db.DropFolder(f.ID))
+					must(t, f.scanSubdirs(t.Context(), nil))
+				case "content", "revert":
+					writeFile(t, disk, "note", []byte("unique"))
+					must(t, f.scanSubdirs(t.Context(), nil))
+					if change == "revert" {
+						writeFile(t, disk, "note", []byte("X"))
+						must(t, f.scanSubdirs(t.Context(), nil))
+					}
+				}
+				for _, mode := range []fs.FileMode{0600, 0400} {
+					must(t, disk.Chmod("note", mode))
+					must(t, f.scanSubdirs(t.Context(), nil))
+				}
+				cur, _ := m.testCurrentFolderFile(f.ID, "note")
+				if !incoming.Version.Concurrent(cur.Version) {
+					t.Fatal("missing concurrent edits")
+				}
+				tmp := fs.TempName("note")
+				writeFile(t, disk, tmp, []byte("new Y"))
+				rescan := make(chan string, 1)
+				must(t, f.performFinish(incoming, cur, true, tmp, make(chan dbUpdateJob, 1), rescan))
+				must(t, equalContents(disk, "note", []byte("new Y")))
+				if change == "permissions" {
+					if len(rescan) != 0 {
+						t.Error("permission-only edit displaced a real conflict")
+					}
+					must(t, equalContents(disk, old, []byte("older conflict")))
+				} else {
+					want := "X"
+					if change == "content" {
+						want = "unique"
+					}
+					select {
+					case saved := <-rescan:
+						must(t, equalContents(disk, saved, []byte(want)))
+					default:
+						t.Fatal("lost independent content")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRooIndexRebuildReadOnlyRetry(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	disk := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+	f.mtimefs = disk
+	f.IgnorePerms = false
+	writeFile(t, disk, "source", []byte("new"))
+	writeFile(t, disk, "target", []byte("old"))
+	must(t, f.scanSubdirs(t.Context(), nil))
+	source, ok := m.testCurrentFolderFile(f.ID, "source")
+	if !ok {
+		t.Fatal("missing source")
+	}
+	deleted := source
+	deleted.SetDeleted(device1.Short())
+	target := source
+	target.Name, target.Permissions, target.NoPermissions = "target", 0444, false
+	target.Version = protocol.Vector{}.Update(device1.Short())
+	updates, scan := make(chan dbUpdateJob, 2), make(chan string, 1)
+	rename := func() error { return f.renameFile(source, deleted, target, updates, scan) }
+	writeFile(t, disk, ".stignore", []byte("*.sync-conflict-*"))
+	if err := rename(); !errors.Is(err, errRooConflictTarget) || len(updates)+len(scan) != 0 {
+		t.Fatal("wanted conflict policy refusal", err)
+	}
+	must(t, equalContents(disk, "source", []byte("new")))
+	must(t, equalContents(disk, "target", []byte("old")))
+	must(t, disk.Remove(".stignore"))
+	must(t, rename())
+	if len(scan) != 1 || len(updates) != 2 {
+		t.Fatal("incomplete retry")
+	}
+	must(t, equalContents(disk, <-scan, []byte("old")))
+	must(t, equalContents(disk, "target", []byte("new")))
+}
+
 func TestRooIndexRebuildConflictPolicy(t *testing.T) {
 	m, f := setupSendReceiveFolder(t)
 	disk := f.Filesystem()
@@ -370,17 +481,62 @@ func TestRooIndexRebuildConflictPolicy(t *testing.T) {
 	}
 }
 
+func TestRooIndexRebuildRestore(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	f.RawModTimeWindowS = 5
+	f.modTimeWindow = f.ModTimeWindow()
+	m.folderCfgs[f.ID] = f.FolderConfiguration
+	disk := f.Filesystem()
+	const name = ".syncthing"
+	writeFile(t, disk, name, []byte("winner"))
+	now := time.Now().Truncate(2 * time.Second)
+	must(t, disk.Chtimes(name, now, now))
+	early, err := m.RooCheckConflictCandidate(f.ID, f.Path, name)
+	must(t, err)
+	must(t, f.scanSubdirs(t.Context(), nil))
+	prior, ok := m.testCurrentFolderFile(f.ID, name)
+	if !ok {
+		t.Fatal("missing original")
+	}
+	if early == 0 || protocol.ModTimeEqual(time.Unix(early, 0), prior.ModTime(), f.modTimeWindow) {
+		t.Error("first scan between review and restore can hide the replacement")
+	}
+	physical := now.Add(6 * time.Second)
+	must(t, m.sdb.PutMtime(f.ID, name, physical, prior.ModTime()))
+	stamp, err := m.RooCheckConflictCandidate(f.ID, f.Path, name)
+	must(t, err)
+	modified := time.Unix(stamp, 0)
+	if modified.Equal(physical) || protocol.ModTimeEqual(modified, prior.ModTime(), f.modTimeWindow) {
+		t.Fatal("restore indistinguishable from indexed file")
+	}
+	writeFile(t, disk, name, []byte("unique"))
+	must(t, disk.Chtimes(name, modified, modified))
+	must(t, f.scanSubdirs(t.Context(), nil))
+	first, ok := m.testCurrentFolderFile(f.ID, name)
+	if !ok || bytes.Equal(first.BlocksHash, prior.BlocksHash) || !first.Version.GreaterEqual(prior.Version) || first.Version.Equal(prior.Version) {
+		t.Fatal("restore not indexed")
+	}
+	must(t, f.scanSubdirs(t.Context(), nil))
+	second, ok := m.testCurrentFolderFile(f.ID, name)
+	if !ok || !second.Version.Equal(first.Version) || !bytes.Equal(second.BlocksHash, first.BlocksHash) {
+		t.Fatal("restore unstable on rescan")
+	}
+}
+
 func TestRooIndexRebuildCandidate(t *testing.T) {
 	m, f := setupSendReceiveFolder(t)
 	disk := f.Filesystem()
 	writeFile(t, disk, ".stignore", []byte("!allowed/**\n(?d)* (conflict copy*)*"))
-	for _, name := range []string{".stversions/saved", ".syncthing.saved", "~syncthing~saved", "../saved", "note (conflict copy 2).md"} {
-		if err := m.RooCheckConflictCandidate(f.ID, f.Path, filepath.FromSlash(name)); err == nil {
+	for _, name := range []string{"a/../saved", "a//saved", "a/./saved", "/saved", ".stversions/saved", ".syncthing.saved", "~syncthing~saved", "../saved", "note (conflict copy 2).md"} {
+		if _, err := m.RooCheckConflictCandidate(f.ID, f.Path, filepath.FromSlash(name)); err == nil {
 			t.Fatalf("accepted unsafe Keep Both path %q", name)
 		}
 	}
-	must(t, m.RooCheckConflictCandidate(f.ID, disk.URI(), filepath.Join("allowed", "note (conflict copy).md")))
-	if err := m.RooCheckConflictCandidate(f.ID, "other", "note"); err == nil {
+	for _, name := range []string{"allowed/note (conflict copy).md", filepath.Join("allowed", "note (conflict copy).md")} {
+		_, err := m.RooCheckConflictCandidate(f.ID, disk.URI(), name)
+		must(t, err)
+	}
+	if _, err := m.RooCheckConflictCandidate(f.ID, "other", "note"); err == nil {
 		t.Fatal("accepted stale folder path")
 	}
 }

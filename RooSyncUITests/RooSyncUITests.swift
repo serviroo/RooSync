@@ -1064,22 +1064,22 @@ final class RooSyncUITests: XCTestCase {
 
     @MainActor
     func testConflictPreviewAndKeepMineVerifiesOriginalVersion() {
-        resolveConflictChoiceFixture(named: "Choice mine fixture.md", buttonPrefix: "conflict-keep-current-Choice mine fixture.sync-conflict-", expectedLabel: "Keep mine")
+        resolveConflictChoiceFixture(named: "Choice mine fixture.md", buttonPrefix: "conflict-keep-current-Choice mine fixture.sync-conflict-", expectedLabel: "Keep original")
     }
 
     @MainActor
     func testConflictPreviewAndKeepTheirsUsesAtomicReplacement() {
-        resolveConflictChoiceFixture(named: "Choice theirs fixture.md", buttonPrefix: "conflict-keep-current-Choice theirs fixture.sync-conflict-", expectedLabel: "Keep theirs")
+        resolveConflictChoiceFixture(named: "Choice theirs fixture.md", buttonPrefix: "conflict-keep-current-Choice theirs fixture.sync-conflict-", expectedLabel: "Keep original")
     }
 
     @MainActor
     func testRebuiltConflictKeepsMine() {
-        resolveConflictChoiceFixture(named: "Rebuilt.note.md", buttonPrefix: "conflict-keep-copy-version-Rebuilt.note.sync-conflict-", expectedLabel: "Keep mine")
+        resolveConflictChoiceFixture(named: "Rebuilt.note.md", buttonPrefix: "conflict-keep-copy-version-Rebuilt.note.sync-conflict-", expectedLabel: "Keep conflict copy")
     }
 
     @MainActor
     func testConflictPreviewAndReverseKeepMineUsesAtomicReplacement() {
-        resolveConflictChoiceFixture(named: "Reverse mine fixture.md", buttonPrefix: "conflict-keep-copy-version-Reverse mine fixture.sync-conflict-", expectedLabel: "Keep mine")
+        resolveConflictChoiceFixture(named: "Reverse mine fixture.md", buttonPrefix: "conflict-keep-copy-version-Reverse mine fixture.sync-conflict-", expectedLabel: "Keep conflict copy")
     }
 
     @MainActor
