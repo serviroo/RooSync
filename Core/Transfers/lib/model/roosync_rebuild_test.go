@@ -266,6 +266,7 @@ func TestRooIndexRebuildDisk(t *testing.T) {
 func TestRooIndexRebuildNames(t *testing.T) {
 	const old = ".sync-conflict-20261231-235959-ABCDEFG"
 	for _, tc := range []struct{ stem, ext string }{
+		{"", ".syncthing"},
 		{"note" + old, ""},
 		{"note" + old + "-fedcba9876543210", ""},
 		{"one.two" + old, ".md"},
@@ -280,7 +281,7 @@ func TestRooIndexRebuildNames(t *testing.T) {
 			disk := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
 			f.mtimefs = disk
 			f.MaxConflicts = 2
-			must(t, disk.MkdirAll(filepath.Dir(tc.stem), 0755))
+			must(t, disk.MkdirAll(filepath.Dir(tc.stem+tc.ext), 0755))
 			synctest.Test(t, func(t *testing.T) {
 				incoming := protocol.FileInfo{ModifiedBy: device1.Short()}
 				stamp := time.Now().Format(".sync-conflict-20060102-150405-") + incoming.ModifiedBy.String()
@@ -315,6 +316,72 @@ func TestRooIndexRebuildNames(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestRooIndexRebuildConflictPolicy(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	disk := f.Filesystem()
+	f.MaxConflicts = 1
+	writeFile(t, disk, "source", []byte("winner"))
+	writeFile(t, disk, "note.md", []byte("loser"))
+	must(t, f.scanSubdirs(t.Context(), nil))
+	cur, ok := m.testCurrentFolderFile(f.ID, "source")
+	if !ok {
+		t.Fatal("missing rename source")
+	}
+	deleted := cur
+	deleted.SetDeleted(device1.Short())
+	target := cur
+	target.Name = "note.md"
+	target.Version = protocol.Vector{}.Update(device1.Short())
+	target.ModifiedBy = device1.Short()
+	target.ModifiedS++
+	scan := make(chan string, 4)
+	updates := make(chan dbUpdateJob, 4)
+	rename := func() error { return f.renameFile(cur, deleted, target, updates, scan) }
+	writeFile(t, disk, ".stignore", []byte("#include rules"))
+	writeFile(t, disk, "rules", []byte("(?d)*.sync-conflict-*"))
+	if err := rename(); err == nil || fs.IsNotExist(err) || len(updates)+len(scan) != 0 {
+		t.Fatal("excluded conflict was not rejected before retiring the rename source", err)
+	}
+	must(t, equalContents(disk, "source", []byte("winner")))
+	must(t, equalContents(disk, "note.md", []byte("loser")))
+	const ignored = "note.sync-conflict-19991231-235959-ABCDEFG.md"
+	const malformed = "note.sync-conflict-19991231-235959-.md"
+	writeFile(t, disk, ignored, []byte("ignored"))
+	writeFile(t, disk, malformed, []byte("literal"))
+	writeFile(t, disk, "rules", []byte("(?d)"+ignored))
+	must(t, rename())
+	if len(scan) != 1 || len(updates) != 2 {
+		t.Fatal("rename retry did not complete both updates")
+	}
+	saved := <-scan
+	must(t, equalContents(disk, saved, []byte("loser")))
+	must(t, equalContents(disk, "note.md", []byte("winner")))
+	must(t, equalContents(disk, ignored, []byte("ignored")))
+	must(t, equalContents(disk, malformed, []byte("literal")))
+	if _, err := disk.Lstat("source"); !fs.IsNotExist(err) {
+		t.Fatal("rename left source behind", err)
+	}
+	must(t, f.scanSubdirs(t.Context(), nil))
+	if fi, ok := m.testCurrentFolderFile(f.ID, saved); !ok || fi.IsIgnored() || len(fi.BlocksHash) == 0 {
+		t.Fatal("saved conflict was not indexed")
+	}
+}
+
+func TestRooIndexRebuildCandidate(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	disk := f.Filesystem()
+	writeFile(t, disk, ".stignore", []byte("!allowed/**\n(?d)* (conflict copy*)*"))
+	for _, name := range []string{".stversions/saved", ".syncthing.saved", "~syncthing~saved", "../saved", "note (conflict copy 2).md"} {
+		if err := m.RooCheckConflictCandidate(f.ID, f.Path, filepath.FromSlash(name)); err == nil {
+			t.Fatalf("accepted unsafe Keep Both path %q", name)
+		}
+	}
+	must(t, m.RooCheckConflictCandidate(f.ID, disk.URI(), filepath.Join("allowed", "note (conflict copy).md")))
+	if err := m.RooCheckConflictCandidate(f.ID, "other", "note"); err == nil {
+		t.Fatal("accepted stale folder path")
 	}
 }
 

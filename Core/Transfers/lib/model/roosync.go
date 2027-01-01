@@ -8,9 +8,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/syncthing/syncthing/lib/build"
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/ignore"
+	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
@@ -144,9 +148,52 @@ func (f *sendReceiveFolder) rooInConflict(file, current protocol.FileInfo) bool 
 	return file.InConflictWith(current)
 }
 
-var rooConflictStamp = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}(-([A-Z2-7]{7})?(-[0-9a-f]{16})?)?$`)
+var errRooConflictTarget = errors.New("cannot complete conflicting rename")
+var rooConflictStamp = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}(-([A-Z2-7]{7}(-[0-9a-f]{16})?|[0-9a-f]{16}))?$`)
+
+func (m *model) RooCheckConflictCandidate(folder, root, name string) error {
+	m.mut.RLock()
+	cfg, ok := m.folderCfgs[folder]
+	matcher := m.folderIgnores[folder]
+	err := m.checkFolderRunningRLocked(folder)
+	m.mut.RUnlock()
+	if err != nil {
+		return err
+	}
+	if !ok || matcher == nil || root == "" {
+		return ErrFolderNotRunning
+	}
+	disk := cfg.Filesystem()
+	if filepath.Clean(cfg.Path) != filepath.Clean(root) && filepath.Clean(disk.URI()) != filepath.Clean(root) {
+		return errors.New("folder changed; reopen it before resolving conflicts")
+	}
+	return rooCheckConflictPath(disk, matcher, name)
+}
+
+func rooCheckConflictPath(disk fs.Filesystem, active *ignore.Matcher, name string) error {
+	if !utf8.ValidString(name) || !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." ||
+		osutil.NativeFilename(osutil.NormalizedFilename(name)) != name {
+		return errors.New("invalid or unnormalized conflict path")
+	}
+	if build.IsWindows {
+		if err := fs.WindowsInvalidFilename(name); err != nil {
+			return err
+		}
+	}
+	current := ignore.New(disk)
+	if err := current.Load(".stignore"); err != nil && !fs.IsNotExist(err) {
+		return fmt.Errorf("cannot verify conflict ignore rules: %v", err)
+	}
+	if active.Match(name).IsIgnored() || current.Match(name).IsIgnored() {
+		return fmt.Errorf("conflict copy %q is excluded from scanning; check folder ignore rules", name)
+	}
+	return nil
+}
 
 func rooConflictExt(base string) string {
+	if base == ".syncthing" {
+		return base
+	}
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	if stem == "" || stem == "." || stem == ".." || fs.IsInternal(strings.ToLower(stem)) || strings.HasPrefix(ext, ".sync-conflict-") {
@@ -166,7 +213,10 @@ func (f *sendReceiveFolder) rooRenameConflict(name string, incoming, current pro
 		}
 	}
 	for {
-		dest := conflictName(name, modifier)
+		dest := conflictName(name, strings.TrimPrefix(modifier, "-"))
+		if err := rooCheckConflictPath(f.mtimefs, f.ignores, dest); err != nil {
+			return "", err
+		}
 		err := fs.RenameNoReplace(f.mtimefs, name, dest)
 		if !fs.IsExist(err) {
 			return dest, err

@@ -1721,6 +1721,9 @@ printf 'replacement copy bytes\n' > "$WORK/data-three/copy.sync-conflict-2026121
 printf 'both original bytes\n' > "$WORK/data-three/both.txt"
 printf 'both conflict bytes\n' > "$WORK/data-three/both.sync-conflict-20261210-120002-ZZZZZZZ.txt"
 printf 'preexisting collision bytes\n' > "$WORK/data-three/both (conflict copy).txt"
+NESTED="zz.sync-conflict-20261210-120003-ABCDEFG.sync-conflict-20261210-120004"
+printf 'nested loser\n' > "$WORK/data-three/$NESTED"
+printf 'unrelated\n' > "$WORK/data-three/zz (conflict copy)"
 DRV click "More actions for folder folder-three" || { DRV dump; fail "no overflow menu for folder-three"; }
 sleep 1
 DRV click "Rescan folder-three" || fail "could not click Rescan folder-three"
@@ -1735,6 +1738,8 @@ DRV click "Keep theirs copy.sync-conflict-20261210-120001-$CONFLICT_ALPHA_SHORT.
 sleep 2
 DRV click "Keep both both.sync-conflict-20261210-120002-ZZZZZZZ.txt" || { DRV dump; fail "no physical Keep both action for the unknown-modifier conflict"; }
 sleep 2
+DRV click "Keep both $NESTED" || { DRV dump; fail "could not keep the nested conflict"; }
+DRV wait_text "No conflicts left in this folder." 15 || { DRV dump; fail "nested resolution left a conflict"; }
 DRV click "Close" || fail "could not close the conflicts modal"
 sleep 1
 grep -q "mine original bytes" "$WORK/data-three/original.txt" || fail "Keep mine replaced the original bytes"
@@ -1745,6 +1750,9 @@ grep -q "both original bytes" "$WORK/data-three/both.txt" || fail "Keep both cha
 grep -q "preexisting collision bytes" "$WORK/data-three/both (conflict copy).txt" || fail "Keep both overwrote the pre-existing collision copy"
 grep -q "both conflict bytes" "$WORK/data-three/both (conflict copy 2).txt" || fail "Keep both did not use a collision-safe copy name"
 [ ! -e "$WORK/data-three/both.sync-conflict-20261210-120002-ZZZZZZZ.txt" ] || fail "unknown conflict file remained after Keep both"
+grep -Fxq 'nested loser' "$WORK/data-three/zz.sync-copy-20261210-120003-ABCDEFG (conflict copy)" || fail "nested conflict did not retire both markers"
+grep -Fxq 'unrelated' "$WORK/data-three/zz (conflict copy)" || fail "nested conflict changed an unrelated file"
+[ ! -e "$WORK/data-three/$NESTED" ] || fail "nested conflict remained after Keep both"
 
 if ! DRV click "Ignore patterns for folder-three" 2>/dev/null; then
 	DRV click "More actions for folder folder-three" || { DRV dump; fail "overflow menu for folder-three missing the second time"; }

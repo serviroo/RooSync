@@ -101,6 +101,7 @@ final class SyncStore {
     private(set) var uploadBytesPerSecond: Double = 0
     private(set) var downloadBytesPerSecond: Double = 0
     private(set) var cachedConflicts: [String: [ConflictFile]] = [:]
+    @ObservationIgnored private var resolvingConflicts: Set<URL> = []
     private(set) var transferSnapshots: [String: TransferSnapshot] = [:]
     private(set) var activities: [ActivityEntry] = []
     private(set) var shareInboxPendingCount = 0
@@ -1606,9 +1607,9 @@ final class SyncStore {
                     }
                 }
                 if action == 0 { continue }
-                let name = withUnsafePointer(to: &rawName) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
-                }
+                guard let name = withUnsafePointer(to: &rawName, { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(validatingCString: $0) }
+                }) else { continue }
                 let childPath = current.path.hasSuffix("/") ? current.path + name : current.path + "/" + name
                 if action == 1 {
                     stack.append((childPath, current.depth + 1))
@@ -1768,56 +1769,80 @@ final class SyncStore {
     }
 
     func resolve(_ conflict: ConflictFile, choice: ConflictChoice, folderID: String) async throws {
+        let paths: Set<URL> = [conflict.url, conflict.originalURL]
+        guard resolvingConflicts.isDisjoint(with: paths) else { throw SyncStoreError.conflictChanged }
+        resolvingConflicts.formUnion(paths)
+        defer { resolvingConflicts.subtract(paths) }
         try await ensureCoreRunning()
         let snapshotFolders = folders
         let url = conflict.url
-        let snapshot = conflict
-        try await Task.detached {
-            try Self.validateConflict(url, folderID: folderID, folders: snapshotFolders)
-            let current = ConflictFile(url: url, includeDigests: true)
-            guard current.conflictSignature != nil,
-                  current.conflictSignature == snapshot.conflictSignature,
-                  current.originalExists == snapshot.originalExists,
-                  (!current.originalExists || current.originalSignature != nil),
-                  current.originalSignature == snapshot.originalSignature else {
-                throw SyncStoreError.conflictChanged
+        let checkCandidate = api.checkConflictCandidate
+        let resolution = Task.detached {
+            func validate() throws {
+                try Self.validateConflict(url, folderID: folderID, folders: snapshotFolders)
+                let current = ConflictFile(url: url, includeDigests: true)
+                guard current.conflictSignature != nil,
+                      current.conflictSignature == conflict.conflictSignature,
+                      current.originalExists == conflict.originalExists,
+                      (!current.originalExists || current.originalSignature != nil),
+                      current.originalSignature == conflict.originalSignature else {
+                    throw SyncStoreError.conflictChanged
+                }
+                try Self.validateOriginal(current.originalURL, folderID: folderID, folders: snapshotFolders)
+                try Task.checkCancellation()
             }
-            try Self.validateOriginal(current.originalURL, folderID: folderID, folders: snapshotFolders)
+            try validate()
             let fileManager = FileManager.default
             switch choice {
             case .both:
-                let parent = url.deletingLastPathComponent()
-                var candidate = parent.appendingPathComponent("\(current.originalName) (conflict copy)\(current.extensionSuffix)")
-                var suffix = 2
-                while true {
-                    var linked = false
-                    do {
-                        try fileManager.linkItem(at: url, to: candidate)
-                        linked = true
-                        try fileManager.removeItem(at: url)
-                        break
-                    } catch {
-                        if linked {
-                            try? fileManager.removeItem(at: candidate)
-                            throw error
-                        }
-                        guard fileManager.fileExists(atPath: candidate.path), suffix < 100 else { throw error }
-                        candidate = parent.appendingPathComponent("\(current.originalName) (conflict copy \(suffix))\(current.extensionSuffix)")
-                        suffix += 1
-                    }
+                guard let folder = snapshotFolders.first(where: { $0.id == folderID }) else { throw SyncStoreError.invalidConflictName }
+                let root = URL(fileURLWithPath: folder.path).standardizedFileURL.path
+                let parent = url.standardizedFileURL.deletingLastPathComponent()
+                let directory = parent.path
+                guard directory == root || directory.hasPrefix(root + "/") else { throw SyncStoreError.invalidConflictName }
+                let prefix = directory == root ? "" : String(directory.dropFirst(root.count + 1)) + "/"
+                func reservedNames() throws -> Set<String> {
+                    Set(try fileManager.contentsOfDirectory(atPath: parent.path).compactMap { sibling in
+                        guard let parts = parseConflictNameDetails(sibling) else { return nil }
+                        return (parts.originalName + parts.extensionSuffix).lowercased()
+                    })
                 }
+                var reserved = try reservedNames()
+                for index in 1..<100 {
+                    let number = index == 1 ? "" : " \(index)"
+                    let leaf = "\(conflict.originalName) (conflict copy\(number))\(conflict.extensionSuffix)"
+                        .replacingOccurrences(of: ".sync-conflict-", with: ".sync-copy-", options: .literal)
+                    let candidate = parent.appendingPathComponent(leaf)
+                    var stat = Darwin.stat()
+                    if Darwin.lstat(candidate.path, &stat) == 0 { continue }
+                    guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                    if reserved.contains(leaf.lowercased()) { continue }
+                    try await checkCandidate(folder, prefix + leaf)
+                    reserved = try reservedNames()
+                    try validate()
+                    if reserved.contains(leaf.lowercased()) { continue }
+                    if renamex_np(url.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return }
+                    guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                }
+                throw POSIXError(.EEXIST)
             case .copy:
-                if current.originalExists {
-                    _ = try fileManager.replaceItemAt(current.originalURL, withItemAt: url)
-                } else {
-                    try fileManager.moveItem(at: url, to: current.originalURL)
+                if conflict.originalExists {
+                    _ = try fileManager.replaceItemAt(conflict.originalURL, withItemAt: url)
+                } else if renamex_np(url.path, conflict.originalURL.path, UInt32(RENAME_EXCL)) != 0 {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             case .original:
-                guard current.originalExists else { throw SyncStoreError.conflictChanged }
+                guard conflict.originalExists else { throw SyncStoreError.conflictChanged }
                 try fileManager.removeItem(at: url)
             }
-        }.value
+        }
+        try await withTaskCancellationHandler {
+            try await resolution.value
+        } onCancel: {
+            resolution.cancel()
+        }
         cachedConflicts[folderID]?.removeAll { $0.url == url }
+        lastConflictScanSequences.removeValue(forKey: folderID)
         conflictCounts[folderID] = cachedConflicts[folderID]?.count ?? 0
         recordActivity(
             id: "conflict-\(UUID().uuidString)",
@@ -1827,8 +1852,12 @@ final class SyncStore {
             detail: "Chose \(choice == .both ? "both versions" : choice == .copy ? "the conflict copy" : "the original").",
             action: "Open folder"
         )
-        try await api.scan(folderID)
-        scheduleConflictScanIfNeeded(force: true)
+        defer { scheduleConflictScanIfNeeded(force: true) }
+        do {
+            try await api.scan(folderID)
+        } catch {
+            throw SyncStoreError.conflictRescan(error.localizedDescription)
+        }
     }
 
     nonisolated private static func validateOriginal(_ url: URL, folderID: String, folders: [SyncthingFolder]) throws {
@@ -3005,9 +3034,11 @@ struct ConflictNameDetails: Equatable, Sendable {
 
 func parseConflictNameDetails(_ name: String) -> ConflictNameDetails? {
     guard !name.hasPrefix(".syncthing."), !name.hasPrefix("~syncthing~"),
-          let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
+          !name.utf8.contains(47), !name.utf8.contains(92),
+          !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+          let marker = name.range(of: ".sync-conflict-", options: [.backwards, .literal]) else { return nil }
     let suffix = name[marker.upperBound...]
-    let extensionStart = suffix.firstIndex(of: ".")
+    let extensionStart = suffix.utf8.firstIndex(of: 0x2E)
     let metadata = extensionStart.map { suffix[..<$0] } ?? suffix
     let metaBytes = Array(metadata.utf8)
     guard metaBytes.count >= 15, metaBytes[8] == 0x2D else { return nil }
@@ -3027,10 +3058,12 @@ func parseConflictNameDetails(_ name: String) -> ConflictNameDetails? {
     let fileExtension = extensionStart.map { String(suffix[$0...]) } ?? ""
     let originalName = String(name[..<marker.lowerBound])
     let internalNames: Set<String> = [".stfolder", ".stversions", ".stignore"]
+    if originalName.isEmpty && fileExtension == ".syncthing" {
+        return ConflictNameDetails(originalName: fileExtension, extensionSuffix: "", modifierID: modifier)
+    }
+    let leaf = originalName + fileExtension
     guard !originalName.isEmpty, originalName != ".", originalName != "..",
-          !originalName.contains("/"), !originalName.contains("\\"),
-          !internalNames.contains(originalName.lowercased()),
-          !originalName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+          !internalNames.contains(leaf.lowercased()), !leaf.hasPrefix(".syncthing."), !leaf.hasPrefix("~syncthing~") else { return nil }
     return ConflictNameDetails(originalName: originalName, extensionSuffix: fileExtension, modifierID: modifier)
 }
 
@@ -3205,6 +3238,7 @@ private enum SyncStoreError: LocalizedError {
     case invalidDeviceID
     case staleTransferState
     case conflictChanged
+    case conflictRescan(String)
     case offerChanged
 
     var errorDescription: String? {
@@ -3225,6 +3259,7 @@ private enum SyncStoreError: LocalizedError {
         case .invalidDeviceID: "This is not a valid Syncthing device ID."
         case .staleTransferState: "Transfer state is stale. Wait for a fresh update before changing priority."
         case .conflictChanged: "One of these versions changed after the preview. RooSync did not replace it."
+        case .conflictRescan(let reason): "Conflict resolved. Rescan the folder: \(reason)"
         case .offerChanged: "This folder offer changed. Review the pending shares again."
         }
     }

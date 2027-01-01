@@ -2757,6 +2757,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "fd-lock",
+ "libc",
  "qrcode",
  "rfd",
  "rustls",

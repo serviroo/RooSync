@@ -169,16 +169,21 @@ fn conflict_parts(name: &str) -> Option<(ConflictParts, usize, usize)> {
     let (start, end) = conflict_token_len(name)?;
     let stem = &name[..start];
     let ext = &name[end..];
-    if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\\']) || stem.chars().any(char::is_control) {
+    if (stem.is_empty() && ext != ".syncthing") || stem == "." || stem == ".." || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
         return None;
     }
-    let lower = stem.to_ascii_lowercase();
-    if lower == ".stfolder" || lower == ".stversions" || lower == ".stignore" {
+    let original_name = format!("{}{}", stem, ext);
+    if matches!(original_name.to_ascii_lowercase().as_str(), ".stfolder" | ".stversions" | ".stignore")
+        || original_name.starts_with(".syncthing.") || original_name.starts_with("~syncthing~") {
         return None;
     }
     let token = &name[start + ".sync-conflict-".len()..end];
-    let modifier = token.split('-').nth(2).unwrap_or("").to_string();
-    Some((ConflictParts { original_name: format!("{}{}", stem, ext), modifier }, start, end))
+    let modifier = token.get(16..).unwrap_or("");
+    let modifier = match modifier.split_once('-') {
+        Some((id, hash)) if id.len() == 7 && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => id,
+        _ => modifier,
+    };
+    Some((ConflictParts { original_name, modifier: modifier.into() }, start, end))
 }
 
 fn conflict_token_len(name: &str) -> Option<(usize, usize)> {
@@ -220,13 +225,13 @@ fn conflict_token_len(name: &str) -> Option<(usize, usize)> {
 }
 
 fn conflict_file_for_path(path: &std::path::Path) -> Option<ConflictFile> {
-    let name = path.file_name()?.to_string_lossy().to_string();
+    let name = path.file_name()?.to_str()?.to_string();
     let (parts, _, _) = conflict_parts(&name)?;
-    let original_path = path.parent()?.join(&parts.original_name).to_string_lossy().to_string();
+    let original_path = path.parent()?.join(&parts.original_name).to_str()?.to_string();
     let metadata = std::fs::symlink_metadata(path).ok()?;
     let original_metadata = std::fs::symlink_metadata(&original_path).ok();
     Some(ConflictFile {
-        path: path.to_string_lossy().to_string(),
+        path: path.to_str()?.to_string(),
         name,
         original_path,
         modifier_id: parts.modifier,
@@ -251,7 +256,7 @@ pub fn scan_conflicts(folder_path: &str) -> Vec<ConflictFile> {
         for entry in entries.flatten() {
             let raw_name = entry.file_name();
             let name_bytes = raw_name.as_encoded_bytes();
-            if name_bytes == b".stversions" || name_bytes == b".stfolder" || name_bytes == b".stignore" {
+            if dir == std::path::Path::new(folder_path) && [".stversions", ".stfolder", ".stignore"].iter().any(|n| name_bytes.eq_ignore_ascii_case(n.as_bytes())) {
                 continue;
             }
             let file_type = match entry.file_type() {
@@ -320,8 +325,7 @@ pub fn conflict_copy_is_mine(modifier: &str, local_device_id: &str, remote_devic
 }
 
 fn validate_conflict_paths(folder_path: &str, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    if conflict_parts(&name).is_none() {
+    if path.file_name().and_then(|n| n.to_str()).and_then(conflict_parts).is_none() {
         return Err("the file is not a sync conflict copy".into());
     }
     let root_meta = std::fs::symlink_metadata(folder_path).map_err(|e| format!("could not inspect the folder: {}", e))?;
@@ -374,51 +378,105 @@ fn validate_original_path(folder_canon: &std::path::Path, original: &std::path::
 }
 
 
-fn move_file_without_overwrite(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
-    std::fs::hard_link(source, target).map_err(|e| format!("could not move the file without overwriting: {}", e))?;
-    std::fs::remove_file(source).map_err(|e| format!("could not remove the conflict copy after publishing it: {}", e))
+fn move_file_without_overwrite(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        let from = CString::new(source.as_os_str().as_encoded_bytes())?;
+        let to = CString::new(target.as_os_str().as_encoded_bytes())?;
+        #[cfg(target_os = "linux")]
+        let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        #[cfg(target_os = "macos")]
+        let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+        }
+        let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        if unsafe { MoveFileW(wide(source).as_ptr(), wide(target).as_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 fn replace_file_atomic(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
     std::fs::rename(source, target).map_err(|e| format!("could not replace the original atomically: {}", e))
 }
 
-pub fn resolve_conflict(folder_path: &str, expected: &ConflictFile, choice: ConflictChoice) -> Result<(), String> {
+pub fn resolve_conflict(folder_path: &str, expected: &ConflictFile, choice: ConflictChoice, check_candidate: impl Fn(&str) -> Result<(), String>) -> Result<(), String> {
     let conflict_path = std::path::Path::new(&expected.path);
-    validate_conflict_paths(folder_path, conflict_path)?;
     let folder_canon = std::fs::canonicalize(folder_path).map_err(|e| format!("could not resolve the folder path: {}", e))?;
-    let current = review_conflict(folder_path, &expected.path)?;
-    if current.conflict_digest != expected.conflict_digest || current.original_exists != expected.original_exists || current.original_digest != expected.original_digest {
-        return Err("the conflict changed while it was open; review it again".into());
-    }
-    let original = std::path::Path::new(&current.original_path);
-    validate_original_path(&folder_canon, original)?;
+    let original = std::path::Path::new(&expected.original_path);
+    let validate = || {
+        let current = review_conflict(folder_path, &expected.path)?;
+        if current.original_path != expected.original_path || current.conflict_digest != expected.conflict_digest
+            || current.original_exists != expected.original_exists || current.original_digest != expected.original_digest {
+            return Err("the conflict changed while it was open; review it again".into());
+        }
+        validate_original_path(&folder_canon, original)
+    };
+    validate()?;
     match choice {
         ConflictChoice::Both => {
+            use unicode_normalization::UnicodeNormalization;
             let parent = conflict_path.parent().ok_or("the conflict copy has no parent directory")?;
-            let original_name = original.file_name().and_then(|n| n.to_str()).ok_or("the original file name is invalid")?;
-            let stem = original_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(original_name);
-            let extension = original_name.rsplit_once('.').map(|(_, e)| format!(".{}", e)).unwrap_or_default();
-            let mut candidate = parent.join(format!("{} (conflict copy){}", stem, extension));
-            let mut counter = 2;
-            while candidate.exists() {
-                candidate = parent.join(format!("{} (conflict copy {}){}", stem, counter, extension));
-                counter += 1;
-                if counter > 100 {
-                    return Err("too many existing conflict copies to pick a new name".into());
+            let name = conflict_path.file_name().and_then(|n| n.to_str()).ok_or("invalid conflict name")?;
+            let (_, start, end) = conflict_parts(name).ok_or("invalid conflict name")?;
+            let (stem, ext) = if start == 0 { (".syncthing", "") } else { (&name[..start], &name[end..]) };
+            let key = |leaf: &str| leaf.nfc().collect::<String>().to_lowercase();
+            let reserved_names = || -> Result<_, String> {
+                let mut names = std::collections::HashSet::new();
+                for entry in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
+                    let name = entry.map_err(|e| e.to_string())?.file_name();
+                    if let Some((parts, _, _)) = name.to_str().and_then(conflict_parts) {
+                        names.insert(key(&parts.original_name));
+                    }
+                }
+                Ok(names)
+            };
+            let mut reserved = reserved_names()?;
+            for counter in 1..100 {
+                let number = if counter == 1 { String::new() } else { format!(" {}", counter) };
+                let leaf = format!("{} (conflict copy{}){}", stem, number, ext).replace(".sync-conflict-", ".sync-copy-");
+                let candidate = parent.join(&leaf);
+                if reserved.contains(&key(&leaf)) || candidate.symlink_metadata().is_ok() {
+                    continue;
+                }
+                let relative = candidate.strip_prefix(folder_path).ok().and_then(|p| p.to_str()).ok_or("invalid conflict path")?;
+                check_candidate(relative)?;
+                reserved = reserved_names()?;
+                validate()?;
+                if reserved.contains(&key(&leaf)) {
+                    continue;
+                }
+                match move_file_without_overwrite(conflict_path, &candidate) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("could not keep both versions: {}", e)),
                 }
             }
-            move_file_without_overwrite(conflict_path, &candidate).map_err(|e| format!("could not keep both versions: {}", e))
+            Err("too many existing conflict copies to pick a new name".into())
         }
         ConflictChoice::Copy => {
-            if current.original_exists {
+            if expected.original_exists {
                 replace_file_atomic(conflict_path, original)
             } else {
                 move_file_without_overwrite(conflict_path, original).map_err(|e| format!("could not restore the conflict copy: {}", e))
             }
         }
         ConflictChoice::Original => {
-            if !current.original_exists {
+            if !expected.original_exists {
                 return Err("the original file is missing".into());
             }
             std::fs::remove_file(conflict_path).map_err(|e| format!("could not remove the conflict copy: {}", e))

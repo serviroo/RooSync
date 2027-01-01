@@ -81,6 +81,7 @@ func (s *service) registerRooSyncTransfers(restMux *httprouter.Router) {
 	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/transfers", s.getRooSyncTransfers)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/network", s.postRooSyncNetwork)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/scan", s.postRooSyncScan)
+	restMux.HandlerFunc(http.MethodGet, "/rest/roosync/v1/conflict-candidate", s.getRooConflictCandidate)
 	restMux.HandlerFunc(http.MethodPatch, "/rest/roosync/v1/folder", s.patchRooSyncFolder)
 	restMux.HandlerFunc(http.MethodPost, "/rest/roosync/v1/accept-new", s.postRooNewOffer)
 }
@@ -339,6 +340,22 @@ func (s *service) postRooSyncNetwork(w http.ResponseWriter, r *http.Request) {
 		if retryService, ok := s.connectionsService.(rooRetryService); ok {
 			retryService.RooRetryOffline(request.Usable)
 		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *service) getRooConflictCandidate(w http.ResponseWriter, r *http.Request) {
+	checker, ok := s.model.(interface {
+		RooCheckConflictCandidate(folder, root, name string) error
+	})
+	if !ok {
+		http.Error(w, "conflict validation unavailable", http.StatusNotImplemented)
+		return
+	}
+	q := r.URL.Query()
+	if err := checker.RooCheckConflictCandidate(q.Get("folder"), q.Get("root"), q.Get("path")); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

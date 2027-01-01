@@ -921,6 +921,8 @@ LEGACY_MARKDOWN_CONTENT="Legacy timestamp-only conflict copy"
 LEGACY_EXTENSIONLESS_CONTENT="Legacy extensionless timestamp-only conflict copy"
 printf '%s\n' "$LEGACY_MARKDOWN_CONTENT" > "$APP_FOLDER/Legacy note.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.md"
 printf '%s\n' "$LEGACY_EXTENSIONLESS_CONTENT" > "$APP_FOLDER/Legacy extensionless.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP"
+printf 'nested bytes\n' > "$APP_FOLDER/Nested.sync-conflict-20261231-235959-ABCDEFG.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP"
+printf 'hidden bytes\n' > "$APP_FOLDER/.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.syncthing"
 ARCHIVED_CONFLICT_NAME="Archived note.sync-conflict-$LEGACY_CONFLICT_TIMESTAMP.md"
 mkdir -p "$APP_FOLDER/.stversions"
 printf '%s\n' "Archived conflict copy kept by versioning" > "$APP_FOLDER/.stversions/$ARCHIVED_CONFLICT_NAME"
@@ -1013,6 +1015,8 @@ grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Conflicted note (conf
 grep -Eq 'Edited on the (iPhone|Docker) peer' "$APP_FOLDER/Extensionless conflict (conflict copy)" || fail "The kept extensionless conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_MARKDOWN_CONTENT" "$APP_FOLDER/Legacy note (conflict copy).md" || fail "The kept legacy Markdown conflict copy has unexpected contents."
 grep -Fxq "$LEGACY_EXTENSIONLESS_CONTENT" "$APP_FOLDER/Legacy extensionless (conflict copy)" || fail "The kept legacy extensionless conflict copy has unexpected contents."
+grep -Fxq 'nested bytes' "$APP_FOLDER/Nested.sync-copy-20261231-235959-ABCDEFG (conflict copy)" || fail "Keep both lost the nested conflict."
+grep -Fxq 'hidden bytes' "$APP_FOLDER/.syncthing (conflict copy)" || fail "Keep both lost the hidden conflict."
 if find "$APP_FOLDER" -path "$APP_FOLDER/.stversions" -prune -o -type f -name '*sync-conflict-*' -print -quit | grep -q .; then
 	fail "A conflict file remained after choosing Keep both."
 fi

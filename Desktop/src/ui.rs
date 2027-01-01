@@ -383,7 +383,7 @@ enum Event {
     FirewallStatus(bool),
     ConflictCounts(HashMap<String, Vec<roosync::status::ConflictFile>>, Vec<ActivityItem>),
     ConflictsLoaded { folder_id: String, label: String, files: Vec<roosync::status::ConflictFile> },
-    ConflictResolved { folder_id: String, path: String },
+    ConflictResolved { folder_id: String, conflict: roosync::status::ConflictFile },
     IgnoresLoaded { id: String, label: String, text: String },
     LogsLoaded(Vec<String>),
     QrReady { url: String, invite: roosync::invite::Invite },
@@ -1644,13 +1644,17 @@ fn worker(rx: mpsc::Receiver<Command>, tx: mpsc::Sender<Event>, ctx: egui::Conte
                 });
             }
             Command::ResolveConflict { folder_id, folder_path, conflict, choice } => {
-                let outcome = roosync::status::resolve_conflict(&folder_path, &conflict, choice);
+                let outcome = roosync::status::resolve_conflict(&folder_path, &conflict, choice, |path| {
+                    use roosync::status::url_escape;
+                    request("GET", &format!("/rest/roosync/v1/conflict-candidate?folder={}&root={}&path={}",
+                        url_escape(&folder_id), url_escape(&folder_path), url_escape(path)), None)
+                });
                 if let Err(e) = outcome {
                     send(&tx, Event::Message(e));
                 } else {
-                    send(&tx, Event::ConflictResolved { folder_id: folder_id.clone(), path: conflict.path.clone() });
-                    if let Ok(client) = roosync::syncconfig::open_cached_syncthing() {
-                        let _ = client.do_request("POST", &format!("/rest/roosync/v1/scan?folder={}", roosync::status::url_escape(&folder_id)), None);
+                    send(&tx, Event::ConflictResolved { folder_id: folder_id.clone(), conflict });
+                    if let Err(e) = request("POST", &format!("/rest/roosync/v1/scan?folder={}", roosync::status::url_escape(&folder_id)), None) {
+                        send(&tx, Event::Message(format!("Conflict resolved. Rescan the folder: {}", e)));
                     }
                 }
                 caches.scan_seqs.insert(folder_id, -1);
@@ -2045,12 +2049,12 @@ impl RoosyncApp {
                     self.modal = Modal::Conflicts { folder_id, label };
                     self.waiting_since = None;
                 }
-                Event::ConflictResolved { folder_id, path } => {
+                Event::ConflictResolved { folder_id, conflict } => {
                     if let Some(files) = self.conflict_files.get_mut(&folder_id) {
-                        files.retain(|file| file.path != path);
-                    }
-                    if let Some(row) = self.state.folders.iter_mut().find(|row| row.id == folder_id) {
-                        row.conflict_count = row.conflict_count.saturating_sub(1);
+                        files.retain(|file| *file != conflict);
+                        if let Some(row) = self.state.folders.iter_mut().find(|row| row.id == folder_id) {
+                            row.conflict_count = files.len();
+                        }
                     }
                 }
                 Event::IgnoresLoaded { id, label, text } => {
