@@ -326,7 +326,7 @@ fn launch_agent_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn plutil_extract(path: &PathBuf, key: &str, format: &str) -> Result<String, String> {
+fn plutil_extract(path: &std::path::Path, key: &str, format: &str) -> Result<String, String> {
     let output = Command::new("/usr/bin/plutil")
         .args(["-extract", key, format, "-o", "-"])
         .arg(path)
@@ -343,7 +343,7 @@ fn plutil_extract(path: &PathBuf, key: &str, format: &str) -> Result<String, Str
 }
 
 #[cfg(target_os = "macos")]
-fn plist_matches_this_copy(path: &PathBuf) -> Result<bool, String> {
+fn plist_matches_this_copy(path: &std::path::Path) -> Result<bool, String> {
     let label = plutil_extract(path, "Label", "raw")?;
     if label.trim() != "com.roosync.agent" {
         return Ok(false);

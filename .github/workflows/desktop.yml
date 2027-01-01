@@ -36,7 +36,7 @@ jobs:
       - run: cargo test --manifest-path Desktop/Cargo.toml --locked
         if: runner.os == 'Linux'
       - run: cargo clippy --manifest-path Desktop/Cargo.toml --locked --all-targets -- -D warnings
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || runner.os == 'macOS'
       - run: ./Desktop/target/debug/roosync help
         if: runner.os != 'Windows'
       - run: ./Desktop/target/debug/roosync.exe help
