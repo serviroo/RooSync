@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"regexp"
 
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
@@ -141,9 +142,12 @@ func (f *sendReceiveFolder) rooInConflict(file, current protocol.FileInfo) bool 
 	return file.InConflictWith(current)
 }
 
-func (f *sendReceiveFolder) rooRenameConflict(name, author string, current protocol.FileInfo) (string, error) {
+var rooConflictStamp = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}(-([A-Z2-7]{7})?(-[0-9a-f]{16})?)?$`)
+
+func (f *sendReceiveFolder) rooRenameConflict(name string, incoming, current protocol.FileInfo) (string, error) {
+	author := incoming.ModifiedBy.String()
 	modifier := author
-	if rooUsesIndexWriter(current) {
+	if rooUsesIndexWriter(incoming) || rooUsesIndexWriter(current) {
 		if len(current.BlocksHash) >= 8 {
 			modifier = fmt.Sprintf("%s-%x", author, current.BlocksHash[:8])
 		} else {
@@ -152,23 +156,10 @@ func (f *sendReceiveFolder) rooRenameConflict(name, author string, current proto
 	}
 	for {
 		dest := conflictName(name, modifier)
-		reserved, err := f.mtimefs.OpenFile(dest, fs.OptCreate|fs.OptExclusive|fs.OptWriteOnly, 0o600)
-		if fs.IsExist(err) {
-			modifier = fmt.Sprintf("%s-%016x", author, uint64(protocol.NewIndexID()))
-			continue
+		err := fs.RenameNoReplace(f.mtimefs, name, dest)
+		if !fs.IsExist(err) {
+			return dest, err
 		}
-		if err != nil {
-			return "", err
-		}
-		if err = reserved.Close(); err == nil {
-			err = f.mtimefs.Rename(name, dest)
-		}
-		if err != nil {
-			if cleanupErr := f.mtimefs.Remove(dest); cleanupErr != nil {
-				return "", errors.Join(err, cleanupErr)
-			}
-			return "", err
-		}
-		return dest, nil
+		modifier = fmt.Sprintf("%s-%016x", author, uint64(protocol.NewIndexID()))
 	}
 }

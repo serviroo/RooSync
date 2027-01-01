@@ -1,10 +1,14 @@
 package model
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 
+	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
@@ -114,91 +118,241 @@ func TestRooIndexRebuildCopies(t *testing.T) {
 		t.Fatal("missing predecessor")
 	}
 
-	var names []string
-	var copies []fs.Filesystem
-	for _, data := range []string{"X", "Z"} {
-		m, f := setupSendReceiveFolder(t)
-		disk := f.Filesystem()
-		writeFile(t, disk, path, []byte(data))
-		must(t, f.scanSubdirs(t.Context(), nil))
-		cur, ok := m.testCurrentFolderFile(f.ID, path)
-		if !ok {
-			t.Fatal("missing scan")
-		}
-		winner.ModifiedS = cur.ModifiedS + 1
-		tmp := fs.TempName(path)
-		writeFile(t, disk, tmp, []byte("new Y"))
-		rescan := make(chan string, 1)
-		synctest.Test(t, func(t *testing.T) {
-			must(t, f.performFinish(winner, cur, true, tmp, make(chan dbUpdateJob, 1), rescan))
+	for _, tc := range []struct {
+		name   string
+		legacy [2]bool
+	}{
+		{name: "direct"},
+		{name: "new-new"},
+		{"old-new", [2]bool{true, false}},
+		{"new-old", [2]bool{false, true}},
+		{"old-old", [2]bool{true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			incoming := winner
+			if tc.name != "direct" {
+				incoming = prepareFileInfoForIndex(winner)
+			}
+			var names []string
+			var copies []fs.Filesystem
+			for i, data := range []string{"X", "Z"} {
+				m, f := setupSendReceiveFolder(t)
+				if i == 1 {
+					f.model.id, f.shortID = device2, device2.Short()
+				}
+				disk := f.Filesystem()
+				writeFile(t, disk, path, []byte(data))
+				must(t, f.scanSubdirs(t.Context(), nil))
+				cur, ok := m.testCurrentFolderFile(f.ID, path)
+				if !ok {
+					t.Fatal("missing scan")
+				}
+				if tc.legacy[i] {
+					cur.Version = protocol.Vector{}.Update(cur.ModifiedBy)
+					must(t, f.updateLocalsFromScanning([]protocol.FileInfo{cur}))
+				}
+				incoming.ModifiedS = cur.ModifiedS + 1
+				tmp := fs.TempName(path)
+				writeFile(t, disk, tmp, []byte("new Y"))
+				rescan := make(chan string, 1)
+				synctest.Test(t, func(t *testing.T) {
+					must(t, f.performFinish(incoming, cur, true, tmp, make(chan dbUpdateJob, 1), rescan))
+				})
+				must(t, equalContents(disk, path, []byte("new Y")))
+				select {
+				case name := <-rescan:
+					names = append(names, name)
+					copies = append(copies, disk)
+					must(t, equalContents(disk, name, []byte(data)))
+				default:
+					t.Fatal("missing conflict", data)
+				}
+			}
+			if names[0] == names[1] {
+				t.Fatalf("X and Z have the same conflict path %q", names[0])
+			}
+			writeFile(t, copies[0], names[1], []byte("Z"))
+			writeFile(t, copies[1], names[0], []byte("X"))
+			for _, disk := range copies {
+				must(t, equalContents(disk, names[0], []byte("X")))
+				must(t, equalContents(disk, names[1], []byte("Z")))
+			}
 		})
-		must(t, equalContents(disk, path, []byte("new Y")))
-		select {
-		case name := <-rescan:
-			names = append(names, name)
-			copies = append(copies, disk)
-			must(t, equalContents(disk, name, []byte(data)))
-		default:
-			t.Fatal("missing conflict", data)
-		}
-	}
-	if names[0] == names[1] {
-		t.Fatalf("X and Z have the same conflict path %q", names[0])
-	}
-	writeFile(t, copies[0], names[1], []byte("Z"))
-	writeFile(t, copies[1], names[0], []byte("X"))
-	for _, disk := range copies {
-		must(t, equalContents(disk, names[0], []byte("X")))
-		must(t, equalContents(disk, names[1], []byte("Z")))
 	}
 }
 
-func TestRooIndexRebuildLegacy(t *testing.T) {
-	m, f := setupSendReceiveFolder(t)
-	const old = protocol.IndexID(12345)
-	must(t, f.db.SetIndexID(f.ID, protocol.LocalDeviceID, old))
-	must(t, f.db.SetIndexID(f.ID, device1, 54321))
-	legacy := protocol.FileInfo{Name: "note", ModifiedBy: myID.Short(), Version: protocol.Vector{}.Update(myID.Short()), BlocksHash: []byte("X")}
-	must(t, f.db.Update(f.ID, protocol.LocalDeviceID, []protocol.FileInfo{legacy}))
-	tombstone := protocol.FileInfo{Name: "expired"}
-	for i := 0; i < 20; i++ {
-		tombstone.SetDeleted(myID.Short())
-		must(t, f.db.Update(f.ID, protocol.LocalDeviceID, []protocol.FileInfo{tombstone}))
+func TestRooIndexRebuildDisk(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	root := t.TempDir()
+	disk := fs.NewFilesystem(fs.FilesystemTypeBasic, root, &fs.OptionDetectCaseConflicts{})
+	f.mtimefs = disk
+	f.MaxConflicts = 1
+	author := device1.Short().String()
+	current := protocol.FileInfo{
+		ModifiedBy: myID.Short(), Version: protocol.Vector{}.Update(device1.Short()), BlocksHash: []byte("12345678"),
 	}
-	previous, err := f.db.GetDeviceSequence(f.ID, protocol.LocalDeviceID)
-	must(t, err)
-	if previous <= 1 {
-		t.Fatal("expected prior sequence above remaining row")
+	scan := make(chan string, 1)
+	move := func(name string) error {
+		return f.moveForConflict(name, protocol.FileInfo{ModifiedBy: device1.Short()}, current, scan)
 	}
-	must(t, f.db.DropFilesNamed(f.ID, protocol.LocalDeviceID, []string{"expired"}))
-	observe := func() *protocol.ClusterConfig {
-		cc, _ := m.generateClusterConfig(device1)
-		if len(cc.Folders) != 1 || len(cc.Folders[0].Devices) != 2 {
-			t.Fatal("incomplete announcement")
-		}
-		for i, d := range cc.Folders[0].Devices {
-			if d.ID == myID {
-				if d.IndexID == 0 || d.IndexID == old || d.MaxSequence != 1 {
-					t.Fatalf("unexpected new generation %v %v", d.IndexID, d.MaxSequence)
+	for _, name := range []string{"note[12].md", "d[12]/note.md", "a.b.md", "plain", strings.Repeat("a", 198)} {
+		t.Run(name, func(t *testing.T) {
+			must(t, disk.MkdirAll(filepath.Dir(name), 0755))
+			var adjacent []string
+			if strings.Contains(name, "[12]") {
+				for _, digit := range []string{"1", "2"} {
+					other := conflictName(strings.Replace(name, "[12]", digit, 1), author)
+					must(t, disk.MkdirAll(filepath.Dir(other), 0755))
+					writeFile(t, disk, other, []byte("unrelated"))
+					adjacent = append(adjacent, other)
 				}
-				cc.Folders[0].Devices[i].IndexID = 0
-			} else if d.IndexID != 0 || d.MaxSequence != 0 {
+			}
+			older := conflictName(name, author)
+			writeFile(t, disk, older, []byte("older"))
+			writeFile(t, disk, name, []byte("unique"))
+			must(t, move(name))
+			saved := <-scan
+			must(t, equalContents(disk, saved, []byte("unique")))
+			for _, other := range adjacent {
+				must(t, equalContents(disk, other, []byte("unrelated")))
+			}
+			if _, err := disk.Stat(older); !fs.IsNotExist(err) {
+				t.Fatal("wrong literal family retained", older)
+			}
+			must(t, move(name))
+			if len(scan) != 0 {
+				t.Fatal("reported nonexistent conflict")
+			}
+			must(t, equalContents(disk, saved, []byte("unique")))
+		})
+	}
+	f.MaxConflicts = -1
+	copyName := conflictName("again.md", author)
+	writeFile(t, disk, copyName, []byte("unique loser"))
+	must(t, move(copyName))
+	if len(scan) != 1 {
+		t.Fatal("discarded a divergent conflict copy")
+	}
+	must(t, equalContents(disk, <-scan, []byte("unique loser")))
+	synctest.Test(t, func(t *testing.T) {
+		for _, name := range []string{"occupied.md", "link.md"} {
+			dest := conflictName(name, author+"-3132333435363738")
+			if name == "link.md" {
+				must(t, os.Symlink("missing", filepath.Join(root, dest)))
+			} else {
+				writeFile(t, disk, dest, []byte("first"))
+			}
+			writeFile(t, disk, name, []byte("second"))
+			must(t, move(name))
+			must(t, equalContents(disk, <-scan, []byte("second")))
+			if name == "link.md" {
+				if target, err := disk.ReadSymlink(dest); err != nil || target != "missing" {
+					t.Fatal("overwrote symlink", err)
+				}
+			} else {
+				must(t, equalContents(disk, dest, []byte("first")))
+			}
+		}
+	})
+	long := strings.Repeat("x", 230)
+	writeFile(t, disk, long, []byte("unique"))
+	if err := move(long); err == nil {
+		t.Fatal("unexpected long-name success")
+	}
+	must(t, equalContents(disk, long, []byte("unique")))
+}
+
+func TestRooIndexRebuildLegacy(t *testing.T) {
+	for _, extra := range []bool{false, true} {
+		w, folder := newDefaultCfgWrapper(t)
+		m := setupModel(t, w)
+		defer cleanupModel(m)
+		disk := folder.Filesystem()
+		scan := func() { must(t, m.ScanFolder(folder.ID)) }
+		writeFile(t, disk, "note", []byte("X"))
+		scan()
+		must(t, m.sdb.SetIndexID(folder.ID, device1, 54321))
+		change := func(kind config.FolderType) {
+			cfg := w.RawCopy()
+			folder.Type = kind
+			cfg.SetFolder(folder)
+			replace(t, w, cfg)
+			scan()
+		}
+		if extra {
+			change(config.FolderTypeReceiveOnly)
+			for i := 1; i <= 20; i++ {
+				writeFile(t, disk, "scratch", []byte(strings.Repeat("s", i)))
+				scan()
+			}
+		}
+		announcement := func() (*protocol.ClusterConfig, protocol.IndexID, int64) {
+			cc, _ := m.generateClusterConfig(device1)
+			if len(cc.Folders) != 1 || len(cc.Folders[0].Devices) != 2 {
+				t.Fatal("incomplete announcement")
+			}
+			for i, d := range cc.Folders[0].Devices {
+				if d.ID == myID && d.IndexID != 0 {
+					cc.Folders[0].Devices[i].IndexID = 0
+					return cc, d.IndexID, d.MaxSequence
+				}
+			}
+			t.Fatal("no index ID")
+			return nil, 0, 0
+		}
+		before, old, seq := announcement()
+		for _, d := range before.Folders[0].Devices {
+			if d.ID == device1 && d.IndexID != 54321 {
+				t.Fatal("missing previous peer index")
+			}
+		}
+		if !extra && seq != 1 {
+			t.Fatalf("unexpected initial sequence %d", seq)
+		}
+		if extra {
+			if seq != 21 {
+				t.Fatalf("unexpected sequence %d", seq)
+			}
+			must(t, disk.Remove("scratch"))
+			scan()
+			if _, ok := m.testCurrentFolderFile(folder.ID, "scratch"); ok {
+				t.Fatal("local-only delete retained")
+			}
+			change(config.FolderTypeSendReceive)
+		}
+		pauseFolder(t, w, folder.ID, true)
+		must(t, m.sdb.DropAllIndexIDs())
+		pauseFolder(t, w, folder.ID, false)
+		scan()
+		intact, id, maxSeq := announcement()
+		for _, d := range intact.Folders[0].Devices {
+			if d.ID == device1 && (d.IndexID != 0 || d.MaxSequence != 0) {
 				t.Fatal("unexpected prior peer knowledge")
 			}
 		}
-		return cc
+		if id == old || maxSeq != 1 {
+			t.Fatalf("unexpected delta refresh %d -> %d", seq, maxSeq)
+		}
+		pauseFolder(t, w, folder.ID, true)
+		must(t, m.ResetFolder(folder.ID))
+		writeFile(t, disk, "note", []byte("unique Z"))
+		pauseFolder(t, w, folder.ID, false)
+		scan()
+		reset, newID, after := announcement()
+		if newID == id || newID == old || after != 1 || !reflect.DeepEqual(intact, reset) {
+			t.Fatalf("announcements differ %#v %#v", intact, reset)
+		}
+		t.Logf("normal delta refresh vs reset: %d -> %d, identical announcements except new index ID", seq, after)
 	}
-	must(t, f.db.DropAllIndexIDs())
-	intact := observe()
-	must(t, f.db.DropFolder(f.ID))
-	rebuilt := legacy
-	rebuilt.Version = legacy.Version.Copy()
-	rebuilt.BlocksHash = []byte("Z")
-	rebuilt.Version.Counters[0].Value--
-	must(t, f.db.Update(f.ID, protocol.LocalDeviceID, []protocol.FileInfo{rebuilt}))
-	t.Logf("prior sequence %d, delta refresh and rebuilt announcements both have max 1", previous)
-	if !reflect.DeepEqual(intact, observe()) {
-		t.Fatal("different announcements beyond fresh random ID")
+}
+
+func TestRooIndexRebuildMixed(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	rebuilt := protocol.FileInfo{Name: "note", ModifiedBy: myID.Short(), Version: protocol.Vector{}.Update(myID.Short())}
+	legacy := rebuilt
+	legacy.Version = rebuilt.Version.Copy()
+	for range 20 {
+		legacy.Version = legacy.Version.Update(myID.Short())
 	}
 	outgoing := legacy
 	outgoing.ModifiedBy = device1.Short()
@@ -207,12 +361,17 @@ func TestRooIndexRebuildLegacy(t *testing.T) {
 	must(t, err)
 	upgraded := rebuilt
 	upgraded.Version = protocol.Vector{}.Update(updated)
+	f.model.id, f.shortID = device1, device1.Short()
+	sender, err := f.rooScanWriter()
+	must(t, err)
 	outgoing.Version = legacy.Version.Copy().Update(device1.Short())
-	original := outgoing.InConflictWith(rebuilt)
-	for _, writer := range []protocol.ShortID{device1.Short(), 0x1234} {
+	if outgoing.InConflictWith(rebuilt) {
+		t.Fatal("expected an old sender to dominate the reused counter")
+	}
+	for _, writer := range []protocol.ShortID{device1.Short(), sender} {
 		outgoing.Version = legacy.Version.Copy().Update(writer)
 		wire := prepareFileInfoForIndex(outgoing)
-		if wire.InConflictWith(rebuilt) != original || !wire.InConflictWith(upgraded) {
+		if wire.InConflictWith(rebuilt) || !wire.InConflictWith(upgraded) {
 			t.Fatal("changed legacy comparison or failed to protect upgraded resetter")
 		}
 		t.Logf("legacy receiver sees %s dominate %s before any content check", wire.Version.String(), rebuilt.Version.String())

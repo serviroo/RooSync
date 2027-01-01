@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -23,6 +24,55 @@ def wait_for(description, check):
     raise TimeoutError(description)
 
 
+class Engines:
+    def __init__(self, binary):
+        self.binary = binary
+        self.groups = set()
+        self.cancelled = None
+
+    def cancel(self, signum, _):
+        self.cancelled = signum
+        for pid in self.groups.copy():
+            self.kill(pid)
+
+    @staticmethod
+    def kill(pid):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            if not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                raise
+
+    def start(self, env, *args):
+        if self.cancelled:
+            raise RuntimeError("engine run cancelled")
+        process = subprocess.Popen([self.binary, *args], env=env, stdout=subprocess.DEVNULL, start_new_session=True)
+        self.groups.add(process.pid)
+        if self.cancelled:
+            self.kill(process.pid)
+        return process
+
+    def stop(self, process, expected=None):
+        try:
+            if expected is None and not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                os.kill(process.pid, signal.SIGTERM)
+                expected = 0
+            fd = os.pidfd_open(process.pid)
+            try:
+                if not select.select([fd], [], [], 30)[0]:
+                    raise subprocess.TimeoutExpired(process.args, 30)
+            finally:
+                os.close(fd)
+        finally:
+            self.groups.remove(process.pid)
+            self.kill(process.pid)
+            code = process.wait()
+        if expected is None:
+            raise RuntimeError(f"engine exited early with {code}")
+        if code != expected:
+            raise RuntimeError(f"engine exited with {code}, expected {expected}")
+
+
 class Peer:
     def __init__(self, test, root, n):
         self.home = root / f"home{n}"
@@ -31,8 +81,9 @@ class Peer:
         self.gui = f"127.0.0.1:{18384 + n}"
         self.listen = f"tcp://127.0.0.1:{22001 + n}"
         self.env = dict(HOME=str(root), TMPDIR=str(root), PATH=os.environ["PATH"], STNOUPGRADE="1")
-        subprocess.run([engine, "generate", f"--home={self.home}", "--no-port-probing"],
-                       env=self.env, stdout=subprocess.DEVNULL, check=True)
+        self.engines = test.engines
+        generator = self.engines.start(self.env, "generate", f"--home={self.home}", "--no-port-probing")
+        self.engines.stop(generator, expected=0)
         path = self.home / "config.xml"
         config = ET.parse(path)
         self.key = config.findtext("gui/apikey")
@@ -46,13 +97,11 @@ class Peer:
         self.start()
 
     def start(self):
-        self.process = subprocess.Popen(
-            [engine, "serve", f"--home={self.home}", "--no-browser", "--no-restart"],
-            env=self.env, stdout=subprocess.DEVNULL, start_new_session=True)
+        self.process = self.engines.start(self.env, "serve", f"--home={self.home}", "--no-browser", "--no-restart")
 
         def ready():
-            if self.process.poll() is not None:
-                raise RuntimeError(f"peer failed to start ({self.process.returncode})")
+            if os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                raise RuntimeError("peer failed to start")
             try:
                 return self.api("system/status")["myID"]
             except urllib.error.URLError:
@@ -65,22 +114,7 @@ class Peer:
         if process is None:
             return
         self.process = None
-        try:
-            if expected is None:
-                if process.poll() is not None:
-                    raise RuntimeError(f"engine exited early with {process.returncode}")
-                process.terminate()
-                expected = 0
-            code = process.wait(30)
-            if code != expected:
-                raise RuntimeError(f"engine exited with {code}, expected {expected}")
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                if process.poll() is None:
-                    process.kill()
-            process.wait()
+        self.engines.stop(process, expected)
 
     def api(self, path, method="GET", value=None):
         request = urllib.request.Request(
@@ -112,6 +146,26 @@ class Peer:
 
     def status(self):
         return self.api("db/status?folder=bench")
+
+
+class EngineShutdown(unittest.TestCase):
+    def test_cancel(self):
+        children = Engines(sys.executable)
+        previous = signal.signal(signal.SIGUSR1, children.cancel)
+        self.addCleanup(signal.signal, signal.SIGUSR1, previous)
+        process = children.start(os.environ, "-c", "import os,signal; os.fork(); signal.pause()")
+        try:
+            pids = Path(f"/proc/{process.pid}/task/{process.pid}/children")
+            child = int(wait_for("monitor child", lambda: pids.read_text().strip()))
+            fd = os.pidfd_open(child)
+            self.addCleanup(os.close, fd)
+        finally:
+            signal.raise_signal(signal.SIGUSR1)
+            with self.assertRaisesRegex(RuntimeError, "-9"):
+                children.stop(process, expected=0)
+        self.assertTrue(select.select([fd], [], [], 5)[0], "orphaned engine after cancellation")
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            children.start(os.environ, "-V")
 
 
 class IndexRebuild(unittest.TestCase):
@@ -217,6 +271,10 @@ class IndexRebuild(unittest.TestCase):
 if __name__ == "__main__":
     if socket.if_nameindex() != [(1, "lo")]:
         sys.exit("Run in the desktop test's isolated loopback namespace")
-    engine = Path(sys.argv.pop(1)).resolve(strict=True)
+    engines = Engines(Path(sys.argv.pop(1)).resolve(strict=True))
+    IndexRebuild.engines = engines
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, engines.cancel)
     urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-    unittest.main()
+    program = unittest.main(exit=False)
+    sys.exit(128 + engines.cancelled if engines.cancelled else not program.result.wasSuccessful())

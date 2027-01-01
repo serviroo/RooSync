@@ -1298,6 +1298,8 @@ for _ in $(seq 1 90); do
 	DELETE_APP_CONFLICT="$(find "$APP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
 	DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Keep-original action fixture.sync-conflict-*' -print -quit)"
 	if [[ -z "$DELETE_APP_CONFLICT" && -z "$DELETE_PEER_CONFLICT" ]] && \
+		cmp -s "$E2E_DIR/rebuilt-conflict-before.bin" "$DESKTOP_FOLDER/Rebuilt.note.md" && \
+		! compgen -G "$DESKTOP_FOLDER/Rebuilt.note.sync-conflict-*" >/dev/null && \
 		[[ -f "$APP_FOLDER/$DELETE_FIXTURE_NAME" && -f "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" ]] && \
 		cmp -s "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" && \
 		cmp -s "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME"; then
@@ -1311,9 +1313,11 @@ DELETE_PEER_CONFLICT="$(find "$DESKTOP_FOLDER" -maxdepth 1 -type f -name 'Keep-o
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$APP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keeping the original did not preserve the original fixture bytes on the simulator."
 cmp "$DELETE_ORIGINAL_SNAPSHOT" "$DESKTOP_FOLDER/$DELETE_FIXTURE_NAME" || fail "Keeping the original did not preserve the original fixture bytes on the Docker peer."
 
+cmp "$E2E_DIR/rebuilt-conflict-before.bin" "$DESKTOP_FOLDER/Rebuilt.note.md" || fail "Rebuilt conflict bytes differed on the Docker peer."
+if compgen -G "$DESKTOP_FOLDER/Rebuilt.note.sync-conflict-*" >/dev/null; then
+	fail "A rebuilt conflict copy remained on the Docker peer."
+fi
 wait_for_file "$DESKTOP_FOLDER/Choice mine fixture.md" "resolved mine fixture on the Docker peer"
-cmp "$E2E_DIR/rebuilt-conflict-before.bin" "$APP_FOLDER/Rebuilt.note.md" || fail "Rebuilt conflict bytes were not restored."
-[[ ! -e "$APP_FOLDER/$DIGEST_COPY" ]] || fail "The resolved rebuilt conflict copy remained."
 cmp "$E2E_DIR/choice-mine-original-before.bin" "$DESKTOP_FOLDER/Choice mine fixture.md" || \
 	fail "Keep mine bytes differed on the Docker peer."
 wait_for_file "$DESKTOP_FOLDER/Choice theirs fixture.md" "resolved theirs fixture on the Docker peer"

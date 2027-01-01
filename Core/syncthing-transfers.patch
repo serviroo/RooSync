@@ -120,6 +120,104 @@ diff --git a/lib/dialer/public.go b/lib/dialer/public.go
 +++ b/lib/dialer/public.go
 @@ -43,0 +44 @@ func SetTCPOptions(conn net.Conn) error {
 +		rooDropDeadPeer(conn)
+diff --git a/lib/fs/basicfs.go b/lib/fs/basicfs.go
+index de2c56f..f809377 100644
+--- a/lib/fs/basicfs.go
++++ b/lib/fs/basicfs.go
+@@ -199,0 +200,23 @@ func (f *BasicFilesystem) RemoveAll(name string) error {
++func RenameNoReplace(disk Filesystem, oldpath, newpath string) error {
++	if _, err := disk.Lstat(oldpath); err != nil {
++		return err
++	}
++	if fake, ok := unwrapFilesystem[*fakeFS](disk); ok {
++		return fake.rename(oldpath, newpath, true)
++	}
++	basic, ok := unwrapFilesystem[*BasicFilesystem](disk)
++	if !ok {
++		return errors.ErrUnsupported
++	}
++	if err := basic.rename(oldpath, newpath, renameNoReplace); err != nil {
++		return err
++	}
++	if cache, ok := unwrapFilesystem[*caseFilesystem](disk); ok {
++		cache.noteRemoved(oldpath)
++		cache.noteAdded(newpath)
++	}
++	return nil
++}
++
++var renameNoReplace = func(string, string) error { return errors.ErrUnsupported }
++
+@@ -200,0 +224,4 @@ func (f *BasicFilesystem) Rename(oldpath, newpath string) error {
++	return f.rename(oldpath, newpath, os.Rename)
++}
++
++func (f *BasicFilesystem) rename(oldpath, newpath string, move func(string, string) error) error {
+@@ -209 +236 @@ func (f *BasicFilesystem) Rename(oldpath, newpath string) error {
+-	return os.Rename(oldpath, newpath)
++	return move(oldpath, newpath)
+diff --git a/lib/fs/basicfs_rename_darwin.go b/lib/fs/basicfs_rename_darwin.go
+new file mode 100644
+index 0000000..8f33646
+--- /dev/null
++++ b/lib/fs/basicfs_rename_darwin.go
+@@ -0,0 +1,9 @@
++package fs
++
++import "golang.org/x/sys/unix"
++
++func init() {
++	renameNoReplace = func(oldpath, newpath string) error {
++		return unix.RenamexNp(oldpath, newpath, unix.RENAME_EXCL)
++	}
++}
+diff --git a/lib/fs/basicfs_rename_linux.go b/lib/fs/basicfs_rename_linux.go
+new file mode 100644
+index 0000000..53238e3
+--- /dev/null
++++ b/lib/fs/basicfs_rename_linux.go
+@@ -0,0 +1,9 @@
++package fs
++
++import "golang.org/x/sys/unix"
++
++func init() {
++	renameNoReplace = func(oldpath, newpath string) error {
++		return unix.Renameat2(unix.AT_FDCWD, oldpath, unix.AT_FDCWD, newpath, unix.RENAME_NOREPLACE)
++	}
++}
+diff --git a/lib/fs/basicfs_windows.go b/lib/fs/basicfs_windows.go
+index 5230431..adc4cfc 100644
+--- a/lib/fs/basicfs_windows.go
++++ b/lib/fs/basicfs_windows.go
+@@ -21,0 +22,14 @@ import (
++func init() {
++	renameNoReplace = func(oldpath, newpath string) error {
++		from, err := windows.UTF16PtrFromString(oldpath)
++		if err != nil {
++			return err
++		}
++		to, err := windows.UTF16PtrFromString(newpath)
++		if err != nil {
++			return err
++		}
++		return windows.MoveFile(from, to)
++	}
++}
++
+diff --git a/lib/fs/fakefs.go b/lib/fs/fakefs.go
+index bbb3578..ffa18f7 100644
+--- a/lib/fs/fakefs.go
++++ b/lib/fs/fakefs.go
+@@ -578,0 +579,4 @@ func (fs *fakeFS) Rename(oldname, newname string) error {
++	return fs.rename(oldname, newname, false)
++}
++
++func (fs *fakeFS) rename(oldname, newname string, exclusive bool) error {
+@@ -607,0 +612,3 @@ func (fs *fakeFS) Rename(oldname, newname string) error {
++	if ok && exclusive {
++		return os.ErrExist
++	}
 diff --git a/lib/model/folder.go b/lib/model/folder.go
 --- a/lib/model/folder.go
 +++ b/lib/model/folder.go
@@ -149,7 +247,7 @@ diff --git a/lib/model/folder.go b/lib/model/folder.go
 -		nf.SetDeleted(f.shortID)
 +		batch.rooDelete(&nf)
 diff --git a/lib/model/folder_sendrecv.go b/lib/model/folder_sendrecv.go
-index 9902dc5..2577310 100644
+index 9902dc5..66478e9 100644
 --- a/lib/model/folder_sendrecv.go
 +++ b/lib/model/folder_sendrecv.go
 @@ -324,0 +325,4 @@ func (f *sendReceiveFolder) processNeeded(ctx context.Context, dbUpdateChan chan
@@ -169,15 +267,15 @@ index 9902dc5..2577310 100644
 +			continue
 +		}
 +
-@@ -610 +619 @@
+@@ -610 +619 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 -				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
-+				return f.moveForConflict(name, file.ModifiedBy.String(), curFile, scanChan)
-@@ -836 +845 @@
++				return f.moveForConflict(name, file, curFile, scanChan)
+@@ -836 +845 @@ func (f *sendReceiveFolder) handleSymlinkCheckExisting(file protocol.FileInfo, s
 -			return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
-+			return f.moveForConflict(name, file.ModifiedBy.String(), curFile, scanChan)
-@@ -956 +965 @@
++			return f.moveForConflict(name, file, curFile, scanChan)
+@@ -956 +965 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 -			return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
-+			return f.moveForConflict(name, file.ModifiedBy.String(), cur, scanChan)
++			return f.moveForConflict(name, file, cur, scanChan)
 @@ -1422,0 +1432,5 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 +			if f.model.rooDataSaverDefers(f.folderID, state.file.Size) {
 +				state.fail(errRooDataSaverDeferred)
@@ -210,12 +308,12 @@ index 9902dc5..2577310 100644
 +		requestStarted := time.Now()
 @@ -1673,0 +1702 @@ loop:
 +		adaptive.observe(requestStarted, lastError)
-@@ -1726 +1755 @@ func (f *sendReceiveFolder) performFinish
+@@ -1726 +1755 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 -		if !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile) {
 +		if !curFile.IsDirectory() && !curFile.IsSymlink() && f.rooInConflict(file, curFile) {
-@@ -1733 +1762 @@
+@@ -1733 +1762 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 -				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
-+				return f.moveForConflict(name, file.ModifiedBy.String(), curFile, scanChan)
++				return f.moveForConflict(name, file, curFile, scanChan)
 @@ -1770 +1799 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 -			if err != nil {
 +			if err != nil && !errors.Is(err, errRooDataSaverDeferred) {
@@ -244,30 +342,71 @@ index 9902dc5..2577310 100644
 +	f.queue.Reorder(order)
 +}
 +
-@@ -1920 +1955 @@
+@@ -1920,9 +1955 @@ func (f *sendReceiveFolder) pullScannerRoutine(ctx context.Context, scanChan <-c
 -func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan chan<- string) error {
-+func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, current protocol.FileInfo, scanChan chan<- string) error {
-@@ -1937,2 +1972 @@
+-	if isConflict(name) {
+-		f.sl.Info("Conflict on existing conflict copy; not copying again", slogutil.FilePath(name))
+-		if err := f.mtimefs.Remove(name); err != nil && !fs.IsNotExist(err) {
+-			return fmt.Errorf("%s: %w", contextRemovingOldItem, err)
+-		}
+-		return nil
+-	}
+-
++func (f *sendReceiveFolder) moveForConflict(name string, incoming, current protocol.FileInfo, scanChan chan<- string) error {
+@@ -1937,2 +1964 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -	newName := conflictName(name, lastModBy)
 -	err := f.mtimefs.Rename(name, newName)
-+	newName, err := f.rooRenameConflict(name, lastModBy, current)
-@@ -1944 +1978,3 @@
++	newName, err := f.rooRenameConflict(name, incoming, current)
+@@ -1944 +1970,3 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -		err = nil
 +		return nil
 +	} else if err != nil {
 +		return err
-@@ -1948,0 +1985 @@
-+			matches = slices.DeleteFunc(matches, func(match string) bool { return match == newName })
-@@ -1952 +1989 @@
+@@ -1948,0 +1977,5 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
++			keep := f.MaxConflicts
++			if i := slices.Index(matches, newName); i >= 0 {
++				matches = slices.Delete(matches, i, i+1)
++				keep--
++			}
+@@ -1952 +1985 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -			for _, match := range matches[f.MaxConflicts:] {
-+			for _, match := range matches[f.MaxConflicts-1:] {
-@@ -1959,4 +1996,2 @@
++			for _, match := range matches[keep:] {
+@@ -1959,4 +1992,2 @@ func (f *sendReceiveFolder) moveForConflict(name, lastModBy string, scanChan cha
 -	if err == nil {
 -		scanChan <- newName
 -	}
 -	return err
 +	scanChan <- newName
 +	return nil
+@@ -2282,4 +2312,0 @@ func conflictName(name, lastModBy string) string {
+-func isConflict(name string) bool {
+-	return strings.Contains(filepath.Base(name), ".sync-conflict-")
+-}
+-
+@@ -2287,2 +2314,4 @@ func existingConflicts(name string, fs fs.Filesystem) []string {
+-	ext := filepath.Ext(name)
+-	matches, err := fs.Glob(name[:len(name)-len(ext)] + ".sync-conflict-????????-??????*" + ext)
++	dir, base := filepath.Split(name)
++	ext := filepath.Ext(base)
++	prefix := strings.TrimSuffix(base, ext) + ".sync-conflict-"
++	entries, err := fs.DirNames(filepath.Dir(name))
+@@ -2290 +2319,15 @@ func existingConflicts(name string, fs fs.Filesystem) []string {
+-		slog.Debug("Globbing for conflicts failed", slogutil.Error(err))
++		slog.Debug("Listing conflicts failed", slogutil.Error(err))
++		return nil
++	}
++	var matches []string
++	for _, entry := range entries {
++		rest, ok := strings.CutPrefix(entry, prefix)
++		if !ok {
++			continue
++		}
++		if stamp, ok := strings.CutSuffix(rest, ext); ok && rooConflictStamp.MatchString(stamp) {
++			path := filepath.Join(dir, entry)
++			if info, err := fs.Lstat(path); err == nil && info.IsRegular() {
++				matches = append(matches, path)
++			}
++		}
 diff --git a/lib/model/indexhandler.go b/lib/model/indexhandler.go
 --- a/lib/model/indexhandler.go
 +++ b/lib/model/indexhandler.go

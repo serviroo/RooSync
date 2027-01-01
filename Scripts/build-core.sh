@@ -35,7 +35,7 @@ BUILD_SOURCE="$WORK/src"
 	rm -f "$BUILD_SOURCE/lib/api/auto/gui.files.go"
 	go test -tags noupgrade,noassets ./lib/roosyncmobile ./lib/roospairing
 	go test -tags noupgrade,noassets ./lib/config -run '^TestRooDeviceNamePublicationOrders$'
-	go test -tags noupgrade,noassets ./lib/model -run '^TestRoo((PressureCompletion|CompletionSnapshot)Orders|IndexRebuild(Cloned|Copies|Legacy)?)$'
+	go test -tags noupgrade,noassets ./lib/model -run '^TestRoo((PressureCompletion|CompletionSnapshot)Orders$|IndexRebuild)'
 	go test -tags noupgrade,noassets ./lib/api -run '^TestRoo'
 	go test -tags noupgrade,noassets ./lib/discover -run '^TestRoo'
 	go test -tags noupgrade,noassets ./lib/protocol -run '^TestCloseBeforeStart$'
