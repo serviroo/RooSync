@@ -1,11 +1,11 @@
 import hashlib
 import os
-from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 CACHE = Path(".build/ios-engine")
 FRAMEWORK = Path("Frameworks/RooSyncCore.xcframework")
@@ -39,8 +39,10 @@ def fingerprint(paths, inputs):
 def key():
     tools = [
         "go version",
-        "go env GOOS GOARCH GOAMD64 GOARM64 GOEXPERIMENT GOFLAGS GOTOOLCHAIN CGO_ENABLED "
-        "CC CXX CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS",
+        (
+            "go env GOOS GOARCH GOAMD64 GOARM64 GOEXPERIMENT GOFLAGS GOTOOLCHAIN CGO_ENABLED "
+            "CC CXX CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_LDFLAGS"
+        ),
         "xcodebuild -version",
         "xcrun clang --version",
         "xcrun --sdk iphoneos --show-sdk-build-version",
