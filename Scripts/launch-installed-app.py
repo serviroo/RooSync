@@ -30,7 +30,8 @@ def run(command):
 
 
 def wait_for_retry():
-    time.sleep(min(2, max(0, deadline - time.monotonic())))
+    remaining = max(0, deadline - time.monotonic())
+    time.sleep(min(2, remaining, max(0.1, remaining / 2)))
 
 
 while True:
