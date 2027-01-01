@@ -154,6 +154,11 @@ final class RooSyncUITests: XCTestCase {
         exportLogs.tap()
         attachScreenshot(named: "\(attachmentPrefix)-logs-share-sheet-open")
         let copyLogs = app.cells["Copy"]
+        guard waitForShareSheet(in: app, action: copyLogs) else {
+            attachLogsShareSheetHierarchy(in: app, attachmentPrefix: attachmentPrefix)
+            attachScreenshot(named: "\(attachmentPrefix)-logs-share-sheet-empty")
+            return XCTFail("The logs share sheet did not load any activities.")
+        }
         guard copyLogs.waitForExistence(timeout: 30) else {
             attachLogsShareSheetHierarchy(in: app, attachmentPrefix: attachmentPrefix)
             attachScreenshot(named: "\(attachmentPrefix)-logs-share-sheet-empty")
@@ -174,6 +179,12 @@ final class RooSyncUITests: XCTestCase {
         attachLogsShareSheetHierarchy(in: app, attachmentPrefix: attachmentPrefix)
         attachScreenshot(named: "\(attachmentPrefix)-logs-share-sheet")
         copyLogs.tap()
+    }
+
+    @MainActor
+    private func waitForShareSheet(in host: XCUIApplication, action: XCUIElement) -> Bool {
+        let firstActivity = host.collectionViews["activityCollectionView"].cells.firstMatch
+        return waitUntil(timeout: 60, poll: 0.25) { firstActivity.exists || action.exists }
     }
 
     @MainActor
@@ -1129,6 +1140,10 @@ final class RooSyncUITests: XCTestCase {
         let rooSyncAction = activities.cells.matching(NSPredicate(
             format: "identifier == %@ AND label IN %@", "shareCell", ["RooSync", "Add to RooSync"]
         )).firstMatch
+        guard waitForShareSheet(in: files, action: rooSyncAction) else {
+            attachScreenshot(named: "Files-share-sheet-empty")
+            return XCTFail("The Files share sheet did not load any activities.")
+        }
         guard waitUntil(timeout: 20, poll: 0.25, { rooSyncAction.exists && rooSyncAction.isHittable }) else {
             return XCTFail("Files did not offer RooSync as a share destination.")
         }
@@ -1150,18 +1165,18 @@ final class RooSyncUITests: XCTestCase {
         }
         let list = chooser(in: host)
         let destination = list.buttons[destinationID]
-        guard scrollToReveal(destination, in: host, within: list),
+        guard scrollToReveal(destination, in: files, within: list),
               waitUntil(timeout: 10, poll: 0.25, {
                   destination.exists && destination.isEnabled && destination.isHittable
               }) else {
             return XCTFail("The share extension did not make the selected vault available.")
         }
-        destination.tap()
+        tapCenter(of: destination, through: files)
         let done = host.buttons["share-extension-done"]
-        guard done.waitForExistence(timeout: 30) else {
+        guard waitUntil(timeout: 30, poll: 0.25, { done.exists && done.isEnabled && done.isHittable }) else {
             return XCTFail("RooSync did not confirm the queued file.")
         }
-        done.tap()
+        tapCenter(of: done, through: files)
         XCTAssertTrue(done.waitForNonExistence(timeout: 15))
 
         app.launch()
