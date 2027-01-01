@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
@@ -143,6 +145,15 @@ func (f *sendReceiveFolder) rooInConflict(file, current protocol.FileInfo) bool 
 }
 
 var rooConflictStamp = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}(-([A-Z2-7]{7})?(-[0-9a-f]{16})?)?$`)
+
+func rooConflictExt(base string) string {
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" || stem == "." || stem == ".." || fs.IsInternal(strings.ToLower(stem)) || strings.HasPrefix(ext, ".sync-conflict-") {
+		return ""
+	}
+	return ext
+}
 
 func (f *sendReceiveFolder) rooRenameConflict(name string, incoming, current protocol.FileInfo) (string, error) {
 	author := incoming.ModifiedBy.String()

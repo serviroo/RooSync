@@ -378,6 +378,9 @@ index 9902dc5..66478e9 100644
 -	return err
 +	scanChan <- newName
 +	return nil
+@@ -2278 +2309 @@ func conflictName(name, lastModBy string) string {
+-	ext := filepath.Ext(name)
++	ext := rooConflictExt(filepath.Base(name))
 @@ -2282,4 +2312,0 @@ func conflictName(name, lastModBy string) string {
 -func isConflict(name string) bool {
 -	return strings.Contains(filepath.Base(name), ".sync-conflict-")
@@ -387,7 +390,7 @@ index 9902dc5..66478e9 100644
 -	ext := filepath.Ext(name)
 -	matches, err := fs.Glob(name[:len(name)-len(ext)] + ".sync-conflict-????????-??????*" + ext)
 +	dir, base := filepath.Split(name)
-+	ext := filepath.Ext(base)
++	ext := rooConflictExt(base)
 +	prefix := strings.TrimSuffix(base, ext) + ".sync-conflict-"
 +	entries, err := fs.DirNames(filepath.Dir(name))
 @@ -2290 +2319,15 @@ func existingConflicts(name string, fs fs.Filesystem) []string {
@@ -402,7 +405,7 @@ index 9902dc5..66478e9 100644
 +			continue
 +		}
 +		if stamp, ok := strings.CutSuffix(rest, ext); ok && rooConflictStamp.MatchString(stamp) {
-+			path := filepath.Join(dir, entry)
++			path := dir + entry
 +			if info, err := fs.Lstat(path); err == nil && info.IsRegular() {
 +				matches = append(matches, path)
 +			}

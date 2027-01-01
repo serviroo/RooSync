@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
@@ -246,7 +247,7 @@ func TestRooIndexRebuildDisk(t *testing.T) {
 			must(t, move(name))
 			must(t, equalContents(disk, <-scan, []byte("second")))
 			if name == "link.md" {
-				if target, err := disk.ReadSymlink(dest); err != nil || target != "missing" {
+				if target, err := os.Readlink(filepath.Join(root, dest)); err != nil || target != "missing" {
 					t.Fatal("overwrote symlink", err)
 				}
 			} else {
@@ -260,6 +261,61 @@ func TestRooIndexRebuildDisk(t *testing.T) {
 		t.Fatal("unexpected long-name success")
 	}
 	must(t, equalContents(disk, long, []byte("unique")))
+}
+
+func TestRooIndexRebuildNames(t *testing.T) {
+	const old = ".sync-conflict-20261231-235959-ABCDEFG"
+	for _, tc := range []struct{ stem, ext string }{
+		{"note" + old, ""},
+		{"note" + old + "-fedcba9876543210", ""},
+		{"one.two" + old, ".md"},
+		{".env", ""},
+		{".env.local", ".json"},
+		{".stignore.txt", ""},
+		{"draft.sync-conflict-literal", ""},
+		{"a.sync-conflict-dir/notes", ".md"},
+	} {
+		t.Run(tc.stem+tc.ext, func(t *testing.T) {
+			_, f := setupSendReceiveFolder(t)
+			disk := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+			f.mtimefs = disk
+			f.MaxConflicts = 2
+			must(t, disk.MkdirAll(filepath.Dir(tc.stem), 0755))
+			synctest.Test(t, func(t *testing.T) {
+				incoming := protocol.FileInfo{ModifiedBy: device1.Short()}
+				stamp := time.Now().Format(".sync-conflict-20060102-150405-") + incoming.ModifiedBy.String()
+				scan := make(chan string, 1)
+				stem := tc.stem
+				writeFile(t, disk, stem+tc.ext, []byte("first"))
+				for range 2 {
+					name := stem + tc.ext
+					first := stem + stamp + tc.ext
+					older := stem + ".sync-conflict-19991231-235959" + tc.ext
+					writeFile(t, disk, older, []byte("old"))
+					must(t, f.moveForConflict(name, incoming, protocol.FileInfo{}, scan))
+					if got := <-scan; got != first {
+						t.Fatalf("saved %q, want %q for %q", got, first, name)
+					}
+					writeFile(t, disk, name, []byte("second"))
+					must(t, f.moveForConflict(name, incoming, protocol.FileInfo{}, scan))
+					other := <-scan
+					if !strings.HasPrefix(other, stem+stamp+"-") || !strings.HasSuffix(other, tc.ext) {
+						t.Fatalf("alternate %q would not restore %q", other, name)
+					}
+					must(t, f.moveForConflict(name, incoming, protocol.FileInfo{}, scan))
+					if len(scan) != 0 || len(existingConflicts(name, disk)) != 2 {
+						t.Fatal("wrong conflict family after retry", name)
+					}
+					if _, err := disk.Stat(older); !fs.IsNotExist(err) {
+						t.Fatal("failed to prune older copy", older)
+					}
+					must(t, equalContents(disk, first, []byte("first")))
+					must(t, equalContents(disk, other, []byte("second")))
+					stem += stamp
+				}
+			})
+		})
+	}
 }
 
 func TestRooIndexRebuildLegacy(t *testing.T) {
