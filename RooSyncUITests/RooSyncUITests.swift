@@ -1150,18 +1150,18 @@ final class RooSyncUITests: XCTestCase {
         }
         let list = chooser(in: host)
         let destination = list.buttons[destinationID]
-        guard scrollToReveal(destination, in: host, within: list),
+        guard scrollToReveal(destination, in: files, within: list),
               waitUntil(timeout: 10, poll: 0.25, {
                   destination.exists && destination.isEnabled && destination.isHittable
               }) else {
             return XCTFail("The share extension did not make the selected vault available.")
         }
-        destination.tap()
+        tapCenter(of: destination, through: files)
         let done = host.buttons["share-extension-done"]
-        guard done.waitForExistence(timeout: 30) else {
+        guard waitUntil(timeout: 30, poll: 0.25, { done.exists && done.isEnabled && done.isHittable }) else {
             return XCTFail("RooSync did not confirm the queued file.")
         }
-        done.tap()
+        tapCenter(of: done, through: files)
         XCTAssertTrue(done.waitForNonExistence(timeout: 15))
 
         app.launch()
