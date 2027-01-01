@@ -36,3 +36,4 @@ jobs:
         run: echo "DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer" >> "$GITHUB_ENV"
 
       - uses: ./.github/actions/engine
+      - run: ./Scripts/build-core.sh

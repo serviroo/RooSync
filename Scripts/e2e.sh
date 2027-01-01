@@ -358,7 +358,7 @@ if [[ ! -x "$PEER_BIN" ]]; then
 	unzip -qo "$E2E_DIR/peer.zip" -d "$ROOT/.build"
 fi
 
-[[ -n "${ROOSYNC_ENGINE_READY:-}" ]] || ./Scripts/build-core.sh
+./Scripts/build-core.sh
 xcodegen generate
 
 if [[ -z "$SIMULATOR_UDID" ]]; then

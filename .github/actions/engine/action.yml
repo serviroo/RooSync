@@ -1,39 +1,22 @@
 name: engine
-description: Restore the iOS engine built from these exact files and tools, or build and save it
+description: Stage the matching iOS framework for build-core
 runs:
   using: composite
   steps:
     - id: tools
       shell: bash
       run: |
-        {
-          go version
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-build-version
-          xcrun --sdk iphonesimulator --show-sdk-build-version
-          sw_vers
-          uname -m
-          git ls-files -s Core Scripts/build-core.sh Scripts/prepare-transfers.sh
-        } | tee "$RUNNER_TEMP/engine-tools"
-        hash=$(shasum -a 256 < "$RUNNER_TEMP/engine-tools" | cut -d' ' -f1)
+        python3 -B .github/actions/engine/test_cache.py
+        hash=$(python3 .github/actions/engine/cache.py key)
         echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
     - id: cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache@v4
       with:
-        path: |
-          Frameworks/RooSyncCore.xcframework
-          .build/syncthing-v2.1.7
+        path: .build/ios-engine
         key: engine-${{ steps.tools.outputs.hash }}
 
-    - if: steps.cache.outputs.cache-hit != 'true'
-      shell: bash
-      run: ./Scripts/build-core.sh
-
-    - if: steps.cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
-      with:
-        path: |
-          Frameworks/RooSyncCore.xcframework
-          .build/syncthing-v2.1.7
-        key: ${{ steps.cache.outputs.cache-primary-key }}
+    - shell: bash
+      run: |
+        echo "ROOSYNC_ENGINE_KEY=${{ steps.tools.outputs.hash }}" >> "$GITHUB_ENV"
+        echo "ROOSYNC_ENGINE_HIT=${{ steps.cache.outputs.cache-hit }}" >> "$GITHUB_ENV"
