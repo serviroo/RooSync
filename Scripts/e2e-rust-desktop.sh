@@ -171,21 +171,19 @@ wait_gui() {
 seed_folder() {
 	local id="$1" path="$2"
 	mkdir -p "$path"
-	curl -sS --max-time 5 -X POST -H "X-API-Key: $(apikey_of "$ALPHA_HOME")" -H 'Content-Type: application/json' \
-		"http://127.0.0.1:$ALPHA_GUI_PORT/rest/config/folders" \
-		-d "{\"id\":\"$id\",\"label\":\"$id\",\"path\":\"$path\",\"devices\":[]}" >/dev/null
+	json_post "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders "{\"id\":\"$id\",\"label\":\"$id\",\"path\":\"$path\",\"devices\":[]}" >/dev/null
 }
 
 json_get() {
-	curl -fsS --max-time 10 -H "X-API-Key: $(apikey_of "$1")" "http://127.0.0.1:$2$3"
+	curlconf "$1" "$2" "$3"
 }
 
 json_patch() {
-	curl -fsS --max-time 10 -X PATCH -H "X-API-Key: $(apikey_of "$1")" -H 'Content-Type: application/json' "http://127.0.0.1:$2$3" -d "$4"
+	curlconf "$1" "$2" "$3" -X PATCH -H 'Content-Type: application/json' -d "$4"
 }
 
 json_post() {
-	curl -fsS --max-time 10 -X POST -H "X-API-Key: $(apikey_of "$1")" -H 'Content-Type: application/json' "http://127.0.0.1:$2$3" -d "$4"
+	curlconf "$1" "$2" "$3" -X POST -H 'Content-Type: application/json' -d "$4"
 }
 
 ensure_team_share_fixture() {
@@ -405,7 +403,7 @@ def main():
     if cmd == "assert_no_text":
         needle = sys.argv[2]
         sys.exit(0 if not any(needle in t for t in texts(win)) else 1)
-    if cmd == "type_into":
+    if cmd in ("type_into", "replace_into"):
         label = sys.argv[2]
         text = sys.argv[3]
         acc = find_widget(win, label, roles=["entry", "text"])
@@ -432,28 +430,9 @@ def main():
         if xids:
             subprocess.run(["xdotool", "windowfocus", xids[0]], capture_output=True)
         time.sleep(0.4)
-        xdotool("type", "--delay", "25", "--clearmodifiers", text)
-        time.sleep(0.3)
-        sys.exit(0)
-    if cmd == "replace_into":
-        label = sys.argv[2]
-        text = sys.argv[3]
-        acc = find_widget(win, label, roles=["entry", "text"])
-        if acc is None:
-            print("DRIVER: no entry named", repr(label))
-            sys.exit(1)
-        try:
-            comp = acc.get_component_iface()
-            if comp is not None:
-                comp.grab_focus()
-        except Exception:
-            pass
-        xids = subprocess.run(["xdotool", "search", "--name", "RooSync"], capture_output=True, text=True).stdout.split()
-        if xids:
-            subprocess.run(["xdotool", "windowfocus", xids[0]], capture_output=True)
-        time.sleep(0.4)
-        xdotool("key", "ctrl+a")
-        time.sleep(0.2)
+        if cmd == "replace_into":
+            xdotool("key", "ctrl+a")
+            time.sleep(0.2)
         xdotool("type", "--delay", "25", "--clearmodifiers", text)
         time.sleep(0.3)
         sys.exit(0)
@@ -835,28 +814,7 @@ mkdir -p "$STALLHOME"
 cp "$ALPHA_HOME/config.xml" "$ALPHA_HOME/cert.pem" "$ALPHA_HOME/key.pem" "$STALLHOME/"
 sed -i "s/127\.0\.0\.1:$ALPHA_GUI_PORT/127.0.0.1:$STALL_PORT/" "$STALLHOME/config.xml"
 
-DBUS_OUT="$(dbus-daemon --session --print-address=1 --print-pid=1 --fork 2>/dev/null || true)"
-DBUS_ADDR="$(printf '%s\n' "$DBUS_OUT" | head -1)"
-DBUS_PID="$(printf '%s\n' "$DBUS_OUT" | tail -1)"
-[ -n "$DBUS_ADDR" ] || fail "could not start a private dbus session"
-PIDS+=("$DBUS_PID")
-
-Xvfb -displayfd 3 -screen 0 1280x900x24 3>"$WORK/displaynum" >"$WORK/xvfb.log" 2>&1 &
-PIDS+=($!)
-for _ in $(seq 1 20); do [ -s "$WORK/displaynum" ] && break; sleep 0.3; done
-[ -s "$WORK/displaynum" ] || fail "Xvfb did not report a display number"
-export DISPLAY=":$(tr -d '[:space:]' < "$WORK/displaynum")"
-export DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR"
-echo "xvfb display: $DISPLAY"
-/usr/lib/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
-PIDS+=($!)
-sleep 1
-A11Y_BUS="$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress 2>/dev/null | sed -E "s/^\('(.*)',?\)$/\1/")"
-if [ -n "$A11Y_BUS" ]; then
-	AT_SPI_BUS_ADDRESS="$A11Y_BUS" /usr/lib/at-spi2-registryd >/dev/null 2>&1 &
-	PIDS+=($!)
-fi
-
+start_ui_stack
 cat > "$WORK/atspi-drive.py" <<'DRIVEEOF'
 import gi, time, sys
 gi.require_version("Atspi", "2.0")
@@ -1161,14 +1119,10 @@ DRV wait_text "Which folders should" 60 || { DRV dump; fail "choose folders neve
 DRV click "Not now" || fail "could not pick Not now"
 sleep 2
 json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders | jq -e --arg id "$BETA_ID" 'all(.[]; any(.devices[]?; .deviceID == $id) | not)' >/dev/null || fail "connecting alone shared a folder before an explicit Share"
-python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'PAIRASSERTEOF'
-import json, subprocess, sys
-home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
-key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
-def get(path):
-    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
-    return json.loads(out.stdout)
-devices = get("/rest/config/devices")
+python3 - "$BETA_ID" "$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/devices)" <<'PAIRASSERTEOF'
+import json, sys
+beta = sys.argv[1]
+devices = json.loads(sys.argv[2])
 match = [d for d in devices if d["deviceID"] == beta]
 assert len(match) == 1, f"beta missing from alpha config: {[d['deviceID'] for d in devices]}"
 device = match[0]
@@ -1236,14 +1190,10 @@ DRV toggle_row "Share team/notes-one" || fail "could not check the slash folder 
 DRV toggle_row "Share folder-two" || fail "could not check folder-two"
 DRV click "Share" || fail "could not click Share for the plaintext share"
 sleep 3
-python3 - "$ALPHA_HOME" "$ALPHA_GUI_PORT" "$BETA_ID" <<'SHAREASSERTEOF'
-import json, subprocess, sys
-home, port, beta = sys.argv[1], sys.argv[2], sys.argv[3]
-key = subprocess.run(["grep", "-oPm1", "(?<=<apikey>)[^<]+", home + "/config.xml"], capture_output=True, text=True).stdout.strip()
-def get(path):
-    out = subprocess.run(["curl", "-sS", "--max-time", "8", "-H", "X-API-Key: " + key, "http://127.0.0.1:" + port + path], capture_output=True, text=True)
-    return json.loads(out.stdout)
-folders = {f["id"]: f for f in get("/rest/config/folders")}
+python3 - "$BETA_ID" "$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/folders)" <<'SHAREASSERTEOF'
+import json, sys
+beta = sys.argv[1]
+folders = {f["id"]: f for f in json.loads(sys.argv[2])}
 assert "team/notes-one" in folders, f"slash folder missing: {sorted(folders)}"
 ids1 = [d["deviceID"] for d in folders["team/notes-one"]["devices"]]
 assert beta in ids1, f"team/notes-one missing beta: {ids1}"
@@ -1375,29 +1325,11 @@ DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "UI never renewed Sy
 
 open_transfers
 DRV click "Small files first" || { DRV dump; fail "could not click Small files first"; }
-ORDER_OK=0
-for _ in $(seq 1 20); do
-	ORDER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .order 2>/dev/null)"
-	[ "$ORDER_NOW" = "smallestFirst" ] && { ORDER_OK=1; break; }
-	sleep 1
-done
-[ "$ORDER_OK" = 1 ] || fail "Small files first did not persist as smallestFirst (got: ${ORDER_NOW:-missing})"
+wait_json "order smallestFirst" "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' '.order == "smallestFirst"' 20 || fail "Small files first did not persist as smallestFirst"
 DRV click "Data saver" || { DRV dump; fail "could not enable Data saver"; }
-SAVER_ON=0
-for _ in $(seq 1 20); do
-	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
-	[ "$SAVER_NOW" = "true" ] && { SAVER_ON=1; break; }
-	sleep 1
-done
-[ "$SAVER_ON" = 1 ] || fail "Data saver did not persist on (got: ${SAVER_NOW:-missing})"
+wait_json "dataSaver true" "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' '.dataSaver == true' 20 || fail "Data saver did not persist on"
 DRV click "Data saver" || { DRV dump; fail "could not disable Data saver"; }
-SAVER_OFF=0
-for _ in $(seq 1 20); do
-	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
-	[ "$SAVER_NOW" = "false" ] && { SAVER_OFF=1; break; }
-	sleep 1
-done
-[ "$SAVER_OFF" = 1 ] || fail "Data saver did not persist off (got: ${SAVER_NOW:-missing})"
+wait_json "dataSaver false" "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' '.dataSaver == false' 20 || fail "Data saver did not persist off"
 DRV click "Close" || fail "could not close the transfers modal"
 DRV assert_no_text "Ignore patterns for team/notes-one" || fail "Folder menu remained open after selecting Transfers"
 open_transfers
@@ -1406,23 +1338,11 @@ DRV click "Close" || fail "Could not dismiss reopened transfers"
 DRV click "Settings" || fail "could not open settings for the metered override"
 DRV click_prefix "Treat this connection as metered" || { DRV dump; fail "could not open the metered connection chooser"; }
 DRV click "Metered" || { DRV dump; fail "could not choose Metered"; }
-METERED_ON=0
-for _ in $(seq 1 30); do
-	METERED_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .metered 2>/dev/null)"
-	[ "$METERED_NOW" = "true" ] && { METERED_ON=1; break; }
-	sleep 1
-done
-[ "$METERED_ON" = 1 ] || fail "the engine never saw the forced metered connection"
+wait_json "metered true" "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' '.metered == true' 30 || fail "the engine never saw the forced metered connection"
 DRV click "Folders" || fail "could not return to folders for the metered transfer test"
 open_transfers
 DRV click "Data saver" || { DRV dump; fail "could not enable Data saver for the metered test"; }
-SAVER_ON=0
-for _ in $(seq 1 20); do
-	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
-	[ "$SAVER_NOW" = "true" ] && { SAVER_ON=1; break; }
-	sleep 1
-done
-[ "$SAVER_ON" = 1 ] || fail "Data saver did not persist on for the metered test"
+wait_json "dataSaver true" "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' '.dataSaver == true' 20 || fail "Data saver did not persist on for the metered test"
 DRV click "Close" || fail "could not close the metered transfer settings"
 
 dd if=/dev/urandom of="$WORK/beta-one/metered-video.bin" bs=1M count=12 status=none || fail "could not seed the metered video fixture"
@@ -1464,13 +1384,7 @@ DRV click "Folders" || fail "could not return to folders after the metered test"
 DRV wait_text "Synced with e2e-beta" 30 || { DRV dump; fail "resumed delivery never reached peer confirmation"; }
 open_transfers
 DRV click "Data saver" || { DRV dump; fail "could not reset Data saver"; }
-SAVER_OFF=0
-for _ in $(seq 1 20); do
-	SAVER_NOW="$(curlconf "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' -f 2>/dev/null | jq -r .dataSaver 2>/dev/null)"
-	[ "$SAVER_NOW" = "false" ] && { SAVER_OFF=1; break; }
-	sleep 1
-done
-[ "$SAVER_OFF" = 1 ] || fail "Data saver did not reset before the priority fixture"
+wait_json "dataSaver false" "$ALPHA_HOME" "$ALPHA_GUI_PORT" '/rest/roosync/v1/transfers?folder=team%2Fnotes-one' '.dataSaver == false' 20 || fail "Data saver did not reset before the priority fixture"
 DRV click "Close" || fail "could not close transfers after resetting Data saver"
 
 ORIGINAL_OPTIONS="$(json_get "$ALPHA_HOME" "$ALPHA_GUI_PORT" /rest/config/options)" || fail "could not read original alpha options"
