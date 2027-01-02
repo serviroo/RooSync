@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ios-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   proven:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -69,7 +73,8 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: 1.27.4
-          cache: false
+          cache: true
+          cache-dependency-path: Scripts/build-core.sh
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -131,7 +136,10 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: 1.27.4
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            Scripts/build-core.sh
+            Scripts/prepare-duo-simulator.sh
 
       - name: Install XcodeGen
         run: brew install xcodegen

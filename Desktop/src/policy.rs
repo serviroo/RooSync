@@ -242,7 +242,7 @@ fn lan_lock_path() -> Result<String, String> {
 
 pub fn with_lan_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let path = lan_lock_path()?;
-    let mut lock = fd_lock::RwLock::new(std::fs::OpenOptions::new().create(true).write(true).open(&path).map_err(|e| e.to_string())?);
+    let mut lock = fd_lock::RwLock::new(std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| e.to_string())?);
     let _guard = lock.write().map_err(|e| e.to_string())?;
     f()
 }

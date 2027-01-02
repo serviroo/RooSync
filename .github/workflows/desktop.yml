@@ -13,6 +13,10 @@ on:
       - "Core/**"
       - ".github/workflows/desktop.yml"
 
+concurrency:
+  group: desktop-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     strategy:
@@ -20,14 +24,19 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && github.actor == 'serviroo' && github.triggering_actor == 'serviroo' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'boat' || matrix.os }}
+    timeout-minutes: 15
     env:
       RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy
       - run: cargo build --manifest-path Desktop/Cargo.toml --locked
       - run: cargo test --manifest-path Desktop/Cargo.toml --locked
         if: runner.os == 'Linux'
+      - run: cargo clippy --manifest-path Desktop/Cargo.toml --locked --all-targets -- -D warnings
+        if: runner.os == 'Linux' || runner.os == 'macOS'
       - run: ./Desktop/target/debug/roosync help
         if: runner.os != 'Windows'
       - run: ./Desktop/target/debug/roosync.exe help

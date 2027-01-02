@@ -342,7 +342,7 @@ mod mac_network {
     unsafe extern "C" {
         fn nw_path_monitor_create() -> *mut c_void;
         fn nw_path_monitor_set_queue(m: *mut c_void, q: *mut c_void);
-        fn nw_path_monitor_set_update_handler(m: *mut c_void, b: *mut c_void);
+        fn nw_path_monitor_set_update_handler(m: *mut c_void, b: &'static block2::Block<dyn Fn(*mut c_void)>);
         fn nw_path_monitor_start(m: *mut c_void);
         fn nw_path_get_status(p: *mut c_void) -> i32;
         fn nw_path_is_expensive(p: *mut c_void) -> bool;
@@ -357,6 +357,21 @@ mod mac_network {
         SAMPLE.get_or_init(|| (Mutex::new(None), Condvar::new()))
     }
 
+    block2::global_block! {
+        static PATH_UPDATE = |path: *mut c_void| {
+            let status = unsafe { nw_path_get_status(path) };
+            let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let sample = NetworkSample {
+                usable: status == 1,
+                metered: unsafe { nw_path_is_expensive(path) || nw_path_is_constrained(path) },
+                signature: generation.to_string(),
+            };
+            let (lock, cvar) = sample_cell();
+            *lock.lock().unwrap() = Some(sample);
+            cvar.notify_all();
+        };
+    }
+
     fn install_monitor() {
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
@@ -364,21 +379,8 @@ mod mac_network {
                 let monitor = nw_path_monitor_create();
                 let queue = dispatch_queue_create(c"com.rooindustries.roosync.net".as_ptr(), std::ptr::null());
                 nw_path_monitor_set_queue(monitor, queue);
-                let handler = block2::RcBlock::new(|path: *mut c_void| {
-                    let status = nw_path_get_status(path);
-                    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let sample = NetworkSample {
-                        usable: status == 1,
-                        metered: nw_path_is_expensive(path) || nw_path_is_constrained(path),
-                        signature: generation.to_string(),
-                    };
-                    let (lock, cvar) = sample_cell();
-                    *lock.lock().unwrap() = Some(sample);
-                    cvar.notify_all();
-                });
-                nw_path_monitor_set_update_handler(monitor, block2::RcBlock::as_ptr(&handler).cast());
+                nw_path_monitor_set_update_handler(monitor, &PATH_UPDATE);
                 nw_path_monitor_start(monitor);
-                std::mem::forget(handler);
             }
             let (lock, cvar) = sample_cell();
             let guard = lock.lock().unwrap();

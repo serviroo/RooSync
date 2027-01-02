@@ -37,11 +37,11 @@ fn watch_portal_theme(ctx: egui::Context) {
             ctx.set_theme(theme);
             ctx.request_repaint();
         }
-        let mut signals = match proxy.receive_signal("SettingChanged") {
+        let signals = match proxy.receive_signal("SettingChanged") {
             Ok(s) => s,
             Err(_) => return,
         };
-        while let Some(signal) = signals.next() {
+        for signal in signals {
             let body = signal.body();
             let parsed = body.deserialize::<(String, String, zbus::zvariant::OwnedValue)>();
             if let Ok((namespace, key, value)) = parsed {
@@ -716,7 +716,7 @@ fn build_state(caches: &mut WorkerCaches, full: bool) -> UiState {
         };
         let status = folder.status.clone().unwrap_or_default();
         let paused = folder.paused || status.state == "paused";
-        let detail = roosync::status::folder_detail(paused, &entry, &status, &device_configs, &connected, &pause_reason, now, &snapshot.my_id);
+        let detail = roosync::status::folder_detail(paused, &entry, &status, &device_configs, &connected, &pause_reason, &snapshot.my_id);
         let label = if folder.label.is_empty() { folder.id.clone() } else { folder.label.clone() };
         state.folders.push(FolderCardRow {
             id: folder.id.clone(),
@@ -3405,32 +3405,27 @@ impl RoosyncApp {
                     ui.label(egui::RichText::new("Check folders to share, then Share.").size(12.5).color(caption_color(dark)));
                     ui.add_space(12.0);
                     let already: Vec<String> = self.share_rows.iter().filter(|r| r.row.shared).map(|r| Self::folder_display(&r.row)).collect();
-                    let count = self.share_rows.len();
-                    for idx in 0..count {
-                        if self.share_rows[idx].row.shared {
+                    for entry in &mut self.share_rows {
+                        if entry.row.shared {
                             continue;
                         }
-                        let name = Self::folder_display(&self.share_rows[idx].row);
-                        let path_caption = home_relative(&self.share_rows[idx].row.folder.path);
-                        let mut checked = self.share_rows[idx].checked;
+                        let name = Self::folder_display(&entry.row);
+                        let path_caption = home_relative(&entry.row.folder.path);
                         ui.horizontal(|ui| {
-                            square_checkbox(ui, &mut checked, &format!("Share {}", name));
+                            square_checkbox(ui, &mut entry.checked, &format!("Share {}", name));
                             ui.vertical(|ui| {
                                 ui.label(egui::RichText::new(&name).size(14.0));
                                 ui.label(egui::RichText::new(path_caption).size(12.5).color(caption_color(dark)));
                             });
                         });
-                        if checked != self.share_rows[idx].checked {
-                            self.share_rows[idx].checked = checked;
-                        }
-                        if self.share_rows[idx].needs_password && self.share_rows[idx].checked {
+                        if entry.needs_password && entry.checked {
                             ui.horizontal(|ui| {
                                 ui.add_space(24.0);
                                 ui.label(egui::RichText::new("Folder password").size(14.0));
-                                let edit = egui::TextEdit::singleline(&mut self.share_rows[idx].password).password(true).desired_width(180.0);
+                                let edit = egui::TextEdit::singleline(&mut entry.password).password(true).desired_width(180.0);
                                 let password_response = ui.add(edit);
                                 access_label(ui.ctx(), password_response.id, "Folder password");
-                                access_text_value(ui, password_response.id, &mut self.share_rows[idx].password);
+                                access_text_value(ui, password_response.id, &mut entry.password);
                             });
                             ui.add_space(4.0);
                         }
