@@ -4,8 +4,21 @@ use std::collections::HashSet;
 
 pub fn pause_folder(client: &crate::syncconfig::RestClient, id: &str, paused: bool) -> Result<(), String> {
     let body = serde_json::json!({"folder": id, "paused": paused}).to_string();
-    client.do_request("POST", "/rest/roosync/v1/pause", Some(body.as_bytes()))?;
-    Ok(())
+    let Err(e) = client.do_request("POST", "/rest/roosync/v1/pause", Some(body.as_bytes())) else {
+        return Ok(());
+    };
+    match fetch_folders(client) {
+        Ok(folders) if folders.iter().any(|f| f.id == id && f.paused == paused) => Ok(()),
+        _ => Err(e),
+    }
+}
+
+pub fn pause_folder_by_hand(client: &crate::syncconfig::RestClient, id: &str, paused: bool) -> Result<(), String> {
+    with_policy_lock(|| {
+        pause_folder(client, id, paused)?;
+        crate::settings::mutate_settings(|s| s.policy_paused_folders.retain(|f| f != id))?;
+        Ok(())
+    })
 }
 
 #[derive(Deserialize)]
@@ -14,57 +27,67 @@ struct FolderConfigEntry {
     paused: bool,
 }
 
+fn fetch_folders(client: &crate::syncconfig::RestClient) -> Result<Vec<FolderConfigEntry>, String> {
+    let data = client.do_request("GET", "/rest/config/folders", None)?;
+    serde_json::from_slice(&data).map_err(|e| format!("the Syncthing GUI returned an unexpected folder list: {}", e))
+}
+
+fn with_policy_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    crate::settings::with_lock_file("policy.lock", f)
+}
+
 pub fn apply_power_policy(client: &crate::syncconfig::RestClient) -> Result<(), String> {
+    with_policy_lock(|| apply_power_policy_inner(client))
+}
+
+fn apply_power_policy_inner(client: &crate::syncconfig::RestClient) -> Result<(), String> {
     let settings = crate::settings::load_settings()?;
     if !settings.schedule_enabled && !settings.wait_for_power && settings.policy_paused_folders.is_empty() {
         return Ok(());
     }
-    let data = client.do_request("GET", "/rest/config/folders", None)?;
-    let folders: Vec<FolderConfigEntry> = serde_json::from_slice(&data)
-        .map_err(|e| format!("the Syncthing GUI returned an unexpected folder list: {}", e))?;
+    let folders = fetch_folders(client)?;
     let restricted = crate::settings::is_policy_restricted(&settings);
     let mut policy_paused: HashSet<String> = settings.policy_paused_folders.iter().cloned().collect();
     let mut changed = false;
+    let mut outcome = Ok(());
     if restricted {
-        for folder in &folders {
-            if folder.paused || policy_paused.contains(&folder.id) {
-                continue;
+        let running: Vec<String> = folders.iter().filter(|f| !f.paused).map(|f| f.id.clone()).collect();
+        if !running.iter().all(|id| policy_paused.contains(id)) {
+            policy_paused.extend(running.iter().cloned());
+            crate::settings::mutate_settings(|settings| {
+                settings.policy_paused_folders = policy_paused.iter().cloned().collect();
+            })?;
+        }
+        for id in &running {
+            if let Err(e) = pause_folder(client, id, true) {
+                outcome = Err(e);
+                break;
             }
-            pause_folder(client, &folder.id, true)?;
-            policy_paused.insert(folder.id.clone());
-            changed = true;
         }
     } else {
-        let existing: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
         for folder in &folders {
-            if !policy_paused.contains(&folder.id) || !folder.paused {
+            if !policy_paused.contains(&folder.id) {
                 continue;
             }
-            pause_folder(client, &folder.id, false)?;
+            if folder.paused {
+                if let Err(e) = pause_folder(client, &folder.id, false) {
+                    outcome = Err(e);
+                    break;
+                }
+            }
             policy_paused.remove(&folder.id);
             changed = true;
         }
-        let stale: Vec<String> = policy_paused.iter().filter(|id| !existing.contains(*id)).cloned().collect();
-        for id in stale {
-            policy_paused.remove(&id);
-            changed = true;
-        }
     }
-    if !changed {
-        let current: HashSet<String> = folders.iter().map(|f| f.id.clone()).collect();
-        let stale: Vec<String> = policy_paused.iter().filter(|id| !current.contains(*id)).cloned().collect();
-        if stale.is_empty() {
-            return Ok(());
-        }
-        for id in stale {
-            policy_paused.remove(&id);
-        }
+    let tracked = policy_paused.len();
+    policy_paused.retain(|id| folders.iter().any(|f| &f.id == id));
+    if !changed && policy_paused.len() == tracked {
+        return outcome;
     }
-    let list: Vec<String> = policy_paused.iter().cloned().collect();
     crate::settings::mutate_settings(|settings| {
-        settings.policy_paused_folders = list;
+        settings.policy_paused_folders = policy_paused.into_iter().collect();
     })?;
-    Ok(())
+    outcome
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -235,16 +258,8 @@ pub fn apply_lan_restriction(client: &crate::syncconfig::RestClient, enabled: bo
     })
 }
 
-fn lan_lock_path() -> Result<String, String> {
-    let dir = crate::engine::state_dir()?;
-    Ok(format!("{}/lan.lock", dir))
-}
-
 pub fn with_lan_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let path = lan_lock_path()?;
-    let mut lock = fd_lock::RwLock::new(std::fs::OpenOptions::new().create(true).write(true).open(&path).map_err(|e| e.to_string())?);
-    let _guard = lock.write().map_err(|e| e.to_string())?;
-    f()
+    crate::settings::with_lock_file("lan.lock", f)
 }
 
 pub fn restrict_new_devices(client: &crate::syncconfig::RestClient) -> Result<(), String> {
@@ -292,3 +307,65 @@ fn restrict_new_devices_inner(client: &crate::syncconfig::RestClient) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn only_folders_the_schedule_paused_are_resumed() {
+        let dir = std::env::temp_dir().join(format!("roosync-policy-{}", std::process::id()));
+        std::env::set_var("ROOSYNC_STATE_DIR", &dir);
+        let folders = Arc::new(Mutex::new(BTreeMap::from([("ok", false), ("reply lost", false), ("user", false)])));
+        let refused = Arc::new(Mutex::new("user"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (state, refuse) = (folders.clone(), refused.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let head: Vec<String> = reader.by_ref().lines().map(|l| l.unwrap()).take_while(|l| !l.is_empty()).collect();
+                let length = head.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let mut folders = state.lock().unwrap();
+                let mut status = "200 OK";
+                if head[0].starts_with("POST") {
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    if request["folder"] == *refuse.lock().unwrap() {
+                        status = "500 Refused";
+                    } else {
+                        *folders.get_mut(request["folder"].as_str().unwrap()).unwrap() = request["paused"].as_bool().unwrap();
+                        if request["folder"] == "reply lost" {
+                            continue;
+                        }
+                    }
+                }
+                let list: Vec<_> = folders.iter().map(|(id, paused)| serde_json::json!({"id": id, "paused": paused})).collect();
+                let list = serde_json::to_string(&list).unwrap();
+                write!(reader.get_mut(), "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{list}", list.len()).unwrap();
+            }
+        });
+        let client = crate::syncconfig::new_rest_client(&crate::syncconfig::GuiConfig { address, api_key: "key".into(), tls: false, config_dir: dir.clone() }).unwrap();
+        let now = crate::settings::minutes_of_day_now();
+        crate::settings::mutate_settings(|s| {
+            s.schedule_enabled = true;
+            s.window_start_minutes = (now + 60) % 1440;
+            s.window_end_minutes = (now + 120) % 1440;
+        })
+        .unwrap();
+
+        assert!(apply_power_policy(&client).is_err());
+        *refused.lock().unwrap() = "";
+        pause_folder_by_hand(&client, "user", true).unwrap();
+        assert_eq!(folders.lock().unwrap().values().filter(|paused| **paused).count(), 3);
+
+        crate::settings::mutate_settings(|s| s.schedule_enabled = false).unwrap();
+        apply_power_policy(&client).unwrap();
+        assert_eq!(*folders.lock().unwrap(), BTreeMap::from([("ok", false), ("reply lost", false), ("user", true)]));
+        assert!(crate::settings::load_settings().unwrap().policy_paused_folders.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

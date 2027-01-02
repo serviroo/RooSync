@@ -63,13 +63,12 @@ pub fn settings_path() -> Result<String, String> {
     Ok(format!("{}/settings.json", dir))
 }
 
-fn lock_path() -> Result<String, String> {
-    let dir = crate::engine::state_dir()?;
-    Ok(format!("{}/settings.lock", dir))
+pub fn with_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_lock_file("settings.lock", f)
 }
 
-pub fn with_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let path = lock_path()?;
+pub fn with_lock_file<T>(name: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let path = format!("{}/{}", crate::engine::state_dir()?, name);
     let mut lock = fd_lock::RwLock::new(std::fs::OpenOptions::new().create(true).write(true).open(&path).map_err(|e| e.to_string())?);
     let _guard = lock.write().map_err(|e| e.to_string())?;
     f()
