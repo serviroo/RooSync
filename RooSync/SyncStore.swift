@@ -234,7 +234,7 @@ final class SyncStore {
                 guard let self else { return }
                 let cellular = path.usesInterfaceType(.cellular)
                 self.isCellular = cellular
-                let metered = cellular || path.isExpensive || path.isConstrained
+                let metered = path.isMetered
                 let usable = path.status == .satisfied
                 if !usable {
                     self.markAllTransfersStale("The network is unavailable")
@@ -387,6 +387,19 @@ final class SyncStore {
         return false
     }
 
+    private func loadSnapshot(epoch: Int) async throws -> RooSyncSnapshotPayload? {
+        do {
+            return try await api.snapshot(includeDiscovery: true, includeTransfers: true)
+        } catch APIError.configuredFolderIDCollision {
+            guard !Task.isCancelled, epoch == refreshEpoch else { return nil }
+            folders = []
+            statuses = [:]
+            pendingFolders = []
+            foldersLoaded = false
+            throw SyncStoreError.canonicalFolderIDCollision
+        }
+    }
+
     func refresh(isPassive: Bool = false, force: Bool = false) async {
         var passiveToken: Int?
         if isPassive {
@@ -421,17 +434,7 @@ final class SyncStore {
             if let lastNetworkState {
                 await reportNetworkState(metered: lastNetworkState.metered, usable: lastNetworkState.usable, changed: false)
             }
-            var snap: RooSyncSnapshotPayload
-            do {
-                snap = try await api.snapshot(includeDiscovery: true, includeTransfers: true)
-            } catch APIError.configuredFolderIDCollision {
-                guard !Task.isCancelled, epoch == refreshEpoch else { return }
-                folders = []
-                statuses = [:]
-                pendingFolders = []
-                foldersLoaded = false
-                throw SyncStoreError.canonicalFolderIDCollision
-            }
+            guard var snap = try await loadSnapshot(epoch: epoch) else { return }
             let refreshedDeviceID = snap.myID.isEmpty ? deviceID : snap.myID
             let bookmarksUpdated = await restoreBookmarksIfNeeded(for: snap.folders)
             let folderPathSig = snap.folders.map { "\($0.id)=\($0.path)" }.joined(separator: "\n")
@@ -441,16 +444,8 @@ final class SyncStore {
                 lastReconciledFolderSignature = folderPathSig
             }
             if bookmarksUpdated || pathsReconciled {
-                do {
-                    snap = try await api.snapshot(includeDiscovery: true, includeTransfers: true)
-                } catch APIError.configuredFolderIDCollision {
-                    guard !Task.isCancelled, epoch == refreshEpoch else { return }
-                    folders = []
-                    statuses = [:]
-                    pendingFolders = []
-                    foldersLoaded = false
-                    throw SyncStoreError.canonicalFolderIDCollision
-                }
+                guard let updated = try await loadSnapshot(epoch: epoch) else { return }
+                snap = updated
                 lastReconciledFolderSignature = snap.folders.map { "\($0.id)=\($0.path)" }.joined(separator: "\n")
             }
             var shouldDrainInbox = !isPassive || !shareInboxDrainedOnce || shareInboxPendingCount > 0
@@ -852,9 +847,8 @@ final class SyncStore {
                 self.applyThermalProfile()
                 try await self.ensureCoreRunning()
                 let path = self.pathMonitor.currentPath
-                let cellular = path.usesInterfaceType(.cellular)
                 await self.reportNetworkState(
-                    metered: cellular || path.isExpensive || path.isConstrained,
+                    metered: path.isMetered,
                     usable: path.status == .satisfied,
                     changed: true
                 )
@@ -977,10 +971,9 @@ final class SyncStore {
             try await ensureCoreRunning()
             try await waitForCore(until: min(deadline, clock.now.advanced(by: .seconds(5))))
             let path = pathMonitor.currentPath
-            let cellular = path.usesInterfaceType(.cellular)
             let usable = path.status == .satisfied
             await reportNetworkState(
-                metered: cellular || path.isExpensive || path.isConstrained,
+                metered: path.isMetered,
                 usable: usable,
                 changed: usable
             )
@@ -1322,8 +1315,10 @@ final class SyncStore {
         guard !isLocalDeviceID(deviceID) else {
             throw SyncStoreError.localDeviceCannotBeShared
         }
-        let folderID = folder.id
-        let path = expectedPath ?? (shared ? folder.path : "")
+        try await shareWithPeer(folderID: folder.id, deviceID: deviceID, shared: shared, path: expectedPath ?? (shared ? folder.path : ""), password: password)
+    }
+
+    nonisolated private func shareWithPeer(folderID: String, deviceID: String, shared: Bool = true, path: String, password: String = "") async throws {
         try await Task.detached {
             var error: NSError?
             if !RoosyncmobileShareFolderWithPeer(folderID, deviceID, shared, path, password, &error) {
@@ -1369,15 +1364,8 @@ final class SyncStore {
         let canonical = Self.canonicalDeviceID(deviceID)
         let configured = try await loadConfiguredFolders()
         if let existing = configured.first(where: { $0.path == url.path }) {
-            let folderID = existing.id
-            let livePath = existing.path
-            try await Task.detached {
-                var error: NSError?
-                if !RoosyncmobileShareFolderWithPeer(folderID, canonical, true, livePath, password, &error) {
-                    throw error ?? SyncStoreError.sharingUpdateFailed
-                }
-            }.value
-            return (folderID, livePath)
+            try await shareWithPeer(folderID: existing.id, deviceID: canonical, path: existing.path, password: password)
+            return (existing.id, existing.path)
         }
         let label = try normalizedFolderName(name)
         let folderID = UUID().uuidString.lowercased()
@@ -1469,15 +1457,7 @@ final class SyncStore {
             try await requirePendingOffer(folder)
             if let existing = configuredFolders.first(where: { folderIDsMatchExactly($0.id, folder.id) }) {
                 guard let expectedPath, existing.path.utf8.elementsEqual(expectedPath.utf8) else { throw SyncStoreError.offerChanged }
-                let folderID = existing.id
-                let livePath = existing.path
-                let offeringDevice = folder.deviceID
-                try await Task.detached {
-                    var error: NSError?
-                    if !RoosyncmobileShareFolderWithPeer(folderID, offeringDevice, true, livePath, "", &error) {
-                        throw error ?? SyncStoreError.sharingUpdateFailed
-                    }
-                }.value
+                try await shareWithPeer(folderID: existing.id, deviceID: folder.deviceID, path: existing.path)
                 releaseGate()
                 await refresh()
             } else if configuredFolders.contains(where: { $0.id == folder.id }) {
@@ -1631,7 +1611,7 @@ final class SyncStore {
         return result.sorted { $0.url.lastPathComponent.localizedCaseInsensitiveCompare($1.url.lastPathComponent) == .orderedAscending }
     }
 
-    nonisolated private static let syncthingInternalNames: Set<String> = [".stfolder", ".stversions", ".stignore"]
+    nonisolated fileprivate static let syncthingInternalNames: Set<String> = [".stfolder", ".stversions", ".stignore"]
 
     func scanConflicts(in folder: SyncthingFolder) async -> [ConflictFile] {
         let sequence = statuses[folder.id]?.sequence ?? -1
@@ -2821,16 +2801,6 @@ final class SyncStore {
         return loadedFolders
     }
 
-    private func hasCanonicalFolderIDCollision(_ folderIDs: [String]) -> Bool {
-        var normalizedIDs = Set<String>()
-        for folderID in folderIDs {
-            if !normalizedIDs.insert(folderID.precomposedStringWithCanonicalMapping).inserted {
-                return true
-            }
-        }
-        return false
-    }
-
     private func folderIDsMatchExactly(_ lhs: String, _ rhs: String) -> Bool {
         lhs.utf8.elementsEqual(rhs.utf8)
     }
@@ -3003,6 +2973,10 @@ struct ConflictNameDetails: Equatable, Sendable {
     let modifierID: String?
 }
 
+private extension NWPath {
+    var isMetered: Bool { usesInterfaceType(.cellular) || isExpensive || isConstrained }
+}
+
 func parseConflictNameDetails(_ name: String) -> ConflictNameDetails? {
     guard !name.hasPrefix(".syncthing."), !name.hasPrefix("~syncthing~"),
           let marker = name.range(of: ".sync-conflict-", options: .backwards) else { return nil }
@@ -3023,10 +2997,9 @@ func parseConflictNameDetails(_ name: String) -> ConflictNameDetails? {
     }
     let fileExtension = extensionStart.map { String(suffix[$0...]) } ?? ""
     let originalName = String(name[..<marker.lowerBound])
-    let internalNames: Set<String> = [".stfolder", ".stversions", ".stignore"]
     guard !originalName.isEmpty, originalName != ".", originalName != "..",
           !originalName.contains("/"), !originalName.contains("\\"),
-          !internalNames.contains(originalName.lowercased()),
+          !SyncStore.syncthingInternalNames.contains(originalName.lowercased()),
           !originalName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
     return ConflictNameDetails(originalName: originalName, extensionSuffix: fileExtension, modifierID: modifier)
 }

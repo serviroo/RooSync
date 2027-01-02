@@ -914,16 +914,6 @@ final class SyncthingAPI: Sendable {
         }
     }
 
-    private func hasCanonicalFolderIDCollision(_ folderIDs: [String]) -> Bool {
-        var normalizedIDs = Set<String>()
-        for folderID in folderIDs {
-            if !normalizedIDs.insert(folderID.precomposedStringWithCanonicalMapping).inserted {
-                return true
-            }
-        }
-        return false
-    }
-
     func options() async throws -> SyncthingOptions {
         try await decoded("/rest/config/options")
     }
@@ -979,18 +969,23 @@ final class SyncthingAPI: Sendable {
     }
 
     private func folderConfigPath(_ id: String) throws -> String {
-        guard let encodedID = id.addingPercentEncoding(withAllowedCharacters: Self.pathComponentCharacters) else {
-            throw APIError.invalidURL
-        }
-        return "/rest/config/folders/\(encodedID)"
+        try configPath("folders", id)
     }
 
     private func deviceConfigPath(_ id: String) throws -> String {
+        try configPath("devices", id)
+    }
+
+    private func configPath(_ kind: String, _ id: String) throws -> String {
         guard let encodedID = id.addingPercentEncoding(withAllowedCharacters: Self.pathComponentCharacters) else {
             throw APIError.invalidURL
         }
-        return "/rest/config/devices/\(encodedID)"
+        return "/rest/config/\(kind)/\(encodedID)"
     }
+}
+
+func hasCanonicalFolderIDCollision(_ folderIDs: [String]) -> Bool {
+    Set(folderIDs.map(\.precomposedStringWithCanonicalMapping)).count < folderIDs.count
 }
 
 enum APIError: LocalizedError {
