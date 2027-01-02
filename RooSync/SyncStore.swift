@@ -3048,6 +3048,12 @@ struct ConflictFile: Identifiable, Equatable, Sendable {
     var id: String { url.path }
     var originalFileName: String { originalName + extensionSuffix }
 
+    func hasSameFiles(as other: ConflictFile) -> Bool {
+        originalExists == other.originalExists
+            && conflictSize == other.conflictSize && originalSize == other.originalSize
+            && conflictModifiedAt == other.conflictModifiedAt && originalModifiedAt == other.originalModifiedAt
+    }
+
     init(url: URL, includeDigests: Bool = false) {
         self.url = url
         let details = parseConflictNameDetails(url.lastPathComponent)
