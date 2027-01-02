@@ -22,22 +22,34 @@ NOT_FOUND = "\n".join([
     DENIAL,
 ])
 DRIVER = """
-import json, runpy, sys, time
+import json, runpy, signal, sys, time
+signal.alarm(10)
 startup = runpy.run_path("launch-installed-app.py")["startup"]
-args, budget = json.load(sys.stdin)
+args, budget = json.loads(sys.argv[1])
 startup(*args, time.monotonic() + budget)
 """
 
 
 def python(code):
-    return [sys.executable, "-c", code]
+    return [sys.executable, "-c", "import signal; signal.alarm(3)\n" + code]
 
 
-def start(launch, health=("true",), snapshot=("false",), budget=0.6):
-    return subprocess.run(
-        python(DRIVER), cwd=Path(__file__).parent, text=True, capture_output=True, timeout=7, check=False,
-        input=json.dumps([[BUNDLE, launch, health, snapshot], budget]),
-    )
+def start(launch, health=("true",), snapshot=("false",), budget=0.6, cancel=None):
+    args = [sys.executable, "-c", DRIVER, json.dumps([[BUNDLE, launch, health, snapshot], budget])]
+    with subprocess.Popen(args, cwd=Path(__file__).parent, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as driver:
+        try:
+            if cancel:
+                cancel(driver)
+            stdout, stderr = driver.communicate(timeout=7)
+            return subprocess.CompletedProcess(args, driver.returncode, stdout, stderr)
+        finally:
+            if driver.poll() is None:
+                driver.terminate()
+                try:
+                    driver.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    driver.kill()
 
 
 class StartupTests(unittest.TestCase):
@@ -52,6 +64,7 @@ class StartupTests(unittest.TestCase):
                 for marker in ("launch", "attempt=1", "elapsed=", "leader=running", "stdout=31B",
                                "pid=123", "stderr=50013B", "Busy", "timed out", "snapshot=exit:1"):
                     self.assertIn(marker, result.stderr)
+                self.assertEqual(result.stdout, "")
                 self.assertNotIn("private", result.stderr)
                 self.assertLess(len(result.stderr), 1000)
                 self.assertEqual(result.stderr.count("phase=launch start"), 1)
@@ -72,7 +85,7 @@ class StartupTests(unittest.TestCase):
     def test_only_exact_completed_denial_retries_and_health_must_pass_twice(self):
         with tempfile.TemporaryDirectory() as tmp:
             seen = Path(tmp) / "seen"
-            launch = ["sh", "-c", 'test -e "$1" || { touch "$1"; echo "$2" >&2; exit 1; }', "sh", str(seen), NOT_FOUND]
+            launch = ["sh", "-c", 'test -e "$1" || { : > "$1"; echo "$2" >&2; exit 1; }', "sh", str(seen), NOT_FOUND]
             health = ["sh", "-c", 'printf h >> "$1"', "sh", str(seen)]
             result = start(launch, health, budget=3)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -102,7 +115,7 @@ class StartupTests(unittest.TestCase):
 
     def test_failed_confirmation_and_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
-            health = ["sh", "-c", 'test ! -e "$1" && touch "$1"', "sh", tmp + "/healthy"]
+            health = ["sh", "-c", 'test ! -e "$1" && : > "$1"', "sh", tmp + "/healthy"]
             result = start(["true"], health, python("import signal; signal.pause()"))
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr.count("phase=confirm start"), 1)
@@ -118,18 +131,47 @@ class StartupTests(unittest.TestCase):
         self.assertNotIn("private", result.stderr)
         self.assertNotIn("888", result.stderr.split("snapshot=")[-1])
 
+    def test_stalled_fixture_expires_without_its_supervisor(self):
+        result = subprocess.run(python("signal.pause()"), timeout=5, check=False)
+        self.assertEqual(result.returncode, -signal.SIGALRM)
+
     def test_cancellation_reaps_child_without_retry_or_snapshot(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            pid = Path(tmp) / "pid"
-            result = start(python(
-                f"import os, signal, pathlib; pathlib.Path({str(pid)!r}).write_text(str(os.getpid())); "
-                "signal.alarm(5); os.kill(os.getppid(), signal.SIGINT); signal.pause()"
-            ))
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(pid.read_text()), 0)
-        self.assertEqual(result.returncode, -signal.SIGINT)
-        self.assertNotIn("snapshot=", result.stderr)
-        self.assertNotIn("phase=health", result.stderr)
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:
+            path = tmp + "/ready"
+            ready.bind(path)
+            ready.settimeout(3)
+            for phase in ("launch", "health", "confirm", "snapshot"):
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    with self.subTest(phase=phase, sig=sig):
+                        first = tmp + f"/first-{sig}"
+                        fixture = python(f"""
+import os, pathlib, socket, sys
+if {phase!r} == "confirm" and not pathlib.Path({first!r}).exists():
+    pathlib.Path({first!r}).touch()
+    sys.exit(0)
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+    sender.sendto(str(os.getpid()).encode(), {path!r})
+signal.pause()
+""")
+
+                        def cancel(driver, signum=sig):
+                            pid = int(ready.recv(32))
+                            driver.send_signal(signum)
+                            driver.wait(timeout=3)
+                            with self.assertRaises(ProcessLookupError):
+                                os.kill(pid, 0)
+
+                        result = start(
+                            fixture if phase == "launch" else ["false" if phase == "snapshot" else "true"],
+                            fixture if phase in ("health", "confirm") else ["true"],
+                            fixture if phase == "snapshot" else ["false"],
+                            cancel=cancel,
+                        )
+                        self.assertEqual(result.returncode, -sig, result.stderr)
+                        if phase == "launch":
+                            self.assertNotIn("phase=health", result.stderr)
+                        self.assertNotIn("retry=", result.stderr)
+                        self.assertNotIn("snapshot=", result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 import os
 import re
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -26,6 +28,58 @@ def report(message):
         return
 
 
+def capture(command, deadline, stdin=None):
+    cancelled = None
+
+    def wake(signum, frame):
+        nonlocal cancelled
+        if signum != signal.SIGCHLD and cancelled is None:
+            cancelled = signum
+
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    previous = signal.set_wakeup_fd(writer)
+    handlers = {sig: signal.signal(sig, wake) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)}
+    try:
+        if cancelled or time.monotonic() >= deadline:
+            return None, b"", b"", "not-started"
+        with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                stdout, stderr = bytearray(), bytearray()
+                assert process.stdout is not None and process.stderr is not None
+                pipes = {process.stdout.fileno(): ("stdout", stdout), process.stderr.fileno(): ("stderr", stderr)}
+                while not cancelled and (pipes or process.poll() is None):
+                    remaining = deadline - time.monotonic()
+                    ready = select.select([reader, *pipes], [], [], remaining)[0] if remaining > 0 else []
+                    if not ready or time.monotonic() >= deadline:
+                        status = process.poll()
+                        leader = "running" if status is None else f"exit:{status}"
+                        opened = ",".join(name for name, _ in pipes.values()) or "none"
+                        return status, stdout, stderr, f"leader={leader} open={opened}"
+                    for stream in ready:
+                        if stream == reader:
+                            os.read(reader, 1024)
+                            continue
+                        chunk = os.read(stream, 32768)
+                        if chunk:
+                            pipes[stream][1].extend(chunk)
+                        else:
+                            del pipes[stream]
+                return process.returncode, stdout, stderr, ""
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    finally:
+        signal.set_wakeup_fd(previous)
+        os.close(reader)
+        os.close(writer)
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+        if cancelled:
+            signal.signal(cancelled, signal.SIG_DFL)
+            signal.raise_signal(cancelled)
+
+
 def run(command, phase, attempt, deadline, bundle):
     tool = command[0] if command[0] in ("xcrun", "curl") else "process"
     start = time.monotonic()
@@ -38,44 +92,29 @@ def run(command, phase, attempt, deadline, bundle):
         sys.exit(failure)
     report(f"phase={phase} start {label} remaining={deadline - start:.3f}s")
     try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        code, stdout, stderr, timeout = capture(command, deadline)
     except OSError as error:
         report(f"phase={phase} error {label} elapsed={time.monotonic() - start:.3f}s errno={error.errno}")
         sys.exit(f"E2E failure: could not start {tool}.")
-    with process:
-        try:
-            stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired as error:
-            status = process.poll()
-            leader = "running" if status is None else f"exit:{status}"
-            pipes = [name for name in ("stdout", "stderr") if not getattr(process, name).closed]
-            process.kill()
-            process.wait()
-            if pipes:
-                stdout, stderr = error.stdout or b"", error.stderr or b""
-            else:
-                stdout, stderr = process.communicate()
-            report(f"phase={phase} timeout {label} elapsed={time.monotonic() - start:.3f}s "
-                   f"leader={leader} open={','.join(pipes) or 'none'} "
-                   f"stdout={describe(stdout, bundle)} stderr={describe(stderr, bundle)}")
-            sys.exit(failure)
-        except BaseException:
-            process.kill()
-            raise
-    report(f"phase={phase} end {label} elapsed={time.monotonic() - start:.3f}s exit={process.returncode} "
-           f"stdout={describe(stdout, bundle)} stderr={describe(stderr, bundle)}")
-    return process.returncode, stdout, stderr
+    result = "timeout" if timeout else "end"
+    report(f"phase={phase} {result} {label} elapsed={time.monotonic() - start:.3f}s "
+           f"{timeout or f'exit={code}'} stdout={describe(stdout, bundle)} stderr={describe(stderr, bundle)}")
+    if timeout:
+        sys.exit(failure)
+    return code, stdout, stderr
 
 
 def snapshot_state(command, bundle):
     report(f"host_load_1m={os.getloadavg()[0]:.2f}")
-    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=2, check=False)
-    if result.returncode:
-        report(f"snapshot=exit:{result.returncode}")
+    code, stdout, _, timeout = capture(command, time.monotonic() + 2, stdin=subprocess.DEVNULL)
+    if timeout:
+        report("snapshot=timeout")
+        return
+    if code:
+        report(f"snapshot=exit:{code}")
         return
     app = springboard = "unseen"
-    for line in result.stdout.splitlines():
+    for line in stdout.splitlines():
         fields = line.split()
         if len(fields) != 3:
             continue
@@ -126,8 +165,6 @@ def startup(bundle, launch, health, snapshot, deadline):
     except SystemExit:
         try:
             snapshot_state(snapshot, bundle)
-        except subprocess.TimeoutExpired:
-            report("snapshot=timeout")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report(f"snapshot=unavailable error={type(error).__name__}")
         raise

@@ -63,6 +63,9 @@ jobs:
       - name: Record the tested files
         run: echo "::notice title=tested-tree::$(git rev-parse 'HEAD^{tree}')"
 
+      - name: Test simulator launcher supervision
+        run: python3 -B Scripts/test_launch_installed_app.py
+
       - uses: actions/setup-go@v6
         with:
           go-version: 1.27.4
@@ -119,6 +122,9 @@ jobs:
 
       - name: Record the tested files
         run: echo "::notice title=tested-tree::$(git rev-parse 'HEAD^{tree}')"
+
+      - name: Test simulator launcher supervision
+        run: python3 -B Scripts/test_launch_installed_app.py
 
       - uses: actions/setup-go@v6
         with:
