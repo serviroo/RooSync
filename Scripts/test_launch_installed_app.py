@@ -34,7 +34,7 @@ def python(code):
     return [sys.executable, "-c", "import signal; signal.alarm(3)\n" + code]
 
 
-def start(launch, health=("true",), snapshot=("false",), budget=0.6, cancel=None):
+def start(launch, health=("true",), snapshot=("false",), budget=3, cancel=None):
     args = [sys.executable, "-c", DRIVER, json.dumps([[BUNDLE, launch, health, snapshot], budget])]
     with subprocess.Popen(args, cwd=Path(__file__).parent, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as driver:
@@ -59,7 +59,7 @@ class StartupTests(unittest.TestCase):
                 result = start(python(
                     f'import os, signal; os.write(1, b"{BUNDLE}: 123\\n"); '
                     'os.write(2, b"Busy private\\xff" + b"x"*50000); ' + close + 'signal.pause()'
-                ))
+                ), budget=1)
                 self.assertEqual(result.returncode, 1)
                 for marker in ("launch", "attempt=1", "elapsed=", "leader=running", "stdout=31B",
                                "pid=123", "stderr=50013B", "Busy", "timed out", "snapshot=exit:1"):
@@ -70,13 +70,13 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(result.stderr.count("phase=launch start"), 1)
 
     def test_exited_leader_with_unclosed_pipe_is_not_success(self):
-        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
             path = tmp + "/pipe"
             receiver.bind(path)
             result = start(python(
                 'import socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); '
                 f's.connect({path!r}); socket.send_fds(s,[b"x"],[1])'
-            ))
+            ), budget=1)
         self.assertEqual(result.returncode, 1)
         self.assertIn("leader=exit:0", result.stderr)
         self.assertIn("open=stdout", result.stderr)
@@ -87,27 +87,47 @@ class StartupTests(unittest.TestCase):
             seen = Path(tmp) / "seen"
             launch = ["sh", "-c", 'test -e "$1" || { : > "$1"; echo "$2" >&2; exit 1; }', "sh", str(seen), NOT_FOUND]
             health = ["sh", "-c", 'printf h >> "$1"', "sh", str(seen)]
-            result = start(launch, health, budget=3)
+            result = start(launch, health)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr.count("phase=launch start"), 2)
             self.assertIn("retry=FrontBoard.NotFound", result.stderr)
             self.assertEqual(seen.read_text(), "hh")
             self.assertIn("phase=confirm", result.stderr)
-        for message, stdout, code in [(NOT_FOUND + "\nextra", "", 1), (NOT_FOUND, "extra", 1),
-                                      (NOT_FOUND, "", 7), (NOT_FOUND.replace("NotFound", "Busy"), "", 1)]:
+        for message, stdout, code, cause in [
+            (NOT_FOUND + "\nextra", "", 1, "extra-stderr"),
+            (NOT_FOUND, "extra", 1, "unexpected-stdout"),
+            (NOT_FOUND, "", 7, "unexpected-exit"),
+            (NOT_FOUND.replace("NotFound", "Busy"), "", 1, "stderr-line-3"),
+        ]:
             launch = ["sh", "-c", 'printf %s "$1"; echo "$2" >&2; exit "$3"', "sh", stdout, message, str(code)]
             result = start(launch, snapshot=["/missing/private"])
             self.assertEqual(result.returncode, code)
             self.assertEqual(result.stderr.count("phase=launch start"), 1)
+            self.assertIn(f"retry-blocked={cause}", result.stderr)
             self.assertIn("snapshot=unavailable", result.stderr)
             self.assertNotIn("private", result.stderr)
+
+    def test_completed_launch_reports_symbolic_error_without_raw_detail(self):
+        message = (
+            "An error was encountered processing the command (domain=SimLaunchErrorDomain, code=-42):\n"
+            "The request was denied by service delegate (SBMainWorkspace) for reason: "
+            'LaunchRestricted ("private").\n\x1b[31m::error::private\r##[warning]private\n'
+        )
+        result = start(python(f"import os, sys; os.write(2, {message.encode()!r} + b'x'*50000); sys.exit(1)"))
+        self.assertEqual(result.returncode, 1)
+        for field in ("exit=1", f"stderr={len(message) + 50000}B", "SBMainWorkspace",
+                      "domain=SimLaunchErrorDomain", "code=-42", "reason=LaunchRestricted"):
+            self.assertIn(field, result.stderr)
+        for unsafe in ("private", "::", "##[", "\x1b"):
+            self.assertNotIn(unsafe, result.stderr)
+        self.assertLess(len(result.stderr), 1000)
 
     def test_expired_budget_never_starts_launch_or_retries_health(self):
         expired = start(["false"], budget=0)
         self.assertEqual(expired.returncode, 1)
         self.assertIn("phase=launch expired", expired.stderr)
         self.assertNotIn("phase=launch start", expired.stderr)
-        stalled = start(["true"], python("import signal; signal.pause()"))
+        stalled = start(["true"], python("import signal; signal.pause()"), budget=1)
         self.assertEqual(stalled.returncode, 1)
         self.assertIn("phase=health timeout", stalled.stderr)
         self.assertNotIn("phase=confirm", stalled.stderr)
@@ -136,7 +156,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(result.returncode, -signal.SIGALRM)
 
     def test_cancellation_reaps_child_without_retry_or_snapshot(self):
-        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:
             path = tmp + "/ready"
             ready.bind(path)
             ready.settimeout(3)

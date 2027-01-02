@@ -132,6 +132,34 @@ def wait_for_retry(deadline):
     time.sleep(min(2, remaining, max(0.1, remaining / 2)))
 
 
+def report_denial(code, stdout, error, expected):
+    if code != 1:
+        cause = "unexpected-exit"
+    elif stdout:
+        cause = "unexpected-stdout"
+    elif error[:len(expected)] == expected:
+        cause = "extra-stderr"
+    else:
+        mismatch = next(i for i, line in enumerate(expected) if i >= len(error) or error[i] != line)
+        cause = f"stderr-line-{mismatch + 1}"
+    details = [f"retry-blocked={cause}", f"stderr-lines={len(error)}"]
+    for text in error[:8]:
+        header = re.fullmatch(
+            r"(?:An error was encountered processing the command|Underlying error) "
+            r"\(domain=([A-Z][A-Za-z0-9]{1,64}Domain|com\.apple\.[A-Za-z.]{1,64}), code=(-?[0-9]{1,10})\):",
+            text,
+        )
+        if header:
+            details.append(f"domain={header[1]} code={header[2]}")
+        reason = re.match(
+            r"The request was denied by service delegate \([A-Za-z]{1,64}\) for reason: "
+            r"([A-Z][A-Za-z]{1,47})(?: \(|\.?$)", text,
+        )
+        if reason:
+            details.append(f"reason={reason[1]}")
+    report(" ".join(dict.fromkeys(details)))
+
+
 def startup(bundle, launch, health, snapshot, deadline):
     denial = (
         "The request was denied by service delegate (SBMainWorkspace) for reason: "
@@ -152,6 +180,7 @@ def startup(bundle, launch, health, snapshot, deadline):
                 break
             error = [line.strip() for line in stderr.decode(errors="replace").splitlines()]
             if code != 1 or stdout or error != unregistered:
+                report_denial(code, stdout, error, unregistered)
                 sys.exit(code)
             report("retry=FrontBoard.NotFound")
             wait_for_retry(deadline)
