@@ -67,6 +67,9 @@ jobs:
       - name: Record the tested files
         run: echo "::notice title=tested-tree::$(git rev-parse 'HEAD^{tree}')"
 
+      - name: Test simulator launcher supervision
+        run: python3 -B Scripts/test_launch_installed_app.py
+
       - uses: actions/setup-go@v6
         with:
           go-version: 1.27.4
@@ -78,6 +81,8 @@ jobs:
 
       - name: Install pinned Go license scanner
         run: go install github.com/google/go-licenses@v1.6.0
+
+      - uses: ./.github/actions/engine
 
       - name: Run simulator-to-Syncthing sync E2E
         run: ./Scripts/e2e.sh
@@ -125,6 +130,9 @@ jobs:
       - name: Record the tested files
         run: echo "::notice title=tested-tree::$(git rev-parse 'HEAD^{tree}')"
 
+      - name: Test simulator launcher supervision
+        run: python3 -B Scripts/test_launch_installed_app.py
+
       - uses: actions/setup-go@v6
         with:
           go-version: 1.27.4
@@ -138,6 +146,8 @@ jobs:
 
       - name: Require the iPhone Duo simulator on iOS 27.1
         run: bash Scripts/prepare-duo-simulator.sh
+
+      - uses: ./.github/actions/engine
 
       - name: Run focused Duo layout and navigation E2E
         env:

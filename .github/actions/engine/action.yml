@@ -1,0 +1,22 @@
+name: engine
+description: Stage the matching iOS framework for build-core
+runs:
+  using: composite
+  steps:
+    - id: tools
+      shell: bash
+      run: |
+        python3 -B .github/actions/engine/test_cache.py
+        hash=$(python3 .github/actions/engine/cache.py key)
+        echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
+    - id: cache
+      uses: actions/cache@v4
+      with:
+        path: .build/ios-engine
+        key: engine-${{ steps.tools.outputs.hash }}
+
+    - shell: bash
+      run: |
+        echo "ROOSYNC_ENGINE_KEY=${{ steps.tools.outputs.hash }}" >> "$GITHUB_ENV"
+        echo "ROOSYNC_ENGINE_HIT=${{ steps.cache.outputs.cache-hit }}" >> "$GITHUB_ENV"

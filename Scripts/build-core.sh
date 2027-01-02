@@ -20,10 +20,6 @@ if [[ "$actual_commit" != "$SYNCTHING_COMMIT" ]]; then
 	exit 1
 fi
 
-export PATH="$(go env GOPATH)/bin:$PATH"
-go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION"
-gomobile init
-
 WORK="$(mktemp -d /tmp/roosync-core-build-XXXXXX)"
 trap 'rm -rf -- "$WORK"' EXIT
 mkdir -p "$WORK/src"
@@ -42,6 +38,26 @@ BUILD_SOURCE="$WORK/src"
 	go test -tags noupgrade,noassets ./lib/connections -run '^TestAddedConnectionClosesOnlyOlderConnections$'
 	go test -tags noupgrade,noassets ./lib/dialer -run '^TestRoo'
 	go test -tags noupgrade,noassets ./lib/watchaggregator -run '^TestRoo'
+)
+
+if [[ -n "${ROOSYNC_ENGINE_KEY:-}" ]]; then
+	cd "$ROOT"
+	[[ ! -e "$FRAMEWORK" && ! -L "$FRAMEWORK" ]] || {
+		echo "Expected a clean framework output before the CI build" >&2
+		exit 1
+	}
+	if [[ "${ROOSYNC_ENGINE_HIT:-}" == true ]] &&
+		python3 .github/actions/engine/cache.py restore "$ROOSYNC_ENGINE_KEY"; then
+		echo "Reusing the tested iOS engine"
+		exit 0
+	fi
+fi
+
+export GOBIN="$WORK/bin"
+export PATH="$GOBIN:$PATH"
+go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION" "golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION"
+(
+	cd "$BUILD_SOURCE"
 	go mod edit -require="golang.org/x/mobile@$GOMOBILE_VERSION"
 	go mod download golang.org/x/mobile
 	gomobile bind -trimpath -tags noupgrade,noassets -ldflags="-s -w" -target=ios,iossimulator -iosversion=18.0 \
@@ -51,3 +67,7 @@ BUILD_SOURCE="$WORK/src"
 for slice in "$FRAMEWORK"/*/RooSyncCore.framework; do
 	cp "$ROOT/Core/Go/PrivacyInfo.xcprivacy" "$slice/PrivacyInfo.xcprivacy"
 done
+
+if [[ -n "${ROOSYNC_ENGINE_KEY:-}" ]]; then
+	python3 .github/actions/engine/cache.py save "$ROOSYNC_ENGINE_KEY"
+fi
